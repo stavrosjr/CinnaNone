@@ -1,0 +1,309 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn()
+        && request.auth.uid == userId
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidStringList(arr, maxLen) {
+      return arr is list
+        && arr.size() <= maxLen
+        && (arr.size() == 0 || arr[0] is string);
+    }
+
+    function isValidUserPreferences(data, userId) {
+      return data.keys().hasAll(['userId', 'activeProfileId', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'activeProfileId', 'updatedAt'])
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.activeProfileId)
+        && data.updatedAt == request.time;
+    }
+
+    function isValidDietaryProfile(data, userId) {
+      return data.keys().hasAll([
+          'userId',
+          'name',
+          'dietaryPreference',
+          'flagMayContain',
+          'flagHiddenRisks',
+          'enabledPresetIds',
+          'allergyPresetIds',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'name',
+          'dietaryPreference',
+          'flagMayContain',
+          'flagHiddenRisks',
+          'enabledPresetIds',
+          'allergyPresetIds',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && data.dietaryPreference in ['none', 'vegetarian', 'vegan']
+        && data.flagMayContain is bool
+        && data.flagHiddenRisks is bool
+        && isValidStringList(data.enabledPresetIds, 25)
+        && isValidStringList(data.allergyPresetIds, 25)
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidCustomTrigger(data, userId) {
+      return data.keys().hasAll([
+          'userId',
+          'profileId',
+          'name',
+          'kind',
+          'enabled',
+          'aliases',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'profileId',
+          'name',
+          'kind',
+          'enabled',
+          'aliases',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.profileId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && data.kind in ['allergy', 'intolerance']
+        && data.enabled is bool
+        && isValidStringList(data.aliases, 15)
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidScannedProduct(data, userId, scanId) {
+      return data.keys().hasAll([
+          'userId',
+          'barcode',
+          'productName',
+          'brand',
+          'quantity',
+          'thumbnailUrl',
+          'imageUrl',
+          'productType',
+          'ingredientsText',
+          'allergensText',
+          'allergensTags',
+          'tracesText',
+          'tracesTags',
+          'ingredientsAnalysisTags',
+          'categories',
+          'stores',
+          'openFoodFactsUrl',
+          'verdict',
+          'veganStatus',
+          'vegetarianStatus',
+          'matchedTriggerNames',
+          'pantryMark',
+          'note',
+          'scannedAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'barcode',
+          'productName',
+          'brand',
+          'quantity',
+          'thumbnailUrl',
+          'imageUrl',
+          'productType',
+          'ingredientsText',
+          'allergensText',
+          'allergensTags',
+          'tracesText',
+          'tracesTags',
+          'ingredientsAnalysisTags',
+          'categories',
+          'stores',
+          'openFoodFactsUrl',
+          'verdict',
+          'veganStatus',
+          'vegetarianStatus',
+          'matchedTriggerNames',
+          'pantryMark',
+          'note',
+          'scannedAt',
+          'updatedAt'
+        ])
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.barcode)
+        && data.barcode == scanId
+        && data.barcode.size() <= 32
+        && data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 200
+        && data.brand is string && data.brand.size() <= 150
+        && data.quantity is string && data.quantity.size() <= 60
+        && data.thumbnailUrl is string && data.thumbnailUrl.size() <= 500
+        && data.imageUrl is string && data.imageUrl.size() <= 500
+        && data.productType is string && data.productType.size() >= 1 && data.productType.size() <= 50
+        && data.ingredientsText is string && data.ingredientsText.size() <= 6000
+        && data.allergensText is string && data.allergensText.size() <= 1000
+        && isValidStringList(data.allergensTags, 30)
+        && data.tracesText is string && data.tracesText.size() <= 1000
+        && isValidStringList(data.tracesTags, 30)
+        && isValidStringList(data.ingredientsAnalysisTags, 20)
+        && data.categories is string && data.categories.size() <= 1000
+        && data.stores is string && data.stores.size() <= 500
+        && data.openFoodFactsUrl is string && data.openFoodFactsUrl.size() <= 500
+        && data.verdict in ['avoid', 'hidden_risk', 'may_contain', 'safe', 'unknown']
+        && data.veganStatus in ['vegan', 'non_vegan', 'maybe_vegan', 'unknown']
+        && data.vegetarianStatus in ['vegetarian', 'non_vegetarian', 'maybe_vegetarian', 'unknown']
+        && isValidStringList(data.matchedTriggerNames, 30)
+        && data.pantryMark in ['none', 'safe', 'avoid']
+        && data.note is string && data.note.size() <= 300
+        && data.scannedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserPreferences(incoming(), userId);
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserPreferences(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['activeProfileId', 'updatedAt']);
+      allow delete: if false;
+
+      match /profiles/{profileId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(profileId);
+        allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(profileId)
+          && isValidDietaryProfile(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(profileId)
+          && isValidDietaryProfile(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'dietaryPreference',
+            'flagMayContain',
+            'flagHiddenRisks',
+            'enabledPresetIds',
+            'allergyPresetIds',
+            'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(profileId);
+      }
+
+      match /customTriggers/{triggerId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(triggerId);
+        allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(triggerId)
+          && isValidCustomTrigger(incoming(), userId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId)/profiles/$(incoming().profileId));
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(triggerId)
+          && isValidCustomTrigger(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().profileId == existing().profileId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'kind',
+            'enabled',
+            'aliases',
+            'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(triggerId);
+      }
+
+      match /scans/{scanId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(scanId);
+        allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(scanId)
+          && isValidScannedProduct(incoming(), userId, scanId)
+          && incoming().scannedAt == request.time;
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(scanId)
+          && isValidScannedProduct(incoming(), userId, scanId)
+          && incoming().userId == existing().userId
+          && incoming().barcode == existing().barcode
+          && (
+            // Action: Re-scan product
+            (
+              incoming().scannedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'productName',
+                'brand',
+                'quantity',
+                'thumbnailUrl',
+                'imageUrl',
+                'productType',
+                'ingredientsText',
+                'allergensText',
+                'allergensTags',
+                'tracesText',
+                'tracesTags',
+                'ingredientsAnalysisTags',
+                'categories',
+                'stores',
+                'openFoodFactsUrl',
+                'verdict',
+                'veganStatus',
+                'vegetarianStatus',
+                'matchedTriggerNames',
+                'scannedAt',
+                'updatedAt'
+              ])
+            ) ||
+            // Action: Update personal pantry mark / note
+            (
+              incoming().scannedAt == existing().scannedAt
+              && incoming().diff(existing()).affectedKeys().hasOnly(['pantryMark', 'note', 'updatedAt'])
+            )
+          );
+        allow delete: if isVerifiedOwner(userId) && isValidId(scanId);
+      }
+    }
+  }
+}

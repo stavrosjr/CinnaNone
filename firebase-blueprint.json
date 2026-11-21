@@ -1,0 +1,290 @@
+{
+  "entities": {
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "Stores the user's active dietary profile selection.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "activeProfileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "activeProfileId", "updatedAt"]
+    },
+    "DietaryProfile": {
+      "title": "DietaryProfile",
+      "description": "A named allergen, intolerance, and vegetarian/vegan scanning profile.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "dietaryPreference": {
+          "type": "string",
+          "enum": ["none", "vegetarian", "vegan"]
+        },
+        "flagMayContain": {
+          "type": "boolean"
+        },
+        "flagHiddenRisks": {
+          "type": "boolean"
+        },
+        "enabledPresetIds": {
+          "type": "array",
+          "description": "Enabled built-in allergen/intolerance preset IDs (max 25)."
+        },
+        "allergyPresetIds": {
+          "type": "array",
+          "description": "Preset IDs marked as strict allergy instead of intolerance (max 25)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "name",
+        "dietaryPreference",
+        "flagMayContain",
+        "flagHiddenRisks",
+        "enabledPresetIds",
+        "allergyPresetIds",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CustomTrigger": {
+      "title": "CustomTrigger",
+      "description": "User-defined custom allergen or intolerance trigger linked to a profile.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "profileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["allergy", "intolerance"]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "aliases": {
+          "type": "array",
+          "description": "Custom keywords or E-numbers (max 15)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "profileId",
+        "name",
+        "kind",
+        "enabled",
+        "aliases",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScannedProductRecord": {
+      "title": "ScannedProductRecord",
+      "description": "Persistent record of a scanned UK food product, its category, dietary suitability, and personal notes.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "barcode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "productName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "brand": {
+          "type": "string",
+          "maxLength": 150
+        },
+        "quantity": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "thumbnailUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "productType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "ingredientsText": {
+          "type": "string",
+          "maxLength": 6000
+        },
+        "allergensText": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "allergensTags": {
+          "type": "array"
+        },
+        "tracesText": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "tracesTags": {
+          "type": "array"
+        },
+        "ingredientsAnalysisTags": {
+          "type": "array"
+        },
+        "categories": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "stores": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "openFoodFactsUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "verdict": {
+          "type": "string",
+          "enum": ["avoid", "hidden_risk", "may_contain", "safe", "unknown"]
+        },
+        "veganStatus": {
+          "type": "string",
+          "enum": ["vegan", "non_vegan", "maybe_vegan", "unknown"]
+        },
+        "vegetarianStatus": {
+          "type": "string",
+          "enum": ["vegetarian", "non_vegetarian", "maybe_vegetarian", "unknown"]
+        },
+        "matchedTriggerNames": {
+          "type": "array"
+        },
+        "pantryMark": {
+          "type": "string",
+          "enum": ["none", "safe", "avoid"]
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "scannedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "barcode",
+        "productName",
+        "brand",
+        "quantity",
+        "thumbnailUrl",
+        "imageUrl",
+        "productType",
+        "ingredientsText",
+        "allergensText",
+        "allergensTags",
+        "tracesText",
+        "tracesTags",
+        "ingredientsAnalysisTags",
+        "categories",
+        "stores",
+        "openFoodFactsUrl",
+        "verdict",
+        "veganStatus",
+        "vegetarianStatus",
+        "matchedTriggerNames",
+        "pantryMark",
+        "note",
+        "scannedAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPreferences" },
+      "description": "User preferences document pointing to the active dietary profile."
+    },
+    "/users/{userId}/profiles/{profileId}": {
+      "schema": { "$ref": "#/entities/DietaryProfile" },
+      "description": "User's saved dietary and allergen profiles."
+    },
+    "/users/{userId}/customTriggers/{triggerId}": {
+      "schema": { "$ref": "#/entities/CustomTrigger" },
+      "description": "Custom allergen or intolerance triggers belonging to a user's profile."
+    },
+    "/users/{userId}/scans/{scanId}": {
+      "schema": { "$ref": "#/entities/ScannedProductRecord" },
+      "description": "Persistent library of every scanned UK food product, product type, vegetarian/vegan status, and personal notes."
+    }
+  }
+}

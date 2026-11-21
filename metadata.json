@@ -1,0 +1,10 @@
+{
+  "name": "CinnaNone",
+  "description": "Scan UK food barcodes to check ingredients against your personal allergen and intolerance profile, including cinnamon, gluten, dairy, nuts, and hidden spice blends.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
