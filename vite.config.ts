@@ -15,11 +15,11 @@ export default defineConfig(() => {
         includeAssets: ['favicon.png', 'apple-touch-icon.png', 'logo-mark.png'],
         manifest: {
           id: '/',
-          name: 'CinnaNone — UK Food Allergen & Cinnamon Scanner',
+          name: 'CinnaNone — Food & Cinnamon Scanner',
           short_name: 'CinnaNone',
           description:
-            'Scan UK food barcodes for cinnamon, custom allergens, intolerances, and Vegetarian/Vegan suitability.',
-          theme_color: '#0D6E52',
+            'Scan food barcodes to check for cinnamon, allergens, intolerances, and dietary preferences.',
+          theme_color: '#146C43',
           background_color: '#FFFDF8',
           display: 'standalone',
           start_url: '/',

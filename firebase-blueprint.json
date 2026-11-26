@@ -17,6 +17,10 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "defaultMeasurementUnit": {
+          "type": "string",
+          "enum": ["uk", "original"]
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
@@ -175,6 +179,35 @@
           "minLength": 1,
           "maxLength": 50
         },
+        "customProductType": {
+          "type": "string",
+          "enum": [
+            "Biscuits & Cakes",
+            "Bread & Bakery",
+            "Cereals & Breakfast",
+            "Chocolate & Confectionery",
+            "Sauces & Condiments",
+            "Dairy & Alternatives",
+            "Snacks & Crisps",
+            "Drinks & Teas",
+            "Meals & Ready Foods",
+            "Baking & Pantry",
+            "Toiletries & Skincare",
+            "Oral Care & Lip Balm",
+            "Medicines & Supplements",
+            "Other"
+          ]
+        },
+        "isUserUpdated": {
+          "type": "boolean"
+        },
+        "isNonFood": {
+          "type": "boolean"
+        },
+        "openFactsDatabase": {
+          "type": "string",
+          "enum": ["openfoodfacts", "openbeautyfacts", "openproductsfacts"]
+        },
         "ingredientsText": {
           "type": "string",
           "maxLength": 6000
@@ -225,11 +258,15 @@
         },
         "pantryMark": {
           "type": "string",
-          "enum": ["none", "safe", "avoid"]
+          "enum": ["none", "safe", "avoid", "details"]
         },
         "note": {
           "type": "string",
           "maxLength": 300
+        },
+        "nutrition": {
+          "type": "object",
+          "description": "Optional UK nutrition snapshot containing basis ('100g' or '100ml'), servingSize (<=60 chars), per100 metrics, and optional perServing metrics bounded 0..10000."
         },
         "scannedAt": {
           "type": "string",
@@ -267,6 +304,487 @@
         "scannedAt",
         "updatedAt"
       ]
+    },
+    "ShoppingListItem": {
+      "title": "ShoppingListItem",
+      "description": "A liked grocery product saved to the user's Shopping List with its latest supermarket price snapshot.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "itemId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "brand": {
+          "type": "string",
+          "maxLength": 150
+        },
+        "packSize": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "barcode": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "stores": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "directProductUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "bestStoreName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "bestPrice": {
+          "type": "number"
+        },
+        "bestUnitPriceLabel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "bestLoyaltyScheme": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "hasSpecialOffer": {
+          "type": "boolean"
+        },
+        "offerSummary": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "offerStoreName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "offerPrice": {
+          "type": "number"
+        },
+        "lowestPriceSeen": {
+          "type": "number"
+        },
+        "lowestPriceStore": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "lowestPriceAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "priceHistory": {
+          "type": "array",
+          "description": "Timestamped price check snapshots (max 25 entries)."
+        },
+        "exactCount": {
+          "type": "integer"
+        },
+        "lastCheckedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "itemId",
+        "title",
+        "brand",
+        "packSize",
+        "barcode",
+        "stores",
+        "imageUrl",
+        "source",
+        "directProductUrl",
+        "bestStoreName",
+        "bestPrice",
+        "bestUnitPriceLabel",
+        "bestLoyaltyScheme",
+        "hasSpecialOffer",
+        "offerSummary",
+        "offerStoreName",
+        "offerPrice",
+        "lowestPriceSeen",
+        "lowestPriceStore",
+        "lowestPriceAt",
+        "priceHistory",
+        "exactCount",
+        "lastCheckedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SavedRecipe": {
+      "title": "SavedRecipe",
+      "description": "A saved favourite, try-later, imported, or custom recipe in the user's Recipe Book.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recipeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "prepTimeMinutes": {
+          "type": "integer"
+        },
+        "cookTimeMinutes": {
+          "type": "integer"
+        },
+        "servings": {
+          "type": "integer"
+        },
+        "bookStatus": {
+          "type": "string",
+          "enum": ["favourite", "try_later"]
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Mains & Dinners",
+            "Pasta & Rice",
+            "Breakfast & Brunch",
+            "Soups & Salads",
+            "Light Bites & Sides",
+            "Baking & Desserts",
+            "Drinks & Smoothies",
+            "Sauces & Basics",
+            "Copycat Recipes",
+            "Other"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "enum": ["ai", "custom", "url", "ocr", "copycat"]
+        },
+        "sourceUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "hasNonUkOrigin": {
+          "type": "boolean"
+        },
+        "originalTemperatureNote": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "matchedUserIngredients": {
+          "type": "array",
+          "description": "Up to 20 matched user basket ingredient strings."
+        },
+        "ingredients": {
+          "type": "array",
+          "description": "Up to 35 structured recipe ingredient maps with veg/vegan, UK swap, optional section, and Meat/Veg variation fields."
+        },
+        "steps": {
+          "type": "array",
+          "description": "Up to 30 recipe method step strings."
+        },
+        "stepVariations": {
+          "type": "array",
+          "description": "Optional up to 30 variation tags ('all', 'meat', 'veg') aligned with steps."
+        },
+        "originalSteps": {
+          "type": "array",
+          "description": "Up to 30 original non-UK method step strings."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "savedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "recipeId",
+        "title",
+        "summary",
+        "prepTimeMinutes",
+        "cookTimeMinutes",
+        "servings",
+        "bookStatus",
+        "source",
+        "sourceUrl",
+        "hasNonUkOrigin",
+        "originalTemperatureNote",
+        "matchedUserIngredients",
+        "ingredients",
+        "steps",
+        "originalSteps",
+        "notes",
+        "savedAt",
+        "updatedAt"
+      ]
+    },
+    "SharedRecipe": {
+      "title": "SharedRecipe",
+      "description": "Sanitized, PII-free recipe snapshot published for direct link sharing between CinnaNone users.",
+      "type": "object",
+      "properties": {
+        "shareId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Mains & Dinners",
+            "Pasta & Rice",
+            "Breakfast & Brunch",
+            "Soups & Salads",
+            "Light Bites & Sides",
+            "Baking & Desserts",
+            "Drinks & Smoothies",
+            "Sauces & Basics",
+            "Copycat Recipes",
+            "Other"
+          ]
+        },
+        "prepTimeMinutes": {
+          "type": "integer"
+        },
+        "cookTimeMinutes": {
+          "type": "integer"
+        },
+        "servings": {
+          "type": "integer"
+        },
+        "hasNonUkOrigin": {
+          "type": "boolean"
+        },
+        "originalTemperatureNote": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "ingredients": {
+          "type": "array",
+          "description": "Up to 35 structured recipe ingredient maps."
+        },
+        "steps": {
+          "type": "array",
+          "description": "Up to 30 recipe method step strings."
+        },
+        "stepVariations": {
+          "type": "array",
+          "description": "Optional up to 30 variation tags ('all', 'meat', 'veg')."
+        },
+        "originalSteps": {
+          "type": "array",
+          "description": "Up to 30 original non-UK method step strings."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "sharedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "shareId",
+        "ownerUid",
+        "title",
+        "summary",
+        "category",
+        "prepTimeMinutes",
+        "cookTimeMinutes",
+        "servings",
+        "hasNonUkOrigin",
+        "originalTemperatureNote",
+        "ingredients",
+        "steps",
+        "originalSteps",
+        "notes",
+        "sharedAt"
+      ]
+    },
+    "RestockItem": {
+      "title": "RestockItem",
+      "description": "An item the user has run out of and needs to buy again, with quantity, bought status, and UK supermarket prices.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "itemId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "brand": {
+          "type": "string",
+          "maxLength": 150
+        },
+        "packSize": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "barcode": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "directProductUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "quantityCount": {
+          "type": "integer"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "bought": {
+          "type": "boolean"
+        },
+        "bestStoreName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "bestPrice": {
+          "type": "number"
+        },
+        "bestUnitPriceLabel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "loyaltyScheme": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "loyaltyPrice": {
+          "type": "number"
+        },
+        "matchedProductTitle": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "storeQuotes": {
+          "type": "array",
+          "description": "Up to 10 UK supermarket price quote maps."
+        },
+        "priceCheckedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "itemId",
+        "name",
+        "brand",
+        "packSize",
+        "barcode",
+        "imageUrl",
+        "directProductUrl",
+        "quantityCount",
+        "note",
+        "bought",
+        "bestStoreName",
+        "bestPrice",
+        "bestUnitPriceLabel",
+        "loyaltyScheme",
+        "loyaltyPrice",
+        "matchedProductTitle",
+        "storeQuotes",
+        "priceCheckedAt",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -285,6 +803,22 @@
     "/users/{userId}/scans/{scanId}": {
       "schema": { "$ref": "#/entities/ScannedProductRecord" },
       "description": "Persistent library of every scanned UK food product, product type, vegetarian/vegan status, and personal notes."
+    },
+    "/users/{userId}/shoppingList/{itemId}": {
+      "schema": { "$ref": "#/entities/ShoppingListItem" },
+      "description": "Tracked products in the user's Price Watch with latest supermarket price snapshots."
+    },
+    "/users/{userId}/restockList/{itemId}": {
+      "schema": { "$ref": "#/entities/RestockItem" },
+      "description": "Items the user has run out of and needs to buy again, with quantity, bought state, and UK supermarket prices."
+    },
+    "/users/{userId}/recipes/{recipeId}": {
+      "schema": { "$ref": "#/entities/SavedRecipe" },
+      "description": "User's saved Recipe Book (Favourites, Try Later, URL/OCR imports, and custom recipes)."
+    },
+    "/sharedRecipes/{shareId}": {
+      "schema": { "$ref": "#/entities/SharedRecipe" },
+      "description": "Public get-only (list disabled) PII-free recipe snapshots shared via unique link."
     }
   }
 }

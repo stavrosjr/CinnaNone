@@ -15,10 +15,10 @@ export const PWAInstallButton: React.FC = () => {
       <button
         type="button"
         onClick={install}
-        className="min-h-[40px] px-3.5 py-1.5 rounded-full bg-[#D3E8DD] text-[#0E2018] text-xs font-medium hover:brightness-95 transition-all inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+        className="px-2.5 py-1.5 rounded-full bg-[#E7F2EC] border border-[#146C43]/25 text-[#146C43] text-[11px] font-bold hover:brightness-95 transition-all inline-flex items-center gap-1 whitespace-nowrap shrink-0"
       >
         <Download className="w-3.5 h-3.5" />
-        Install App
+        Install
       </button>
     );
   }
@@ -28,10 +28,10 @@ export const PWAInstallButton: React.FC = () => {
       <button
         type="button"
         onClick={() => setShowGuide(true)}
-        className="min-h-[40px] px-3.5 py-1.5 rounded-full bg-[#EFF4F0] text-[#191C1A] text-xs font-medium hover:bg-[#D3E8DD] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+        className="px-2.5 py-1.5 rounded-full bg-white border border-[#E4DDD0] text-[#1E2421] text-[11px] font-bold hover:bg-[#EFEAE1] transition-colors inline-flex items-center gap-1 whitespace-nowrap shrink-0"
       >
-        <Smartphone className="w-3.5 h-3.5 text-[#0D6E52]" />
-        {isIOS ? 'Install on iPhone' : 'Install App'}
+        <Smartphone className="w-3.5 h-3.5 text-[#146C43]" />
+        Install
       </button>
 
       {showGuide && (
@@ -39,24 +39,28 @@ export const PWAInstallButton: React.FC = () => {
           role="dialog"
           aria-modal="true"
           aria-labelledby="install-guide-title"
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/45 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#1E2421]/55 backdrop-blur-xs p-4"
+          onClick={() => setShowGuide(false)}
         >
-          <div className="w-full max-w-md rounded-[28px] bg-white p-6 border border-[#DDE4DE] shadow-xl space-y-4">
+          <div
+            className="w-full max-w-md rounded-3xl bg-[#FAF7F2] p-5 border border-[#E4DFD5] shadow-xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3">
                 <img
                   src="/pwa-192x192.png"
                   alt="CinnaNone app icon"
-                  width={52}
-                  height={52}
-                  className="w-13 h-13 rounded-2xl border border-[#DDE4DE] shrink-0 object-cover"
+                  width={48}
+                  height={48}
+                  className="w-12 h-12 rounded-2xl border border-[#EAE4D9] shrink-0 object-cover"
                 />
                 <div>
-                  <h3 id="install-guide-title" className="text-lg font-bold text-[#191C1A]">
-                    Install CinnaNone on Your Device
+                  <h3 id="install-guide-title" className="text-base font-extrabold text-[#1E2421]">
+                    Install CinnaNone
                   </h3>
-                  <p className="text-xs text-[#404943] mt-0.5">
-                    Add CinnaNone to your home screen for one-tap supermarket scanning.
+                  <p className="text-xs text-[#646E68] mt-0.5">
+                    Add CinnaNone to your home screen.
                   </p>
                 </div>
               </div>
@@ -64,43 +68,35 @@ export const PWAInstallButton: React.FC = () => {
                 type="button"
                 onClick={() => setShowGuide(false)}
                 aria-label="Close install instructions"
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full text-[#404943] hover:bg-[#EFF4F0]"
+                className="w-8 h-8 flex items-center justify-center rounded-full bg-white border border-[#EAE4D9] text-[#646E68] hover:text-[#1E2421]"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             {isIOS ? (
-              <div className="rounded-2xl bg-[#EFF4F0] p-4 text-sm text-[#191C1A] space-y-2 leading-relaxed">
-                <p className="font-semibold">iPhone / iPad (Safari)</p>
-                <p className="text-xs text-[#404943]">
-                  1. Open the Shared App URL in <strong>Safari</strong> (outside any embedded preview frame).
+              <div className="rounded-2xl bg-white border border-[#EAE4D9] p-4 text-xs text-[#646E68] space-y-1.5 leading-relaxed">
+                <p className="font-bold text-[#1E2421]">iPhone / iPad (Safari)</p>
+                <p>1. Open CinnaNone in <strong>Safari</strong>.</p>
+                <p className="inline-flex items-center gap-1 flex-wrap">
+                  2. Tap <strong>Share</strong> <Share className="w-3.5 h-3.5 inline" />.
                 </p>
-                <p className="text-xs text-[#404943] inline-flex items-center gap-1 flex-wrap">
-                  2. Tap the <strong>Share</strong> <Share className="w-3.5 h-3.5 inline" /> button in Safari&apos;s toolbar.
-                </p>
-                <p className="text-xs text-[#404943]">
-                  3. Scroll down and tap <strong>Add to Home Screen</strong>.
-                </p>
+                <p>3. Tap <strong>Add to Home Screen</strong>.</p>
               </div>
             ) : (
-              <div className="rounded-2xl bg-[#EFF4F0] p-4 text-sm text-[#191C1A] space-y-2 leading-relaxed">
-                <p className="font-semibold">Android &amp; Desktop (Chrome / Edge)</p>
-                <p className="text-xs text-[#404943]">
-                  1. Open CinnaNone in its own browser tab (using the Shared App URL).
-                </p>
-                <p className="text-xs text-[#404943]">
-                  2. Tap the browser menu (<strong>⋮</strong>) or the install icon in the address bar and choose <strong>Install CinnaNone</strong> / <strong>Add to Home screen</strong>.
-                </p>
+              <div className="rounded-2xl bg-white border border-[#EAE4D9] p-4 text-xs text-[#646E68] space-y-1.5 leading-relaxed">
+                <p className="font-bold text-[#1E2421]">Android &amp; Desktop</p>
+                <p>1. Open CinnaNone in Chrome or Edge.</p>
+                <p>2. Open the browser menu (<strong>⋮</strong>) and tap <strong>Install CinnaNone</strong>.</p>
               </div>
             )}
 
             <button
               type="button"
               onClick={() => setShowGuide(false)}
-              className="w-full min-h-[44px] rounded-full bg-[#0D6E52] text-white text-sm font-medium hover:brightness-110 transition-all"
+              className="w-full py-2.5 rounded-xl bg-[#146C43] hover:bg-[#198251] text-white text-xs font-bold transition-colors"
             >
-              Got It
+              Done
             </button>
           </div>
         </div>
@@ -116,10 +112,10 @@ export const OfflineIndicator: React.FC = () => {
   return (
     <div
       role="status"
-      className="fixed bottom-20 md:bottom-5 left-4 z-50 flex items-center gap-2 rounded-full bg-[#FFDF9E] border border-[#8C5000]/30 px-4 py-2 text-xs font-medium text-[#3B2800] shadow-md"
+      className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 rounded-full bg-amber-500 px-4 py-2 text-xs font-bold text-[#1E2421] shadow-md whitespace-nowrap"
     >
       <WifiOff className="w-3.5 h-3.5 shrink-0" />
-      <span>Offline Mode — Showing cached scans</span>
+      <span>Offline — showing scan history</span>
     </div>
   );
 };

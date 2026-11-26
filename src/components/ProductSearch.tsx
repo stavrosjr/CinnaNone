@@ -1,99 +1,136 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
+  AlertCircle,
+  BookmarkCheck,
+  BookmarkX,
   ChevronRight,
-  HelpCircle,
-  Leaf,
-  OctagonAlert,
+  History,
   Package,
   Search,
-  ShieldCheck,
-  TriangleAlert,
 } from 'lucide-react';
-import { analyzeProduct } from '../lib/allergenEngine';
-import type { ProductData, ScanVerdict, UserProfile } from '../types/allergen';
+import { analyzeProduct, formatTriggerDisplayNames } from '../lib/allergenEngine';
+import { searchOfflineProducts } from '../lib/offlineProductCache';
+import type {
+  PantryMark,
+  ProductData,
+  ScanHistoryItem,
+  UserProfile,
+} from '../types/allergen';
+import { IngredientTextChecker } from './IngredientTextChecker';
+import { DietaryTicks, StatusBadge } from './StatusBadge';
 
 interface ProductSearchProps {
   profile: UserProfile;
+  history: ScanHistoryItem[];
+  pantryMarks: Record<string, PantryMark>;
   onSelectProduct: (product: ProductData) => void;
+  onOpenProfile: () => void;
+  mode?: 'search' | 'paste';
+  onModeChange?: (mode: 'search' | 'paste') => void;
 }
 
 const SUGGESTED_SEARCHES = [
   'Lotus Biscoff',
+  'Heinz Beanz',
+  'Snickers',
+  'Weetabix Original',
+  'Jordans Muesli',
+  'Colgate',
+  'Nivea Lip Balm',
   'Hot Cross Buns',
-  'McVities Digestives',
-  'Mince Pies',
-  'Heinz Tomato Soup',
   'Oat Milk',
 ];
 
-function getVerdictSummary(verdict: ScanVerdict) {
-  switch (verdict) {
-    case 'avoid':
-      return {
-        label: 'Avoid — Match Found',
-        colorClass: 'text-[#BA1A1A]',
-        Icon: OctagonAlert,
-      };
-    case 'hidden_risk':
-      return {
-        label: 'Hidden Spice / Term Risk',
-        colorClass: 'text-[#8C5000]',
-        Icon: TriangleAlert,
-      };
-    case 'may_contain':
-      return {
-        label: 'May Contain Traces',
-        colorClass: 'text-[#8C5000]',
-        Icon: AlertTriangle,
-      };
-    case 'safe':
-      return {
-        label: 'No Triggers Detected',
-        colorClass: 'text-[#0D6E52]',
-        Icon: ShieldCheck,
-      };
-    default:
-      return {
-        label: 'Ingredients Missing',
-        colorClass: 'text-[#404943]',
-        Icon: HelpCircle,
-      };
-  }
-}
+export const ProductSearch: React.FC<ProductSearchProps> = ({
+  profile,
+  history,
+  pantryMarks,
+  onSelectProduct,
+  onOpenProfile,
+  mode = 'search',
+  onModeChange,
+}) => {
+  const [localMode, setLocalMode] = useState<'search' | 'paste'>(mode);
+  const activeMode = onModeChange ? mode : localMode;
+  const setActiveMode = (next: 'search' | 'paste') => {
+    if (onModeChange) {
+      onModeChange(next);
+    } else {
+      setLocalMode(next);
+    }
+  };
 
-export const ProductSearch: React.FC<ProductSearchProps> = ({ profile, onSelectProduct }) => {
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<ProductData[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
 
+  const isMountedRef = useRef(true);
+  const searchAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      searchAbortRef.current?.abort();
+      searchAbortRef.current = null;
+    };
+  }, []);
+
+  const historyByBarcode = useMemo(() => {
+    const map = new Map<string, ScanHistoryItem>();
+    for (const item of history) {
+      map.set(item.barcode, item);
+    }
+    return map;
+  }, [history]);
+
   const runSearch = async (term: string) => {
     const clean = term.trim();
     if (clean.length < 2) {
-      setError('Enter at least 2 characters to search UK food products.');
+      setError('Enter at least 2 letters to search.');
       return;
     }
+
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
 
     setError(null);
     setIsSearching(true);
     setHasSearched(true);
 
     try {
-      const res = await fetch(`/api/search?q=${encodeURIComponent(clean)}`);
+      const res = await fetch(`/api/search?q=${encodeURIComponent(clean)}`, {
+        signal: controller.signal,
+      });
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || 'Search failed');
       }
+      if (!isMountedRef.current || controller.signal.aborted) return;
       setResults(Array.isArray(data.products) ? data.products : []);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Unable to search Open Food Facts UK right now.'
-      );
-      setResults([]);
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      const offlineHits = await searchOfflineProducts(clean);
+      if (!isMountedRef.current || controller.signal.aborted) return;
+      if (offlineHits.length > 0) {
+        setResults(offlineHits);
+        setError('Showing matching products from your offline shop cache.');
+      } else {
+        setError(
+          err instanceof Error ? err.message : 'Unable to search right now.'
+        );
+        setResults([]);
+      }
     } finally {
-      setIsSearching(false);
+      if (searchAbortRef.current === controller) {
+        searchAbortRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setIsSearching(false);
+      }
     }
   };
 
@@ -103,100 +140,144 @@ export const ProductSearch: React.FC<ProductSearchProps> = ({ profile, onSelectP
   };
 
   return (
-    <section className="bg-white rounded-[28px] p-5 sm:p-6 border border-[#DDE4DE] shadow-xs space-y-5">
-      <div>
-        <h2 className="text-xl font-bold text-[#191C1A]">Search UK Food Products</h2>
-        <p className="text-sm text-[#404943] mt-1">
-          Look up UK supermarket items by name or brand to check them against{' '}
-          <span className="font-medium text-[#191C1A]">{profile.name}</span>.
-        </p>
+    <section className="bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-2.5">
+        <div>
+          <h2 className="text-lg font-extrabold text-[#1E2421] tracking-tight">Allergy Lookup</h2>
+          <p className="text-xs text-[#646E68]">
+            Check allergens, ingredients &amp; dietary safety for{' '}
+            <span className="font-semibold text-[#1E2421]">{profile.name}</span>.
+          </p>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="Allergy lookup modes"
+          className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#EFEAE1]"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeMode === 'search'}
+            onClick={() => setActiveMode('search')}
+            className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
+              activeMode === 'search'
+                ? 'bg-white text-[#1E2421] shadow-xs'
+                : 'text-[#646E68] hover:text-[#1E2421]'
+            }`}
+          >
+            Search Products
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeMode === 'paste'}
+            onClick={() => setActiveMode('paste')}
+            className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
+              activeMode === 'paste'
+                ? 'bg-white text-[#1E2421] shadow-xs'
+                : 'text-[#646E68] hover:text-[#1E2421]'
+            }`}
+          >
+            Paste Ingredients
+          </button>
+        </div>
       </div>
 
-      <form onSubmit={handleSubmit} className="flex flex-col sm:flex-row gap-2.5">
+      {activeMode === 'paste' ? (
+        <IngredientTextChecker
+          profile={profile}
+          onOpenProfile={onOpenProfile}
+          embedded
+        />
+      ) : (
+        <>
+      <form onSubmit={handleSubmit} className="flex items-center gap-2">
         <div className="relative flex-1">
-          <Search className="w-4 h-4 text-[#707973] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <Search className="w-4 h-4 text-[#8C948F] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search UK products (e.g. Tesco Mince Pies, Biscoff, Heinz)"
-            className="w-full min-h-[44px] pl-10 pr-4 py-2 rounded-xl border border-[#707973]/60 text-sm text-[#191C1A] placeholder:text-[#707973] focus:outline-none focus:ring-2 focus:ring-[#0D6E52]"
+            placeholder="e.g. Biscoff, Heinz, Oat Milk, Colgate"
+            className="w-full bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] focus:bg-white rounded-xl pl-9 pr-3.5 py-2.5 text-sm text-[#1E2421] placeholder:text-[#98A09B] outline-none transition-all"
           />
         </div>
         <button
           type="submit"
           disabled={isSearching}
-          className="min-h-[44px] px-5 py-2 rounded-full bg-[#0D6E52] text-white text-sm font-medium hover:brightness-110 disabled:opacity-50 transition-all whitespace-nowrap shrink-0"
+          className="px-4 py-2.5 rounded-xl bg-[#146C43] hover:bg-[#198251] disabled:opacity-50 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0"
         >
-          {isSearching ? 'Searching...' : 'Search UK Database'}
+          {isSearching ? 'Searching...' : 'Search'}
         </button>
       </form>
 
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-xs text-[#707973]">Common UK searches:</span>
-        {SUGGESTED_SEARCHES.map((term) => (
-          <button
-            key={term}
-            type="button"
-            onClick={() => {
-              setQuery(term);
-              runSearch(term);
-            }}
-            className="min-h-[36px] px-3 py-1 rounded-lg bg-[#EFF4F0] hover:bg-[#D3E8DD] text-xs font-medium text-[#191C1A] transition-colors whitespace-nowrap"
-          >
-            {term}
-          </button>
-        ))}
+      <div className="space-y-1.5">
+        <span className="block text-[10px] font-bold uppercase tracking-wider text-[#6E7771]">
+          Popular Searches
+        </span>
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+          {SUGGESTED_SEARCHES.map((term) => (
+            <button
+              key={term}
+              type="button"
+              onClick={() => {
+                setQuery(term);
+                runSearch(term);
+              }}
+              className="shrink-0 px-3 py-1.5 rounded-full bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#E4DDD0] text-xs font-semibold text-[#1E2421] transition-colors whitespace-nowrap"
+            >
+              {term}
+            </button>
+          ))}
+        </div>
       </div>
 
       {error && (
-        <div role="alert" className="rounded-2xl bg-[#FFDAD6] p-4 text-sm text-[#410002]">
+        <div
+          role="alert"
+          className="rounded-2xl bg-[#C85A28]/12 border border-[#C85A28]/30 p-3.5 text-xs font-medium text-[#8A320C]"
+        >
           {error}
         </div>
       )}
 
       {isSearching && (
         <div className="space-y-2.5">
-          {[1, 2, 3, 4].map((n) => (
-            <div key={n} className="h-20 rounded-2xl bg-[#EFF4F0] animate-pulse" />
+          {[1, 2, 3].map((n) => (
+            <div key={n} className="h-18 rounded-2xl bg-[#FAF7F2] animate-pulse" />
           ))}
         </div>
       )}
 
       {!isSearching && hasSearched && results.length === 0 && !error && (
-        <div className="rounded-2xl bg-[#EFF4F0] p-6 text-center text-sm text-[#404943]">
-          No UK products matched &ldquo;{query}&rdquo;. Try a shorter brand or product name, or scan the barcode directly.
+        <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-5 text-center text-xs text-[#646E68]">
+          No products found for &ldquo;{query}&rdquo;. Try a shorter name or scan the barcode.
         </div>
       )}
 
       {!isSearching && results.length > 0 && (
-        <div className="divide-y divide-[#E8EEE9] border border-[#DDE4DE] rounded-2xl overflow-hidden">
+        <div className="space-y-2">
           {results.map((product, index) => {
             const analysis = analyzeProduct(product, profile);
-            const summary = getVerdictSummary(analysis.verdict);
-            const StatusIcon = summary.Icon;
-            const matchedNames = Array.from(
-              new Set(analysis.matches.map((m) => m.triggerName))
-            );
-            const vegLabel =
-              profile.dietaryPreference !== 'none'
-                ? analysis.dietarySuitability.veganStatus === 'vegan'
-                  ? 'Vegan'
-                  : analysis.dietarySuitability.vegetarianStatus === 'vegetarian'
-                    ? 'Vegetarian'
-                    : analysis.dietarySuitability.vegetarianStatus === 'non_vegetarian'
-                      ? 'Non-Veg'
-                      : null
-                : null;
-
+            const matchedNames = formatTriggerDisplayNames(analysis.matches);
+            const hasDirectMatch = analysis.matches.some((m) => m.severity === 'direct');
+            const prevScan = historyByBarcode.get(product.barcode);
+            const pantryMark = Object.prototype.hasOwnProperty.call(
+              pantryMarks,
+              product.barcode
+            )
+              ? pantryMarks[product.barcode]
+              : undefined;
+            const markStatus = pantryMark?.status ?? prevScan?.pantryMark ?? 'none';
             return (
               <button
                 key={`${product.barcode}-${index}`}
                 type="button"
                 onClick={() => onSelectProduct(product)}
-                className="w-full text-left px-4 py-3.5 bg-white hover:bg-[#F7FAF7] transition-colors flex items-center gap-3.5"
+                className="w-full text-left p-3 rounded-2xl bg-[#FAF7F2] hover:bg-[#EFEAE1]/70 border border-[#EAE4D9] transition-colors flex items-center gap-3"
               >
-                <div className="w-12 h-12 rounded-2xl bg-[#EFF4F0] overflow-hidden flex items-center justify-center shrink-0">
+                <div className="w-11 h-11 rounded-xl bg-white border border-[#EAE4D9] overflow-hidden flex items-center justify-center shrink-0">
                   {product.thumbnailUrl ? (
                     <img
                       src={product.thumbnailUrl}
@@ -205,46 +286,88 @@ export const ProductSearch: React.FC<ProductSearchProps> = ({ profile, onSelectP
                       className="w-full h-full object-contain p-0.5"
                     />
                   ) : (
-                    <Package className="w-5 h-5 text-[#707973]" />
+                    <Package className="w-5 h-5 text-[#8C948F]" />
                   )}
                 </div>
 
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-baseline gap-x-2">
-                    <span className="text-sm font-semibold text-[#191C1A] truncate">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="text-xs font-extrabold text-[#1E2421] leading-snug line-clamp-2">
                       {product.name}
                     </span>
+                    <StatusBadge status={analysis.verdict} />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#646E68]">
                     {product.brand && (
-                      <span className="text-xs text-[#404943] truncate">
-                        · {product.brand}
+                      <span className="font-semibold text-[#1E2421]">{product.brand}</span>
+                    )}
+                    <span>{analysis.productType}</span>
+                    {analysis.isNonFood && (
+                      <span className="px-1.5 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-700 text-[10px] font-bold">
+                        Non-Food
+                      </span>
+                    )}
+                    {product.openFactsDatabase === 'openbeautyfacts' && (
+                      <span className="text-[10px] font-medium text-[#646E68]">
+                        · Open Beauty Facts
+                      </span>
+                    )}
+                    {product.openFactsDatabase === 'openproductsfacts' && (
+                      <span className="text-[10px] font-medium text-[#646E68]">
+                        · Open Products Facts
+                      </span>
+                    )}
+                    {matchedNames.length > 0 && (
+                      <span
+                        className={`font-semibold truncate ${
+                          hasDirectMatch ? 'text-[#B04819]' : 'text-amber-800'
+                        }`}
+                      >
+                        · Flagged: {matchedNames.join(', ')}
                       </span>
                     )}
                   </div>
 
-                  <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs">
-                    <span className={`inline-flex items-center gap-1.5 font-medium ${summary.colorClass}`}>
-                      <StatusIcon className="w-3.5 h-3.5 shrink-0" />
-                      {summary.label}
-                    </span>
-                    {matchedNames.length > 0 && (
-                      <span className="text-[#404943] truncate">
-                        · {matchedNames.join(', ')}
-                      </span>
-                    )}
-                    <span className="text-[#707973]">· {analysis.productType}</span>
-                    {vegLabel && (
-                      <span className="inline-flex items-center gap-1 text-[#0D6E52] font-medium">
-                        · <Leaf className="w-3 h-3" /> {vegLabel}
-                      </span>
-                    )}
-                  </div>
+                  <DietaryTicks suitability={analysis.dietarySuitability} compact />
+
+                  {(prevScan || markStatus !== 'none') && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+                      {prevScan && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-[#E4DDD0] text-[#646E68]">
+                          <History className="w-3 h-3" />
+                          Already scanned
+                        </span>
+                      )}
+                      {markStatus === 'safe' && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#E7F2EC] text-[#146C43]">
+                          <BookmarkCheck className="w-3 h-3" />
+                          Marked Safe
+                        </span>
+                      )}
+                      {markStatus === 'avoid' && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#C85A28]/15 text-[#B04819]">
+                          <BookmarkX className="w-3 h-3" />
+                          Marked Avoid
+                        </span>
+                      )}
+                      {markStatus === 'details' && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-800">
+                          <AlertCircle className="w-3 h-3" />
+                          Needs Details
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
 
-                <ChevronRight className="w-4 h-4 text-[#707973] shrink-0" />
+                <ChevronRight className="w-4 h-4 text-[#8C948F] shrink-0" />
               </button>
             );
           })}
         </div>
+      )}
+        </>
       )}
     </section>
   );

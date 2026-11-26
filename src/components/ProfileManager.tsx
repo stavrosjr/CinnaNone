@@ -1,18 +1,35 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  AlertCircle,
   BookmarkCheck,
   BookmarkX,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Leaf,
+  ExternalLink,
+  Globe,
+  Loader2,
+  LogOut,
   Plus,
+  Sparkles,
   Trash2,
   UserPlus,
 } from 'lucide-react';
-import { createCustomTrigger, createDefaultProfile } from '../lib/allergenEngine';
+import {
+  createCustomTrigger,
+  createDefaultProfile,
+  getSuggestedAliasesForIngredient,
+} from '../lib/allergenEngine';
+import {
+  clearOffCredentials,
+  loadOffCredentials,
+  saveOffCredentials,
+  subscribeOffCredentials,
+  type OffCredentials,
+} from '../lib/offAuth';
 import type {
-  DietaryPreference,
+  MeasurementUnitDefault,
   PantryMark,
   TriggerKind,
   UserProfile,
@@ -22,6 +39,8 @@ interface ProfileManagerProps {
   profiles: UserProfile[];
   activeProfile: UserProfile;
   pantryMarks: Record<string, PantryMark>;
+  defaultMeasurementUnit?: MeasurementUnitDefault;
+  onChangeDefaultMeasurementUnit?: (unit: MeasurementUnitDefault) => void;
   onSelectProfile: (profileId: string) => void;
   onUpdateProfile: (updated: UserProfile) => void;
   onCreateProfile: (newProfile: UserProfile) => void;
@@ -34,6 +53,8 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   profiles,
   activeProfile,
   pantryMarks,
+  defaultMeasurementUnit = 'uk',
+  onChangeDefaultMeasurementUnit,
   onSelectProfile,
   onUpdateProfile,
   onCreateProfile,
@@ -47,16 +68,180 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   const [customName, setCustomName] = useState('');
   const [customKind, setCustomKind] = useState<TriggerKind>('intolerance');
   const [customAliases, setCustomAliases] = useState('');
+  const [suggestedAliases, setSuggestedAliases] = useState<string[]>([]);
+  const [selectedSuggestions, setSelectedSuggestions] = useState<string[]>([]);
+  const [isLoadingAliases, setIsLoadingAliases] = useState(false);
+  const [aliasNotice, setAliasNotice] = useState<string | null>(null);
   const [customError, setCustomError] = useState<string | null>(null);
 
   const [expandedTriggerId, setExpandedTriggerId] = useState<string | null>(null);
+  const [editingCustomId, setEditingCustomId] = useState<string | null>(null);
+  const [editingTermsText, setEditingTermsText] = useState('');
+  const [editingExtraAliases, setEditingExtraAliases] = useState<string[]>([]);
+  const [isLoadingEditAliases, setIsLoadingEditAliases] = useState(false);
+
+  // Open Food Facts Account State
+  const [offCreds, setOffCreds] = useState<OffCredentials | null>(() =>
+    loadOffCredentials()
+  );
+  const [offUsernameInput, setOffUsernameInput] = useState('');
+  const [offPasswordInput, setOffPasswordInput] = useState('');
+  const [offLoginBusy, setOffLoginBusy] = useState(false);
+  const [offLoginError, setOffLoginError] = useState<string | null>(null);
+
+  useEffect(() => {
+    return subscribeOffCredentials(setOffCreds);
+  }, []);
+
+  const handleOffSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const username = offUsernameInput.trim();
+    const password = offPasswordInput;
+    if (!username || !password) {
+      setOffLoginError('Enter both your Open Food Facts username and password.');
+      return;
+    }
+
+    setOffLoginBusy(true);
+    setOffLoginError(null);
+    try {
+      const res = await fetch('/api/openfoodfacts/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        username?: string;
+        verifiedAt?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(
+          data.error || 'Could not verify those Open Food Facts credentials.'
+        );
+      }
+
+      const saved: OffCredentials = {
+        username: data.username || username,
+        password,
+        verifiedAt: data.verifiedAt || new Date().toISOString(),
+      };
+      saveOffCredentials(saved);
+      setOffCreds(saved);
+      setOffUsernameInput('');
+      setOffPasswordInput('');
+    } catch (err) {
+      setOffLoginError(
+        err instanceof Error ? err.message : 'Open Food Facts sign-in failed.'
+      );
+    } finally {
+      setOffLoginBusy(false);
+    }
+  };
+
+  const handleOffSignOut = () => {
+    clearOffCredentials();
+    setOffCreds(null);
+    setOffLoginError(null);
+  };
 
   const enabledTriggers = activeProfile.triggers.filter((t) => t.enabled);
   const customTriggers = activeProfile.triggers.filter((t) => t.isCustom);
   const presetTriggers = activeProfile.triggers.filter((t) => !t.isCustom);
+  const nonFoodPresetIds = new Set(['fragrance_allergens', 'cosmetic_sensitizers']);
+  const foodPresetTriggers = presetTriggers.filter((t) => !nonFoodPresetIds.has(t.id));
+  const nonFoodPresetTriggers = presetTriggers.filter((t) => nonFoodPresetIds.has(t.id));
   const pantryList = Object.values(pantryMarks).sort((a, b) =>
     b.updatedAt.localeCompare(a.updatedAt)
   );
+
+  const handleCustomNameChange = (value: string) => {
+    setCustomName(value);
+    setAliasNotice(null);
+    const nextSuggested = getSuggestedAliasesForIngredient(value);
+    setSuggestedAliases(nextSuggested);
+    setSelectedSuggestions(nextSuggested);
+  };
+
+  const handleFindMoreAlternatives = async () => {
+    const trimmed = customName.trim();
+    if (trimmed.length < 2) {
+      setCustomError('Enter an ingredient name first to look up alternative names.');
+      return;
+    }
+    setCustomError(null);
+    setAliasNotice(null);
+    setIsLoadingAliases(true);
+
+    try {
+      const res = await fetch('/api/ingredient-aliases', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ingredient: trimmed }),
+      });
+      const data = (await res.json()) as { error?: string; aliases?: string[] };
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not look up alternative ingredient names.');
+      }
+
+      const incoming = Array.isArray(data.aliases) ? data.aliases : [];
+      const merged = Array.from(new Set([...suggestedAliases, ...incoming])).slice(0, 14);
+      setSuggestedAliases(merged);
+      setSelectedSuggestions((prev) =>
+        Array.from(new Set([...prev, ...incoming])).slice(0, 14)
+      );
+
+      if (incoming.length === 0) {
+        setAliasNotice('No extra label aliases found beyond what is listed.');
+      }
+    } catch (err) {
+      setAliasNotice(
+        err instanceof Error ? err.message : 'Could not fetch alternative ingredient names.'
+      );
+    } finally {
+      setIsLoadingAliases(false);
+    }
+  };
+
+  const handleFindAlternativesForExisting = async (ingredientName: string, currentTermsText: string) => {
+    setIsLoadingEditAliases(true);
+    try {
+      const res = await fetch('/api/ingredient-aliases', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ingredient: ingredientName }),
+      });
+      const data = (await res.json()) as { error?: string; aliases?: string[] };
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not look up alternatives.');
+      }
+      const existingSet = new Set(
+        currentTermsText
+          .split(',')
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean)
+      );
+      const local = getSuggestedAliasesForIngredient(ingredientName);
+      const incoming = Array.isArray(data.aliases) ? data.aliases : [];
+      const merged = Array.from(new Set([...local, ...incoming])).filter(
+        (term) => !existingSet.has(term.toLowerCase())
+      );
+      setEditingExtraAliases(merged.slice(0, 14));
+    } catch (err) {
+      setCustomError(
+        err instanceof Error ? err.message : 'Could not fetch alternative terms.'
+      );
+    } finally {
+      setIsLoadingEditAliases(false);
+    }
+  };
+
+  const handleToggleSuggestion = (term: string) => {
+    setSelectedSuggestions((prev) =>
+      prev.includes(term) ? prev.filter((item) => item !== term) : [...prev, term]
+    );
+  };
 
   const handleToggleTrigger = (triggerId: string) => {
     onUpdateProfile({
@@ -77,17 +262,51 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   };
 
   const handleRemoveCustomTrigger = (triggerId: string) => {
+    if (editingCustomId === triggerId) {
+      setEditingCustomId(null);
+      setEditingTermsText('');
+      setEditingExtraAliases([]);
+    }
     onUpdateProfile({
       ...activeProfile,
       triggers: activeProfile.triggers.filter((t) => t.id !== triggerId),
     });
   };
 
+  const handleSaveCustomTerms = (triggerId: string) => {
+    const trigger = activeProfile.triggers.find((t) => t.id === triggerId);
+    if (!trigger) return;
+    const baseLower = trigger.name.trim().toLowerCase();
+    const parsed = editingTermsText
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    const nextKeywords = Array.from(new Set([baseLower, ...parsed]));
+    const nextAliases = nextKeywords.filter((k) => k !== baseLower);
+
+    onUpdateProfile({
+      ...activeProfile,
+      triggers: activeProfile.triggers.map((t) =>
+        t.id === triggerId
+          ? {
+              ...t,
+              directKeywords: nextKeywords,
+              customAliases: nextAliases,
+              description: `Custom ${t.kind} trigger checking for ${nextKeywords.join(', ')}.`,
+            }
+          : t
+      ),
+    });
+    setEditingCustomId(null);
+    setEditingTermsText('');
+    setEditingExtraAliases([]);
+  };
+
   const handleAddCustomTrigger = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = customName.trim();
     if (trimmed.length < 2) {
-      setCustomError('Enter an ingredient or allergen name (at least 2 characters).');
+      setCustomError('Enter an ingredient or allergen name (at least 2 letters).');
       return;
     }
     const duplicate = activeProfile.triggers.some(
@@ -98,13 +317,21 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
       return;
     }
 
-    const trigger = createCustomTrigger(trimmed, customKind, customAliases);
+    const trigger = createCustomTrigger(
+      trimmed,
+      customKind,
+      customAliases,
+      selectedSuggestions
+    );
     onUpdateProfile({
       ...activeProfile,
       triggers: [...activeProfile.triggers, trigger],
     });
     setCustomName('');
     setCustomAliases('');
+    setSuggestedAliases([]);
+    setSelectedSuggestions([]);
+    setAliasNotice(null);
     setCustomError(null);
   };
 
@@ -119,66 +346,68 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
     setShowNewProfileInput(false);
   };
 
-  const handleSetDietaryPreference = (pref: DietaryPreference) => {
-    onUpdateProfile({
-      ...activeProfile,
-      dietaryPreference: pref,
-    });
-  };
-
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {/* Profile Switcher & Rules */}
-      <section className="bg-white rounded-[28px] p-5 sm:p-6 border border-[#DDE4DE] shadow-xs space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
+      <section className="bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-4">
+        <div className="flex items-center justify-between gap-3">
           <div>
-            <h2 className="text-xl font-bold text-[#191C1A]">Dietary &amp; Allergen Profile</h2>
-            <p className="text-sm text-[#404943] mt-1">
-              Select all allergens, intolerances, and Vegetarian/Vegan rules for CinnaNone to flag.
+            <h2 className="text-lg font-extrabold text-[#1E2421] tracking-tight">
+              My Profile
+            </h2>
+            <p className="text-xs text-[#646E68]">
+              Choose what to flag when scanning.
             </p>
           </div>
 
           <button
             type="button"
             onClick={() => setShowNewProfileInput((prev) => !prev)}
-            className="min-h-[44px] px-4 py-2 rounded-full bg-[#EFF4F0] hover:bg-[#D3E8DD] text-sm font-medium text-[#191C1A] inline-flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors"
+            className="px-3 py-2 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#E4DDD0] text-xs font-bold text-[#1E2421] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
           >
-            <UserPlus className="w-4 h-4" />
+            <UserPlus className="w-3.5 h-3.5" />
             New Profile
           </button>
         </div>
 
         {/* Profile Selector */}
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
           {profiles.map((prof) => {
             const isActive = prof.id === activeProfile.id;
             const count = prof.triggers.filter((t) => t.enabled).length;
             return (
-              <div key={prof.id} className="inline-flex items-center">
+              <div
+                key={prof.id}
+                className={`rounded-2xl border p-3 flex items-center justify-between gap-2 transition-all ${
+                  isActive
+                    ? 'bg-[#E7F2EC]/70 border-[#146C43]'
+                    : 'bg-[#FAF7F2] border-[#E4DDD0] hover:border-[#CFC7B8]'
+                }`}
+              >
                 <button
                   type="button"
                   onClick={() => onSelectProfile(prof.id)}
-                  className={`min-h-[44px] px-4 py-2 rounded-full text-sm font-medium transition-colors inline-flex items-center gap-2 whitespace-nowrap ${
-                    isActive
-                      ? 'bg-[#0D6E52] text-white'
-                      : 'bg-[#EFF4F0] text-[#404943] hover:bg-[#E8EEE9]'
-                  }`}
+                  className="text-left flex-1 min-w-0"
                 >
-                  {isActive && <Check className="w-4 h-4" />}
-                  <span>{prof.name}</span>
-                  <span className={`text-xs ${isActive ? 'text-[#BCEFD8]' : 'text-[#707973]'}`}>
-                    ({count})
+                  <div className="flex items-center gap-1.5">
+                    {isActive && <Check className="w-3.5 h-3.5 text-[#146C43] shrink-0" />}
+                    <span className="text-xs font-extrabold text-[#1E2421] truncate">
+                      {prof.name}
+                    </span>
+                  </div>
+                  <span className="block text-[11px] text-[#646E68] mt-0.5">
+                    {count} active {count === 1 ? 'trigger' : 'triggers'}
                   </span>
                 </button>
+
                 {profiles.length > 1 && isActive && (
                   <button
                     type="button"
                     onClick={() => onDeleteProfile(prof.id)}
                     aria-label={`Delete ${prof.name}`}
-                    title={`Delete ${prof.name}`}
-                    className="ml-1 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-[#707973] hover:text-[#BA1A1A] hover:bg-[#FFDAD6]/60 transition-colors"
+                    className="w-8 h-8 rounded-full text-[#8C948F] hover:text-[#C85A28] hover:bg-[#C85A28]/10 flex items-center justify-center shrink-0"
                   >
-                    <Trash2 className="w-4 h-4" />
+                    <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 )}
               </div>
@@ -189,101 +418,37 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
         {showNewProfileInput && (
           <form
             onSubmit={handleCreateProfileSubmit}
-            className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-[#E8EEE9]"
+            className="flex items-center gap-2 pt-2 border-t border-[#F1ECE3]"
           >
             <input
               type="text"
               value={newProfileName}
               onChange={(e) => setNewProfileName(e.target.value)}
-              placeholder="Profile name (e.g. Family Shop, Kids, Strict Allergy)"
-              className="flex-1 min-h-[44px] px-4 py-2 rounded-xl border border-[#707973]/60 text-sm text-[#191C1A] focus:outline-none focus:ring-2 focus:ring-[#0D6E52]"
+              placeholder="e.g. Kids, Family Shop, Work"
+              className="flex-1 bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] rounded-xl px-3.5 py-2 text-xs text-[#1E2421] outline-none"
             />
             <button
               type="submit"
-              className="min-h-[44px] px-5 py-2 rounded-full bg-[#0D6E52] text-white text-sm font-medium hover:brightness-110 whitespace-nowrap"
+              className="px-4 py-2 rounded-xl bg-[#146C43] hover:bg-[#198251] text-white text-xs font-bold whitespace-nowrap"
             >
-              Create Profile
+              Create
             </button>
           </form>
         )}
 
-        {/* Optional Vegetarian & Vegan Preference Segmented Control */}
-        <div className="rounded-2xl bg-[#EFF4F0] p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-2 text-sm font-semibold text-[#191C1A]">
-              <Leaf className="w-4 h-4 text-[#0D6E52]" />
-              Vegetarian / Vegan Check (Optional)
-            </span>
-            <span className="text-xs text-[#404943]">
-              Turn on to also scan &amp; flag non-vegetarian or non-vegan ingredients
-            </span>
+        {/* Active Triggers & Matching Switches */}
+        <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-3.5 space-y-2.5">
+          <div className="text-[11px] text-[#646E68]">
+            <strong className="text-[#1E2421]">
+              Currently checking ({enabledTriggers.length}):
+            </strong>{' '}
+            {enabledTriggers.length === 0
+              ? 'Select at least one trigger below'
+              : enabledTriggers.map((t) => t.name).join(' · ')}
           </div>
 
-          <div
-            role="group"
-            aria-label="Dietary preference"
-            className="grid grid-cols-1 sm:grid-cols-3 rounded-2xl border border-[#707973]/50 overflow-hidden bg-white"
-          >
-            {(
-              [
-                {
-                  id: 'none',
-                  title: 'Off (Default)',
-                  sub: 'Only check your selected allergens & intolerances',
-                },
-                {
-                  id: 'vegetarian',
-                  title: 'Vegetarian',
-                  sub: 'Flag gelatine, rennet, meat, fish & cochineal',
-                },
-                {
-                  id: 'vegan',
-                  title: 'Vegan',
-                  sub: 'Flag all meat, dairy, eggs, honey & beeswax',
-                },
-              ] as const
-            ).map((opt, idx) => {
-              const active = activeProfile.dietaryPreference === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => handleSetDietaryPreference(opt.id)}
-                  className={`p-3 text-left transition-colors ${
-                    idx > 0 ? 'border-t sm:border-t-0 sm:border-l border-[#707973]/40' : ''
-                  } ${
-                    active
-                      ? 'bg-[#D3E8DD] text-[#0E2018]'
-                      : 'hover:bg-[#F7FAF7] text-[#404943]'
-                  }`}
-                >
-                  <span className="flex items-center gap-1.5 text-sm font-semibold">
-                    {active && <Check className="w-4 h-4 shrink-0" />}
-                    {opt.title}
-                  </span>
-                  <span className="block text-xs mt-0.5 opacity-85">{opt.sub}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Active Triggers Readout & Matching Rules */}
-        <div className="rounded-2xl bg-[#EFF4F0] p-4">
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <span className="text-xs font-semibold text-[#191C1A]">
-              Currently Checking ({enabledTriggers.length}{' '}
-              {enabledTriggers.length === 1 ? 'trigger' : 'triggers'})
-            </span>
-            <span className="text-xs text-[#404943]">
-              {enabledTriggers.length === 0
-                ? 'Select at least one trigger below'
-                : enabledTriggers.map((t) => `${t.name} (${t.kind})`).join(' · ')}
-            </span>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-[#DDE4DE] grid grid-cols-1 md:grid-cols-2 gap-3">
-            <label className="flex items-start gap-3 cursor-pointer p-2.5 rounded-xl hover:bg-white/70 transition-colors">
+          <div className="pt-2 border-t border-[#EAE4D9] space-y-2">
+            <label className="flex items-start gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
                 checked={activeProfile.flagHiddenRisks}
@@ -293,19 +458,19 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                     flagHiddenRisks: e.target.checked,
                   })
                 }
-                className="mt-1 w-4 h-4 accent-[#0D6E52] rounded"
+                className="mt-0.5 w-4 h-4 accent-[#146C43] rounded"
               />
               <span>
-                <span className="block text-sm font-medium text-[#191C1A]">
-                  Flag hidden &amp; ambiguous terms
+                <span className="block text-xs font-bold text-[#1E2421]">
+                  Flag hidden terms
                 </span>
-                <span className="block text-xs text-[#404943] mt-0.5">
-                  Flags UK umbrella terms like &ldquo;Spices&rdquo;, &ldquo;Mixed Spice&rdquo;, &ldquo;Spice Extracts&rdquo;, and &ldquo;Flavourings&rdquo;.
+                <span className="block text-[11px] text-[#646E68]">
+                  Warns on general spice words like &ldquo;Spices&rdquo;, &ldquo;Mixed Spice&rdquo;, and &ldquo;Chai&rdquo;.
                 </span>
               </span>
             </label>
 
-            <label className="flex items-start gap-3 cursor-pointer p-2.5 rounded-xl hover:bg-white/70 transition-colors">
+            <label className="flex items-start gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
                 checked={activeProfile.flagMayContain}
@@ -315,69 +480,266 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                     flagMayContain: e.target.checked,
                   })
                 }
-                className="mt-1 w-4 h-4 accent-[#0D6E52] rounded"
+                className="mt-0.5 w-4 h-4 accent-[#146C43] rounded"
               />
               <span>
-                <span className="block text-sm font-medium text-[#191C1A]">
-                  Flag &ldquo;May contain&rdquo; trace warnings
+                <span className="block text-xs font-bold text-[#1E2421]">
+                  Flag &ldquo;May contain&rdquo; warnings
                 </span>
-                <span className="block text-xs text-[#404943] mt-0.5">
-                  Warns when factory cross-contamination statements match your allergens or intolerances.
+                <span className="block text-[11px] text-[#646E68]">
+                  Warns when factory trace notes match your list.
                 </span>
               </span>
             </label>
           </div>
         </div>
+
+        {/* Recipe Measurements Default */}
+        {onChangeDefaultMeasurementUnit && (
+          <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-3.5 space-y-2.5">
+            <div>
+              <h3 className="text-xs font-extrabold text-[#1E2421]">
+                Recipe Measurements Default
+              </h3>
+              <p className="text-[11px] text-[#646E68]">
+                Choose how imported recipes open by default (you can still switch individual recipes anytime).
+              </p>
+            </div>
+            <div
+              role="group"
+              aria-label="Default recipe measurement system"
+              className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#EFEAE1]"
+            >
+              <button
+                type="button"
+                aria-pressed={defaultMeasurementUnit === 'uk'}
+                onClick={() => onChangeDefaultMeasurementUnit('uk')}
+                className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-colors ${
+                  defaultMeasurementUnit === 'uk'
+                    ? 'bg-white text-[#146C43] shadow-2xs'
+                    : 'text-[#646E68] hover:text-[#1E2421]'
+                }`}
+              >
+                UK Metric (g, ml, °C)
+              </button>
+              <button
+                type="button"
+                aria-pressed={defaultMeasurementUnit === 'original'}
+                onClick={() => onChangeDefaultMeasurementUnit('original')}
+                className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-colors ${
+                  defaultMeasurementUnit === 'original'
+                    ? 'bg-white text-[#C85A28] shadow-2xs'
+                    : 'text-[#646E68] hover:text-[#1E2421]'
+                }`}
+              >
+                Original / US (cups, °F)
+              </button>
+            </div>
+          </div>
+        )}
       </section>
 
-      {/* Add Custom Allergen / Intolerance */}
-      <section className="bg-white rounded-[28px] p-5 sm:p-6 border border-[#DDE4DE] shadow-xs">
-        <h3 className="text-base font-semibold text-[#191C1A]">
-          Add Custom Allergen or Intolerance
-        </h3>
-        <p className="text-xs text-[#404943] mt-1">
-          Add any specific ingredient, spice, E-number, or additive not in the standard UK list (e.g., nutmeg, coriander, sorbitol, palm oil, MSG, apple).
-        </p>
-
-        <form onSubmit={handleAddCustomTrigger} className="mt-4 grid grid-cols-1 md:grid-cols-12 gap-3">
-          <div className="md:col-span-4">
-            <label htmlFor="custom-trigger-name" className="block text-xs font-medium text-[#404943] mb-1">
-              Ingredient / Allergen Name
-            </label>
-            <input
-              id="custom-trigger-name"
-              type="text"
-              value={customName}
-              onChange={(e) => setCustomName(e.target.value)}
-              placeholder="e.g. Coriander, MSG, Apple"
-              className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-[#707973]/60 text-sm text-[#191C1A] focus:outline-none focus:ring-2 focus:ring-[#0D6E52]"
-            />
+      {/* Open Food Facts Account Login */}
+      <section
+        aria-label="Open Food Facts account"
+        className="bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-3"
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-[#E7F2EC] text-[#146C43] flex items-center justify-center shrink-0">
+              <Globe className="w-4 h-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-extrabold text-[#1E2421]">
+                Open Food Facts Account
+              </h3>
+              <p className="text-[11px] text-[#646E68]">
+                Sign in once here to submit scanned label updates automatically.
+              </p>
+            </div>
           </div>
+        </div>
 
-          <div className="md:col-span-4">
-            <label htmlFor="custom-trigger-aliases" className="block text-xs font-medium text-[#404943] mb-1">
-              Optional Extra Keywords / E-numbers
-            </label>
+        {offCreds ? (
+          <div className="rounded-2xl bg-[#E7F2EC]/70 border border-[#146C43]/30 p-3 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <CheckCircle2 className="w-4 h-4 text-[#146C43] shrink-0" />
+              <div className="min-w-0">
+                <div className="text-xs font-extrabold text-[#1E2421] truncate">
+                  Signed in as {offCreds.username}
+                </div>
+                <div className="text-[11px] text-[#646E68]">
+                  Used automatically when updating or adding products
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleOffSignOut}
+              className="px-3 py-1.5 rounded-xl bg-white hover:bg-[#FAF7F2] border border-[#DDD6C9] text-xs font-bold text-[#B04819] inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Sign Out
+            </button>
+          </div>
+        ) : (
+          <form onSubmit={handleOffSignIn} className="space-y-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <input
+                type="text"
+                value={offUsernameInput}
+                onChange={(e) => setOffUsernameInput(e.target.value)}
+                placeholder="Open Food Facts username"
+                autoComplete="username"
+                aria-label="Open Food Facts username"
+                className="bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] rounded-xl px-3.5 py-2.5 text-xs text-[#1E2421] outline-none"
+              />
+              <input
+                type="password"
+                value={offPasswordInput}
+                onChange={(e) => setOffPasswordInput(e.target.value)}
+                placeholder="Password"
+                autoComplete="current-password"
+                aria-label="Open Food Facts password"
+                className="bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] rounded-xl px-3.5 py-2.5 text-xs text-[#1E2421] outline-none"
+              />
+            </div>
+
+            {offLoginError && (
+              <p role="alert" className="text-xs font-medium text-[#C85A28]">
+                {offLoginError}
+              </p>
+            )}
+
+            <div className="flex items-center justify-between gap-2">
+              <a
+                href="https://world.openfoodfacts.org/cgi/user.pl"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[11px] font-semibold text-[#146C43] hover:underline inline-flex items-center gap-1"
+              >
+                Create free account
+                <ExternalLink className="w-3 h-3" />
+              </a>
+
+              <button
+                type="submit"
+                disabled={offLoginBusy}
+                className="px-4 py-2 rounded-xl bg-[#1E2421] hover:bg-[#2F3733] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                {offLoginBusy ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Globe className="w-3.5 h-3.5" />
+                )}
+                {offLoginBusy ? 'Signing in...' : 'Sign In'}
+              </button>
+            </div>
+          </form>
+        )}
+      </section>
+
+      {/* Add Custom Ingredient */}
+      <section className="bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-3">
+        <div>
+          <h3 className="text-sm font-extrabold text-[#1E2421]">Add Custom Ingredient</h3>
+          <p className="text-[11px] text-[#646E68]">
+            Add any spice, additive, or ingredient (e.g. cinnamon, coriander, MSG).
+          </p>
+        </div>
+
+        <form onSubmit={handleAddCustomTrigger} className="space-y-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={customName}
+                onChange={(e) => handleCustomNameChange(e.target.value)}
+                placeholder="Ingredient name (e.g. Cinnamon, Corn, MSG)"
+                className="flex-1 min-w-0 bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] rounded-xl px-3.5 py-2.5 text-xs text-[#1E2421] outline-none"
+              />
+              <button
+                type="button"
+                disabled={isLoadingAliases || customName.trim().length < 2}
+                onClick={handleFindMoreAlternatives}
+                title="Look up alternative label names & derivatives"
+                className="px-2.5 py-2.5 rounded-xl bg-[#E7F2EC] hover:bg-[#D5E9DE] disabled:opacity-50 text-[#146C43] text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+              >
+                {isLoadingAliases ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                {isLoadingAliases ? 'Finding...' : 'Aliases'}
+              </button>
+            </div>
             <input
-              id="custom-trigger-aliases"
               type="text"
               value={customAliases}
               onChange={(e) => setCustomAliases(e.target.value)}
-              placeholder="e.g. cilantro, e621, yeast"
-              className="w-full min-h-[44px] px-4 py-2 rounded-xl border border-[#707973]/60 text-sm text-[#191C1A] focus:outline-none focus:ring-2 focus:ring-[#0D6E52]"
+              placeholder="Extra terms / E-numbers (comma-separated)"
+              className="w-full bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] rounded-xl px-3.5 py-2.5 text-xs text-[#1E2421] outline-none"
             />
           </div>
 
-          <div className="md:col-span-2">
-            <span className="block text-xs font-medium text-[#404943] mb-1">Type</span>
-            <div className="grid grid-cols-2 rounded-xl border border-[#707973]/60 overflow-hidden min-h-[44px]">
+          {aliasNotice && (
+            <p className="text-[11px] font-medium text-[#646E68]">{aliasNotice}</p>
+          )}
+
+          {suggestedAliases.length > 0 && (
+            <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-[#1E2421]">
+                  Potential alternative names &amp; derivatives ({selectedSuggestions.length}/{suggestedAliases.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedSuggestions(
+                      selectedSuggestions.length === suggestedAliases.length
+                        ? []
+                        : [...suggestedAliases]
+                    )
+                  }
+                  className="text-[11px] font-semibold text-[#146C43] hover:underline"
+                >
+                  {selectedSuggestions.length === suggestedAliases.length
+                    ? 'Clear all'
+                    : 'Select all'}
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {suggestedAliases.map((term) => {
+                  const active = selectedSuggestions.includes(term);
+                  return (
+                    <button
+                      key={term}
+                      type="button"
+                      onClick={() => handleToggleSuggestion(term)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 transition-colors ${
+                        active
+                          ? 'bg-[#E7F2EC] text-[#146C43] border border-[#146C43]/30'
+                          : 'bg-white text-[#646E68] border border-[#DDD6C9]'
+                      }`}
+                    >
+                      {active && <Check className="w-3 h-3 shrink-0" />}
+                      {term}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="flex items-center gap-2">
+            <div className="inline-flex rounded-xl border border-[#DDD6C9] overflow-hidden bg-[#FAF7F2]">
               <button
                 type="button"
                 onClick={() => setCustomKind('allergy')}
-                className={`text-xs font-medium transition-colors ${
+                className={`px-3 py-2 text-xs font-bold transition-colors ${
                   customKind === 'allergy'
-                    ? 'bg-[#D3E8DD] text-[#0E2018]'
-                    : 'bg-white text-[#404943] hover:bg-[#EFF4F0]'
+                    ? 'bg-[#146C43] text-white'
+                    : 'text-[#646E68] hover:text-[#1E2421]'
                 }`}
               >
                 Allergy
@@ -385,243 +747,446 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
               <button
                 type="button"
                 onClick={() => setCustomKind('intolerance')}
-                className={`text-xs font-medium border-l border-[#707973]/40 transition-colors ${
+                className={`px-3 py-2 text-xs font-bold border-l border-[#DDD6C9] transition-colors ${
                   customKind === 'intolerance'
-                    ? 'bg-[#D3E8DD] text-[#0E2018]'
-                    : 'bg-white text-[#404943] hover:bg-[#EFF4F0]'
+                    ? 'bg-[#146C43] text-white'
+                    : 'text-[#646E68] hover:text-[#1E2421]'
                 }`}
               >
-                Intol.
+                Intolerance
               </button>
             </div>
-          </div>
 
-          <div className="md:col-span-2 flex items-end">
             <button
               type="submit"
-              className="w-full min-h-[44px] px-4 py-2 rounded-full bg-[#0D6E52] text-white text-sm font-medium hover:brightness-110 transition-all inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+              className="flex-1 py-2 px-4 rounded-xl bg-[#1E2421] hover:bg-[#2F3733] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
             >
-              <Plus className="w-4 h-4" />
+              <Plus className="w-3.5 h-3.5" />
               Add Trigger
             </button>
           </div>
         </form>
 
         {customError && (
-          <p role="alert" className="mt-2 text-xs text-[#BA1A1A]">
+          <p role="alert" className="text-xs font-medium text-[#C85A28]">
             {customError}
           </p>
         )}
 
         {customTriggers.length > 0 && (
-          <div className="mt-5 pt-4 border-t border-[#E8EEE9] space-y-2">
-            <h4 className="text-xs font-semibold text-[#404943]">Your Custom Triggers</h4>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-              {customTriggers.map((trigger) => (
-                <div
-                  key={trigger.id}
-                  className={`flex items-center justify-between gap-3 p-3.5 rounded-2xl border ${
-                    trigger.enabled
-                      ? 'border-[#0D6E52]/40 bg-[#BCEFD8]/30'
-                      : 'border-[#DDE4DE] bg-white'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => handleToggleTrigger(trigger.id)}
-                    className="flex items-center gap-3 text-left min-w-0 flex-1 min-h-[40px]"
-                  >
-                    <span
-                      className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${
-                        trigger.enabled
-                          ? 'bg-[#0D6E52] border-[#0D6E52] text-white'
-                          : 'border-[#707973] bg-white'
-                      }`}
-                    >
-                      {trigger.enabled && <Check className="w-3.5 h-3.5" />}
-                    </span>
-                    <span className="min-w-0">
-                      <span className="block text-sm font-medium text-[#191C1A] truncate">
-                        {trigger.name}{' '}
-                        <span className="text-xs font-normal text-[#404943]">
-                          · {trigger.kind}
-                        </span>
-                      </span>
-                      <span className="block text-xs text-[#404943] truncate">
-                        Checks: {trigger.directKeywords.join(', ')}
-                      </span>
-                    </span>
-                  </button>
+          <div className="pt-2 border-t border-[#F1ECE3] space-y-2">
+            <span className="block text-[10px] font-bold uppercase tracking-wider text-[#6E7771]">
+              Custom Triggers
+            </span>
+            <div className="space-y-2">
+              {customTriggers.map((trigger) => {
+                const isEditingTerms = editingCustomId === trigger.id;
+                const localExtra = getSuggestedAliasesForIngredient(trigger.name).filter(
+                  (s) => !trigger.directKeywords.includes(s)
+                );
+                const extraSuggested = Array.from(
+                  new Set([
+                    ...localExtra,
+                    ...(isEditingTerms ? editingExtraAliases : []),
+                  ])
+                ).filter((s) => !trigger.directKeywords.includes(s));
 
-                  <button
-                    type="button"
-                    onClick={() => handleRemoveCustomTrigger(trigger.id)}
-                    aria-label={`Remove ${trigger.name}`}
-                    className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full text-[#707973] hover:text-[#BA1A1A] hover:bg-[#FFDAD6]/60 transition-colors shrink-0"
+                return (
+                  <div
+                    key={trigger.id}
+                    className={`p-3 rounded-2xl border space-y-2 ${
+                      trigger.enabled
+                        ? 'border-[#146C43]/40 bg-[#E7F2EC]/60'
+                        : 'border-[#EAE4D9] bg-[#FAF7F2]'
+                    }`}
                   >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              ))}
+                    <div className="flex items-center justify-between gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleTrigger(trigger.id)}
+                        className="flex items-center gap-2.5 text-left min-w-0 flex-1"
+                      >
+                        <span
+                          className={`w-4.5 h-4.5 rounded-md border flex items-center justify-center shrink-0 ${
+                            trigger.enabled
+                              ? 'bg-[#146C43] border-[#146C43] text-white'
+                              : 'border-[#98A09B] bg-white'
+                          }`}
+                        >
+                          {trigger.enabled && <Check className="w-3 h-3" />}
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block text-xs font-extrabold text-[#1E2421] truncate">
+                            {trigger.name}{' '}
+                            <span className="font-normal text-[#646E68]">· {trigger.kind}</span>
+                          </span>
+                          <span className="block text-[11px] text-[#646E68] line-clamp-2">
+                            {trigger.directKeywords.join(', ')}
+                          </span>
+                        </span>
+                      </button>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isEditingTerms) {
+                              setEditingCustomId(null);
+                              setEditingTermsText('');
+                              setEditingExtraAliases([]);
+                            } else {
+                              setEditingCustomId(trigger.id);
+                              setEditingTermsText(trigger.directKeywords.join(', '));
+                              setEditingExtraAliases([]);
+                            }
+                          }}
+                          className="px-2 py-1 rounded-lg text-[11px] font-semibold text-[#146C43] hover:bg-white/80"
+                        >
+                          {isEditingTerms ? 'Close' : 'Edit terms'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveCustomTrigger(trigger.id)}
+                          aria-label={`Remove ${trigger.name}`}
+                          className="w-8 h-8 rounded-full text-[#8C948F] hover:text-[#C85A28] hover:bg-[#C85A28]/10 flex items-center justify-center shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isEditingTerms && (
+                      <div className="pt-2 border-t border-[#E4DDD0] space-y-2">
+                        <input
+                          type="text"
+                          value={editingTermsText}
+                          onChange={(e) => setEditingTermsText(e.target.value)}
+                          placeholder="Comma-separated terms to search for..."
+                          className="w-full bg-white border border-[#DDD6C9] focus:border-[#146C43] rounded-xl px-3 py-2 text-xs text-[#1E2421] outline-none"
+                        />
+                        {extraSuggested.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {extraSuggested.map((term) => (
+                              <button
+                                key={term}
+                                type="button"
+                                onClick={() =>
+                                  setEditingTermsText((prev) =>
+                                    prev.trim() ? `${prev.trim()}, ${term}` : term
+                                  )
+                                }
+                                className="px-2 py-0.5 rounded-md bg-white border border-[#DDD6C9] text-[10px] font-semibold text-[#146C43] hover:bg-[#E7F2EC]"
+                              >
+                                + {term}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <div className="flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            disabled={isLoadingEditAliases}
+                            onClick={() =>
+                              handleFindAlternativesForExisting(trigger.name, editingTermsText)
+                            }
+                            className="px-2.5 py-1.5 rounded-lg bg-white border border-[#DDD6C9] text-[11px] font-bold text-[#146C43] hover:bg-[#E7F2EC] inline-flex items-center gap-1 disabled:opacity-50"
+                          >
+                            {isLoadingEditAliases ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Sparkles className="w-3 h-3" />
+                            )}
+                            {isLoadingEditAliases ? 'Finding...' : 'Find alternatives'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSaveCustomTerms(trigger.id)}
+                            className="px-3 py-1.5 rounded-lg bg-[#146C43] text-white text-[11px] font-bold"
+                          >
+                            Save Terms
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
       </section>
 
-      {/* Standard UK Allergens & Intolerances Presets */}
-      <section className="bg-white rounded-[28px] p-5 sm:p-6 border border-[#DDE4DE] shadow-xs">
-        <div className="mb-4">
-          <h3 className="text-base font-semibold text-[#191C1A]">
-            UK Allergens &amp; Common Intolerances
-          </h3>
-          <p className="text-xs text-[#404943] mt-1">
-            Includes Cinnamon (pre-enabled) plus the 14 UK regulated allergens and common sensitivities.
-          </p>
-        </div>
+      {/* Preset Allergens & Intolerances */}
+      <section className="bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-4">
+        <div className="space-y-3">
+          <div>
+            <h3 className="text-sm font-extrabold text-[#1E2421]">
+              Food Allergens &amp; Intolerances
+            </h3>
+            <p className="text-[11px] text-[#646E68]">
+              Tap any item to turn flagging on or off. Food triggers also recognise cosmetic INCI names (e.g. Cinnamal, Prunus Amygdalus, Triticum Vulgare).
+            </p>
+          </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-          {presetTriggers.map((trigger) => {
-            const isExpanded = expandedTriggerId === trigger.id;
-            return (
-              <div
-                key={trigger.id}
-                className={`rounded-2xl border p-4 transition-colors ${
-                  trigger.enabled
-                    ? 'border-[#0D6E52]/40 bg-[#BCEFD8]/25'
-                    : 'border-[#DDE4DE] bg-white hover:bg-[#F7FAF7]'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-2">
+          <div className="space-y-2">
+            {foodPresetTriggers.map((trigger) => {
+              const isExpanded = expandedTriggerId === trigger.id;
+              return (
+                <div
+                  key={trigger.id}
+                  className={`rounded-2xl border p-3 transition-colors ${
+                    trigger.enabled
+                      ? 'border-[#146C43]/40 bg-[#E7F2EC]/55'
+                      : 'border-[#EAE4D9] bg-[#FAF7F2]'
+                  }`}
+                >
                   <button
                     type="button"
                     onClick={() => handleToggleTrigger(trigger.id)}
-                    className="flex items-start gap-3 text-left flex-1 min-w-0"
+                    className="flex items-start gap-2.5 text-left w-full"
                   >
                     <span
-                      className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${
+                      className={`mt-0.5 w-4.5 h-4.5 rounded-md border flex items-center justify-center shrink-0 ${
                         trigger.enabled
-                          ? 'bg-[#0D6E52] border-[#0D6E52] text-white'
-                          : 'border-[#707973] bg-white'
+                          ? 'bg-[#146C43] border-[#146C43] text-white'
+                          : 'border-[#98A09B] bg-white'
                       }`}
                     >
-                      {trigger.enabled && <Check className="w-3.5 h-3.5" />}
+                      {trigger.enabled && <Check className="w-3 h-3" />}
                     </span>
-                    <span className="min-w-0">
-                      <span className="block text-sm font-semibold text-[#191C1A]">
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-xs font-extrabold text-[#1E2421]">
                         {trigger.name}
                       </span>
-                      <span className="block text-xs text-[#404943] mt-0.5 leading-relaxed">
+                      <span className="block text-[11px] text-[#646E68] mt-0.5 leading-snug">
                         {trigger.description}
                       </span>
                     </span>
                   </button>
-                </div>
 
-                <div className="mt-3 pt-2.5 border-t border-[#DDE4DE]/80 flex items-center justify-between gap-2">
-                  <div className="inline-flex rounded-lg border border-[#707973]/40 overflow-hidden bg-white">
+                  <div className="mt-2.5 pt-2 border-t border-[#E4DDD0] flex items-center justify-between gap-2">
+                    <div className="inline-flex rounded-lg border border-[#DDD6C9] overflow-hidden bg-white">
+                      <button
+                        type="button"
+                        onClick={() => handleChangeTriggerKind(trigger.id, 'allergy')}
+                        className={`px-2 py-0.5 text-[10px] font-bold transition-colors ${
+                          trigger.kind === 'allergy'
+                            ? 'bg-[#146C43] text-white'
+                            : 'text-[#646E68] hover:text-[#1E2421]'
+                        }`}
+                      >
+                        Allergy
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleChangeTriggerKind(trigger.id, 'intolerance')}
+                        className={`px-2 py-0.5 text-[10px] font-bold border-l border-[#DDD6C9] transition-colors ${
+                          trigger.kind === 'intolerance'
+                            ? 'bg-[#146C43] text-white'
+                            : 'text-[#646E68] hover:text-[#1E2421]'
+                        }`}
+                      >
+                        Intolerance
+                      </button>
+                    </div>
+
                     <button
                       type="button"
-                      onClick={() => handleChangeTriggerKind(trigger.id, 'allergy')}
-                      className={`px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                        trigger.kind === 'allergy'
-                          ? 'bg-[#D3E8DD] text-[#0E2018]'
-                          : 'text-[#404943] hover:bg-[#EFF4F0]'
-                      }`}
+                      onClick={() => setExpandedTriggerId(isExpanded ? null : trigger.id)}
+                      className="text-[11px] font-semibold text-[#646E68] hover:text-[#1E2421] inline-flex items-center gap-0.5"
                     >
-                      Allergy
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleChangeTriggerKind(trigger.id, 'intolerance')}
-                      className={`px-2.5 py-1 text-[11px] font-medium border-l border-[#707973]/40 transition-colors ${
-                        trigger.kind === 'intolerance'
-                          ? 'bg-[#D3E8DD] text-[#0E2018]'
-                          : 'text-[#404943] hover:bg-[#EFF4F0]'
-                      }`}
-                    >
-                      Intolerance
+                      Terms
+                      {isExpanded ? (
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      )}
                     </button>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => setExpandedTriggerId(isExpanded ? null : trigger.id)}
-                    className="text-xs font-medium text-[#404943] hover:text-[#191C1A] inline-flex items-center gap-1 py-1"
-                  >
-                    Terms
-                    {isExpanded ? (
-                      <ChevronUp className="w-3.5 h-3.5" />
-                    ) : (
-                      <ChevronDown className="w-3.5 h-3.5" />
-                    )}
-                  </button>
-                </div>
-
-                {isExpanded && (
-                  <div className="mt-2.5 pt-2.5 border-t border-[#DDE4DE]/80 text-[11px] text-[#404943] space-y-1.5">
-                    <p>
-                      <span className="font-semibold text-[#191C1A]">Direct matches:</span>{' '}
-                      {trigger.directKeywords.join(', ')}
-                    </p>
-                    {trigger.hiddenRiskKeywords.length > 0 && (
+                  {isExpanded && (
+                    <div className="mt-2 pt-2 border-t border-[#E4DDD0] text-[11px] text-[#646E68] space-y-1">
                       <p>
-                        <span className="font-semibold text-[#191C1A]">Hidden risk terms:</span>{' '}
-                        {trigger.hiddenRiskKeywords.join(', ')}
+                        <strong className="text-[#1E2421]">Direct matches:</strong>{' '}
+                        {trigger.directKeywords.join(', ')}
                       </p>
+                      {trigger.hiddenRiskKeywords.length > 0 && (
+                        <p>
+                          <strong className="text-[#1E2421]">Hidden terms:</strong>{' '}
+                          {trigger.hiddenRiskKeywords.join(', ')}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {nonFoodPresetTriggers.length > 0 && (
+          <div className="pt-3 border-t border-[#F1ECE3] space-y-2.5">
+            <div>
+              <h4 className="text-xs font-extrabold uppercase tracking-wider text-[#1E2421]">
+                Cosmetics, Skincare &amp; Oral Care
+              </h4>
+              <p className="text-[11px] text-[#646E68]">
+                Optional checks for toiletries, lip balm, toothpaste, and skincare products.
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              {nonFoodPresetTriggers.map((trigger) => {
+                const isExpanded = expandedTriggerId === trigger.id;
+                return (
+                  <div
+                    key={trigger.id}
+                    className={`rounded-2xl border p-3 transition-colors ${
+                      trigger.enabled
+                        ? 'border-[#146C43]/40 bg-[#E7F2EC]/55'
+                        : 'border-[#EAE4D9] bg-[#FAF7F2]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleToggleTrigger(trigger.id)}
+                      className="flex items-start gap-2.5 text-left w-full"
+                    >
+                      <span
+                        className={`mt-0.5 w-4.5 h-4.5 rounded-md border flex items-center justify-center shrink-0 ${
+                          trigger.enabled
+                            ? 'bg-[#146C43] border-[#146C43] text-white'
+                            : 'border-[#98A09B] bg-white'
+                        }`}
+                      >
+                        {trigger.enabled && <Check className="w-3 h-3" />}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-xs font-extrabold text-[#1E2421]">
+                          {trigger.name}
+                        </span>
+                        <span className="block text-[11px] text-[#646E68] mt-0.5 leading-snug">
+                          {trigger.description}
+                        </span>
+                      </span>
+                    </button>
+
+                    <div className="mt-2.5 pt-2 border-t border-[#E4DDD0] flex items-center justify-between gap-2">
+                      <div className="inline-flex rounded-lg border border-[#DDD6C9] overflow-hidden bg-white">
+                        <button
+                          type="button"
+                          onClick={() => handleChangeTriggerKind(trigger.id, 'allergy')}
+                          className={`px-2 py-0.5 text-[10px] font-bold transition-colors ${
+                            trigger.kind === 'allergy'
+                              ? 'bg-[#146C43] text-white'
+                              : 'text-[#646E68] hover:text-[#1E2421]'
+                          }`}
+                        >
+                          Allergy
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleChangeTriggerKind(trigger.id, 'intolerance')}
+                          className={`px-2 py-0.5 text-[10px] font-bold border-l border-[#DDD6C9] transition-colors ${
+                            trigger.kind === 'intolerance'
+                              ? 'bg-[#146C43] text-white'
+                              : 'text-[#646E68] hover:text-[#1E2421]'
+                          }`}
+                        >
+                          Intolerance
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setExpandedTriggerId(isExpanded ? null : trigger.id)}
+                        className="text-[11px] font-semibold text-[#646E68] hover:text-[#1E2421] inline-flex items-center gap-0.5"
+                      >
+                        Terms
+                        {isExpanded ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
+
+                    {isExpanded && (
+                      <div className="mt-2 pt-2 border-t border-[#E4DDD0] text-[11px] text-[#646E68] space-y-1">
+                        <p>
+                          <strong className="text-[#1E2421]">Direct matches:</strong>{' '}
+                          {trigger.directKeywords.join(', ')}
+                        </p>
+                        {trigger.hiddenRiskKeywords.length > 0 && (
+                          <p>
+                            <strong className="text-[#1E2421]">Hidden terms:</strong>{' '}
+                            {trigger.hiddenRiskKeywords.join(', ')}
+                          </p>
+                        )}
+                      </div>
                     )}
                   </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </section>
 
-      {/* Saved Safe & Avoid Pantry Marks */}
+      {/* Saved Safe / Avoid Marks */}
       {pantryList.length > 0 && (
-        <section className="bg-white rounded-[28px] p-5 sm:p-6 border border-[#DDE4DE] shadow-xs">
-          <h3 className="text-base font-semibold text-[#191C1A]">
-            Saved Pantry Products ({pantryList.length})
-          </h3>
-          <p className="text-xs text-[#404943] mt-1">
-            Products you personally marked as Safe or Avoid after checking the label.
-          </p>
+        <section className="bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-3">
+          <div>
+            <h3 className="text-sm font-extrabold text-[#1E2421]">
+              Personal Marks ({pantryList.length})
+            </h3>
+            <p className="text-[11px] text-[#646E68]">
+              Items you marked as Safe or Avoid.
+            </p>
+          </div>
 
-          <div className="mt-4 divide-y divide-[#E8EEE9] border border-[#DDE4DE] rounded-2xl overflow-hidden">
+          <div className="space-y-2">
             {pantryList.map((item) => (
               <div
                 key={item.barcode}
-                className="flex items-center justify-between gap-3 px-4 py-3 bg-white hover:bg-[#F7FAF7]"
+                className="flex items-center justify-between gap-2.5 p-3 rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9]"
               >
                 <button
                   type="button"
                   onClick={() => onSelectBarcode(item.barcode)}
-                  className="flex items-start gap-3 text-left flex-1 min-w-0"
+                  className="flex items-start gap-2.5 text-left flex-1 min-w-0"
                 >
                   <span
-                    className={`mt-0.5 w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                    className={`mt-0.5 w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
                       item.status === 'safe'
-                        ? 'bg-[#BCEFD8] text-[#002116]'
-                        : 'bg-[#FFDAD6] text-[#410002]'
+                        ? 'bg-[#E7F2EC] text-[#146C43]'
+                        : item.status === 'avoid'
+                          ? 'bg-[#C85A28]/15 text-[#B04819]'
+                          : 'bg-amber-500/15 text-amber-800'
                     }`}
                   >
                     {item.status === 'safe' ? (
                       <BookmarkCheck className="w-4 h-4" />
-                    ) : (
+                    ) : item.status === 'avoid' ? (
                       <BookmarkX className="w-4 h-4" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4" />
                     )}
                   </span>
                   <span className="min-w-0">
-                    <span className="block text-sm font-medium text-[#191C1A] truncate">
+                    <span className="block text-xs font-extrabold text-[#1E2421] truncate">
                       {item.productName}
                     </span>
-                    <span className="block text-xs text-[#404943]">
-                      {item.status === 'safe' ? 'Saved Safe' : 'Marked Avoid'} · EAN{' '}
-                      <span className="font-mono tabular-nums">{item.barcode}</span>
-                      {item.brand ? ` · ${item.brand}` : ''}
+                    <span className="block text-[11px] text-[#646E68]">
+                      {item.status === 'safe'
+                        ? 'Marked Safe'
+                        : item.status === 'avoid'
+                          ? 'Marked Avoid'
+                          : 'Needs Details'}{' '}
+                      · <span className="font-mono tabular-nums">{item.barcode}</span>
                     </span>
                     {item.note && (
-                      <span className="block text-xs text-[#191C1A] mt-1">{item.note}</span>
+                      <span className="block text-[11px] text-[#1E2421] mt-0.5">{item.note}</span>
                     )}
                   </span>
                 </button>
@@ -629,10 +1194,10 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                 <button
                   type="button"
                   onClick={() => onRemovePantryMark(item.barcode)}
-                  aria-label={`Remove ${item.productName} from pantry list`}
-                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-[#707973] hover:text-[#BA1A1A] hover:bg-[#FFDAD6]/60 shrink-0"
+                  aria-label={`Remove ${item.productName} mark`}
+                  className="w-8 h-8 rounded-full text-[#8C948F] hover:text-[#C85A28] hover:bg-[#C85A28]/10 flex items-center justify-center shrink-0"
                 >
-                  <Trash2 className="w-4 h-4" />
+                  <Trash2 className="w-3.5 h-3.5" />
                 </button>
               </div>
             ))}

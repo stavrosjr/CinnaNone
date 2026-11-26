@@ -1,0 +1,500 @@
+export interface PreparedOcrImage {
+  imageBase64: string;
+  mimeType: string;
+}
+
+const MAX_RAW_FALLBACK_BYTES = 3_500_000;
+const MAX_CANVAS_PIXELS = 2_600_000; // Safe ceiling for mobile WebKit GPU canvas memory
+const IMAGE_DECODE_TIMEOUT_MS = 15_000;
+
+function releaseCanvas(canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D | null): void {
+  try {
+    ctx?.clearRect(0, 0, canvas.width, canvas.height);
+  } catch {
+    // Ignore context clear errors
+  }
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DOMException('Image processing cancelled.', 'AbortError');
+  }
+}
+
+function computeBoundedDimensions(
+  width: number,
+  height: number,
+  maxEdge: number,
+  maxPixels = MAX_CANVAS_PIXELS
+): { targetW: number; targetH: number } {
+  const safeW = Math.max(1, width || 1);
+  const safeH = Math.max(1, height || 1);
+  const longest = Math.max(safeW, safeH);
+  let scale = longest > maxEdge ? maxEdge / longest : 1;
+  const projectedPixels = safeW * scale * (safeH * scale);
+  if (projectedPixels > maxPixels) {
+    scale *= Math.sqrt(maxPixels / projectedPixels);
+  }
+  return {
+    targetW: Math.max(1, Math.round(safeW * scale)),
+    targetH: Math.max(1, Math.round(safeH * scale)),
+  };
+}
+
+function canvasToBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    try {
+      canvas.toBlob((blob) => resolve(blob && blob.size > 0 ? blob : null), 'image/jpeg', quality);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function blobToDataUrl(blob: Blob, signal?: AbortSignal): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Image processing cancelled.', 'AbortError'));
+      return;
+    }
+    const reader = new FileReader();
+    const onAbort = () => {
+      try {
+        reader.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      reject(new DOMException('Image processing cancelled.', 'AbortError'));
+    };
+    const cleanup = () => {
+      reader.onload = null;
+      reader.onerror = null;
+      signal?.removeEventListener('abort', onAbort);
+    };
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      cleanup();
+      if (!result || result === 'data:,') {
+        reject(new Error('Could not encode processed image.'));
+        return;
+      }
+      resolve(result);
+    };
+    reader.onerror = () => {
+      cleanup();
+      reject(new Error('Could not read the processed image.'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    reader.readAsDataURL(blob);
+  });
+}
+
+function drawAndFreeSourceToCanvas(
+  source: CanvasImageSource,
+  width: number,
+  height: number,
+  maxEdge: number,
+  releaseSource: () => void
+): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } {
+  const { targetW, targetH } = computeBoundedDimensions(width, height, maxEdge);
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    releaseSource();
+    releaseCanvas(canvas, null);
+    throw new Error('Could not prepare image canvas.');
+  }
+
+  try {
+    // White background ensures transparent PNGs flatten cleanly into JPEG
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(source, 0, 0, targetW, targetH);
+  } catch (err) {
+    releaseCanvas(canvas, ctx);
+    throw err;
+  } finally {
+    // Immediately drop decoded source bitmap/image BEFORE encoding canvas to keep peak RAM low
+    releaseSource();
+  }
+
+  return { canvas, ctx };
+}
+
+async function encodeSourceToJpegBlob(
+  source: CanvasImageSource,
+  width: number,
+  height: number,
+  maxEdge: number,
+  quality: number,
+  releaseSource: () => void
+): Promise<Blob> {
+  const { canvas, ctx } = drawAndFreeSourceToCanvas(
+    source,
+    width,
+    height,
+    maxEdge,
+    releaseSource
+  );
+  try {
+    const blob = await canvasToBlob(canvas, quality);
+    if (blob) return blob;
+    throw new Error('Canvas failed to encode JPEG.');
+  } finally {
+    releaseCanvas(canvas, ctx);
+  }
+}
+
+function readRawFileAsDataUrl(file: File, signal?: AbortSignal): Promise<PreparedOcrImage> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Image processing cancelled.', 'AbortError'));
+      return;
+    }
+    const reader = new FileReader();
+    const onAbort = () => {
+      try {
+        reader.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      reject(new DOMException('Image processing cancelled.', 'AbortError'));
+    };
+    const cleanup = () => {
+      reader.onload = null;
+      reader.onerror = null;
+      signal?.removeEventListener('abort', onAbort);
+    };
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      cleanup();
+      const commaIdx = result.indexOf(',');
+      if (commaIdx === -1 || result.slice(commaIdx + 1).trim().length <= 8) {
+        reject(new Error('The selected image file looks empty or unreadable.'));
+        return;
+      }
+      resolve({
+        imageBase64: result,
+        mimeType: file.type || 'image/jpeg',
+      });
+    };
+    reader.onerror = () => {
+      cleanup();
+      reject(new Error('Could not read the selected image file.'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    reader.readAsDataURL(file);
+  });
+}
+
+function loadHtmlImageFromFile(
+  file: File,
+  signal?: AbortSignal
+): Promise<{ img: HTMLImageElement; cleanup: () => void }> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Image loading cancelled.', 'AbortError'));
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    let settled = false;
+    let timerId: number | null = null;
+
+    const release = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      img.onload = null;
+      img.onerror = null;
+      img.src = '';
+      URL.revokeObjectURL(url);
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      release();
+      reject(new DOMException('Image loading cancelled.', 'AbortError'));
+    };
+
+    timerId = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      release();
+      reject(new Error('Image decoding timed out.'));
+    }, IMAGE_DECODE_TIMEOUT_MS);
+
+    img.onload = () => {
+      if (settled) {
+        release();
+        return;
+      }
+      settled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+      resolve({
+        img,
+        cleanup: release,
+      });
+    };
+
+    img.onerror = () => {
+      if (settled) return;
+      settled = true;
+      release();
+      reject(new Error('Could not decode image.'));
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+    img.src = url;
+  });
+}
+
+async function decodeBoundedBitmap(
+  file: File,
+  maxEdge: number,
+  signal?: AbortSignal
+): Promise<ImageBitmap | null> {
+  throwIfAborted(signal);
+  if (typeof createImageBitmap !== 'function') return null;
+
+  let bitmap: ImageBitmap | null = null;
+  // For large camera photos (>180 KB), ask the native decoder to resize during decode
+  // so 12MP–48MP mobile photos never allocate an uncompressed 48–192 MB RGBA buffer.
+  if (file.size > 180_000) {
+    try {
+      bitmap = await createImageBitmap(file, {
+        imageOrientation: 'from-image',
+        resizeWidth: maxEdge,
+        resizeQuality: 'medium',
+      });
+    } catch {
+      bitmap = null;
+    }
+  }
+
+  if (!bitmap) {
+    try {
+      bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    } catch {
+      return null;
+    }
+  }
+
+  if (signal?.aborted) {
+    bitmap.close();
+    throw new DOMException('Image decoding cancelled.', 'AbortError');
+  }
+
+  return bitmap;
+}
+
+/**
+ * Downscales & JPEG-compresses a camera or gallery photo on-device before uploading
+ * to OCR so large 5-15 MB phone photos shrink to ~70-150 KB without OOM crashes.
+ */
+export async function prepareImageForOcr(
+  file: File,
+  maxEdge = 1080,
+  quality = 0.78,
+  signal?: AbortSignal
+): Promise<PreparedOcrImage> {
+  throwIfAborted(signal);
+
+  const edgeAttempts = Array.from(
+    new Set([maxEdge, Math.min(maxEdge, 960), 720].filter((v) => v > 0))
+  );
+
+  for (const attemptEdge of edgeAttempts) {
+    throwIfAborted(signal);
+    const bitmap = await decodeBoundedBitmap(file, attemptEdge, signal);
+    if (bitmap) {
+      let released = false;
+      const releaseBitmap = () => {
+        if (!released) {
+          released = true;
+          bitmap.close();
+        }
+      };
+      try {
+        const blob = await encodeSourceToJpegBlob(
+          bitmap,
+          bitmap.width,
+          bitmap.height,
+          attemptEdge,
+          quality,
+          releaseBitmap
+        );
+        const imageBase64 = await blobToDataUrl(blob, signal);
+        return { imageBase64, mimeType: 'image/jpeg' };
+      } catch (err) {
+        releaseBitmap();
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        // Retry at smaller dimensions if canvas allocation/encoding failed on mobile WebKit
+      }
+    }
+  }
+
+  try {
+    const { img, cleanup } = await loadHtmlImageFromFile(file, signal);
+    let released = false;
+    const releaseImg = () => {
+      if (!released) {
+        released = true;
+        cleanup();
+      }
+    };
+    try {
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      const blob = await encodeSourceToJpegBlob(img, w, h, Math.min(maxEdge, 1080), quality, releaseImg);
+      const imageBase64 = await blobToDataUrl(blob, signal);
+      return { imageBase64, mimeType: 'image/jpeg' };
+    } catch (err) {
+      releaseImg();
+      throw err;
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    if (file.size <= MAX_RAW_FALLBACK_BYTES) {
+      return readRawFileAsDataUrl(file, signal);
+    }
+    throw new Error(
+      'Could not process that large photo on this device. Try taking a closer shot or choosing a smaller JPEG/PNG image.'
+    );
+  }
+}
+
+/**
+ * Downscales a barcode photo into a memory-safe temporary Object URL before passing to ZXing,
+ * preventing mobile browser crashes caused by drawing 12MP-48MP photos onto a full-res canvas.
+ */
+export async function prepareBarcodeImageUrl(
+  file: File,
+  maxEdge = 1500,
+  signal?: AbortSignal
+): Promise<{ url: string; cleanup: () => void }> {
+  throwIfAborted(signal);
+
+  const edgeAttempts = Array.from(new Set([maxEdge, 1100].filter((v) => v > 0)));
+  for (const attemptEdge of edgeAttempts) {
+    throwIfAborted(signal);
+    const bitmap = await decodeBoundedBitmap(file, attemptEdge, signal);
+    if (bitmap) {
+      let released = false;
+      const releaseBitmap = () => {
+        if (!released) {
+          released = true;
+          bitmap.close();
+        }
+      };
+      try {
+        const blob = await encodeSourceToJpegBlob(
+          bitmap,
+          bitmap.width,
+          bitmap.height,
+          attemptEdge,
+          0.88,
+          releaseBitmap
+        );
+        throwIfAborted(signal);
+        const url = URL.createObjectURL(blob);
+        return { url, cleanup: () => URL.revokeObjectURL(url) };
+      } catch (err) {
+        releaseBitmap();
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      }
+    }
+  }
+
+  // Fallback through HTMLImageElement -> downscaled canvas before ever using raw ObjectURL
+  try {
+    const { img, cleanup } = await loadHtmlImageFromFile(file, signal);
+    let released = false;
+    const releaseImg = () => {
+      if (!released) {
+        released = true;
+        cleanup();
+      }
+    };
+    try {
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      const blob = await encodeSourceToJpegBlob(
+        img,
+        w,
+        h,
+        Math.min(maxEdge, 1280),
+        0.88,
+        releaseImg
+      );
+      throwIfAborted(signal);
+      const url = URL.createObjectURL(blob);
+      return { url, cleanup: () => URL.revokeObjectURL(url) };
+    } catch (err) {
+      releaseImg();
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+  }
+
+  if (file.size <= MAX_RAW_FALLBACK_BYTES) {
+    const url = URL.createObjectURL(file);
+    return { url, cleanup: () => URL.revokeObjectURL(url) };
+  }
+
+  throw new Error(
+    'That barcode photo is too large for your device memory. Try moving closer or choosing a smaller photo.'
+  );
+}
+
+/**
+ * Instantly captures a resized JPEG frame directly from an active <video> element.
+ */
+export function captureVideoFrameForOcr(
+  video: HTMLVideoElement,
+  maxEdge = 1080,
+  quality = 0.8
+): PreparedOcrImage {
+  const width = video.videoWidth || 1280;
+  const height = video.videoHeight || 720;
+  const { targetW, targetH } = computeBoundedDimensions(width, height, maxEdge);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    releaseCanvas(canvas, null);
+    throw new Error('Could not prepare camera capture canvas.');
+  }
+
+  try {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(video, 0, 0, targetW, targetH);
+    const dataUrl = canvas.toDataURL('image/jpeg', quality);
+    if (!dataUrl || dataUrl === 'data:,') {
+      throw new Error('Could not capture frame from camera.');
+    }
+    return {
+      imageBase64: dataUrl,
+      mimeType: 'image/jpeg',
+    };
+  } finally {
+    releaseCanvas(canvas, ctx);
+  }
+}

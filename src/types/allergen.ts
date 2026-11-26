@@ -20,7 +20,15 @@ export type ProductType =
   | 'Drinks & Teas'
   | 'Meals & Ready Foods'
   | 'Baking & Pantry'
+  | 'Toiletries & Skincare'
+  | 'Oral Care & Lip Balm'
+  | 'Medicines & Supplements'
   | 'Other';
+
+export type OpenFactsDatabase =
+  | 'openfoodfacts'
+  | 'openbeautyfacts'
+  | 'openproductsfacts';
 
 export type MatchSeverity = 'direct' | 'hidden_risk' | 'may_contain';
 
@@ -54,6 +62,27 @@ export interface UserProfile {
   triggers: AllergenTrigger[];
 }
 
+export type NutritionBasis = '100g' | '100ml';
+
+export interface NutritionMetrics {
+  energyKcal: number | null;
+  energyKj: number | null;
+  fat: number | null;
+  saturatedFat: number | null;
+  carbohydrates: number | null;
+  sugars: number | null;
+  fibre: number | null;
+  protein: number | null;
+  salt: number | null;
+}
+
+export interface ProductNutrition {
+  basis: NutritionBasis;
+  servingSize: string;
+  per100: NutritionMetrics;
+  perServing?: NutritionMetrics | null;
+}
+
 export interface ProductData {
   barcode: string;
   name: string;
@@ -73,6 +102,43 @@ export interface ProductData {
   stores: string;
   isUkListed: boolean;
   openFoodFactsUrl: string;
+  lastModifiedAt?: string;
+  isUserUpdated?: boolean;
+  customProductType?: ProductType;
+  openFactsDatabase?: OpenFactsDatabase;
+  isNonFood?: boolean;
+  nutrition?: ProductNutrition | null;
+}
+
+export interface NearbyShop {
+  placeId: string;
+  name: string;
+  address: string;
+  primaryTypeLabel: string;
+  distanceMeters: number;
+  googleMapsUri: string | null;
+  storeSlug: string | null;
+}
+
+export type MainSupermarketSlug = 'asda' | 'tesco' | 'sainsburys' | 'morrisons';
+
+export interface SupermarketCacheStatus {
+  slug: MainSupermarketSlug;
+  name: string;
+  cachedCount: number;
+  totalAvailable: number | null;
+  completed: boolean;
+  updatedAt: string | null;
+}
+
+export interface OfflineCacheStats {
+  productCount: number;
+  shopCount: number;
+  radiusMeters: number | null;
+  updatedAt: string | null;
+  closestShop: NearbyShop | null;
+  shops: NearbyShop[];
+  supermarkets: Record<MainSupermarketSlug, SupermarketCacheStatus>;
 }
 
 export interface TriggerMatch {
@@ -91,13 +157,43 @@ export interface HighlightSegment {
   triggerNames: string[];
 }
 
+export interface DietaryReasonItem {
+  term: string;
+  scope: 'vegetarian' | 'vegan' | 'both';
+  reason: string;
+}
+
 export interface DietarySuitability {
   veganStatus: VeganStatus;
   vegetarianStatus: VegetarianStatus;
   nonVegetarianTerms: string[];
   nonVeganOnlyTerms: string[];
   ambiguousTerms: string[];
+  definiteReasons?: DietaryReasonItem[];
+  ambiguousReasons?: DietaryReasonItem[];
   summary: string;
+}
+
+export type AiDietaryFindingStatus =
+  | 'not_vegetarian'
+  | 'not_vegan'
+  | 'maybe_not_vegetarian'
+  | 'maybe_not_vegan'
+  | 'suitable';
+
+export interface AiDietaryFinding {
+  ingredient: string;
+  status: AiDietaryFindingStatus;
+  reason: string;
+  vegetarianAlternative?: string;
+}
+
+export interface AiDietaryCheckResult {
+  vegetarianStatus: 'vegetarian' | 'non_vegetarian' | 'maybe_vegetarian';
+  veganStatus: 'vegan' | 'non_vegan' | 'maybe_vegan';
+  summary: string;
+  findings: AiDietaryFinding[];
+  checkedAt: string;
 }
 
 export interface AnalysisResult {
@@ -109,6 +205,7 @@ export interface AnalysisResult {
   profileName: string;
   activeTriggerCount: number;
   productType: ProductType;
+  isNonFood: boolean;
   dietarySuitability: DietarySuitability;
 }
 
@@ -119,11 +216,12 @@ export interface ScanHistoryItem {
   brand: string;
   thumbnailUrl: string | null;
   productType: ProductType;
+  isNonFood?: boolean;
   verdict: ScanVerdict;
   veganStatus: VeganStatus;
   vegetarianStatus: VegetarianStatus;
   matchedTriggerNames: string[];
-  pantryMark?: 'none' | 'safe' | 'avoid';
+  pantryMark?: 'none' | 'safe' | 'avoid' | 'details';
   note?: string;
   scannedAt: string;
   product: ProductData;
@@ -133,7 +231,201 @@ export interface PantryMark {
   barcode: string;
   productName: string;
   brand: string;
-  status: 'safe' | 'avoid';
+  status: 'safe' | 'avoid' | 'details';
   note: string;
   updatedAt: string;
 }
+
+export type PriceMatchTier = 'exact' | 'equivalent' | 'similar';
+
+export interface SupermarketPriceOffer {
+  storeSlug: string;
+  storeName: string;
+  matchedProductTitle: string;
+  packSize?: string;
+  matchTier: PriceMatchTier;
+  standardPrice: number | null;
+  loyaltyPrice?: number | null;
+  loyaltyScheme?: string | null;
+  unitPriceValue?: number | null;
+  unitPriceLabel?: string | null;
+  unitBase?: 'kg' | 'L' | 'item' | null;
+  currency: string;
+  inStock: boolean;
+  source: 'Trolley.co.uk' | 'Open Prices' | 'Open Food Facts' | 'Lidl UK';
+  checkedDate?: string;
+  storeUrl?: string;
+}
+
+export interface SupermarketComparisonResponse {
+  barcode: string;
+  productName: string;
+  brand?: string;
+  quantity?: string;
+  checkedAt: string;
+  offers: SupermarketPriceOffer[];
+}
+
+export interface PriceSearchItem {
+  id: string;
+  title: string;
+  brand: string;
+  packSize?: string;
+  barcode?: string;
+  stores?: string;
+  imageUrl?: string | null;
+  guidePrice?: number | null;
+  guideUnitLabel?: string | null;
+  source: 'Trolley.co.uk' | 'Lidl UK' | 'Open Food Facts';
+  directProductUrl?: string;
+}
+
+export interface PriceHistoryPoint {
+  price: number;
+  storeName: string;
+  isOffer: boolean;
+  loyaltyScheme: string;
+  checkedAt: string;
+}
+
+export interface ShoppingListItem {
+  id: string;
+  title: string;
+  brand: string;
+  packSize: string;
+  barcode: string;
+  stores: string;
+  imageUrl: string | null;
+  source: string;
+  directProductUrl?: string;
+  bestStoreName: string;
+  bestPrice: number | null;
+  bestUnitPriceLabel?: string;
+  bestLoyaltyScheme?: string;
+  hasSpecialOffer?: boolean;
+  offerSummary?: string;
+  offerStoreName?: string;
+  offerPrice?: number | null;
+  lowestPriceSeen?: number | null;
+  lowestPriceStore?: string;
+  lowestPriceAt?: string;
+  priceHistory?: PriceHistoryPoint[];
+  exactCount: number;
+  lastCheckedAt: string;
+  createdAt: string;
+}
+
+export type RecipeMealFocus = 'any' | 'quick' | 'one_pot' | 'sweet';
+
+export type RecipeDietarySwapMode = 'standard' | 'vegetarian' | 'vegan';
+
+export type RecipeVariationOption = 'all' | 'meat' | 'veg';
+
+export type MeasurementUnitDefault = 'uk' | 'original';
+
+export const RECIPE_CATEGORIES = [
+  'Mains & Dinners',
+  'Pasta & Rice',
+  'Breakfast & Brunch',
+  'Soups & Salads',
+  'Light Bites & Sides',
+  'Baking & Desserts',
+  'Drinks & Smoothies',
+  'Sauces & Basics',
+  'Copycat Recipes',
+  'Other',
+] as const;
+
+export type RecipeCategory = (typeof RECIPE_CATEGORIES)[number];
+
+export interface RecipeIngredientItem {
+  item: string;
+  amount: string;
+  isPlantBased: boolean;
+  vegetarianSwap: string;
+  veganSwap: string;
+  originalItem?: string;
+  originalAmount?: string;
+  ukEquivalentNote?: string;
+  isUkConverted?: boolean;
+  section?: string;
+  variation?: RecipeVariationOption;
+}
+
+export interface RecipeSuggestion {
+  id: string;
+  title: string;
+  summary: string;
+  prepTimeMinutes: number;
+  cookTimeMinutes: number;
+  servings: number;
+  category?: RecipeCategory;
+  matchedUserIngredients: string[];
+  ingredients: RecipeIngredientItem[];
+  steps: string[];
+  stepVariations?: RecipeVariationOption[];
+}
+
+export type RecipeBookStatus = 'favourite' | 'try_later';
+
+export type SavedRecipeSource = 'ai' | 'custom' | 'url' | 'ocr' | 'copycat';
+
+export interface SavedRecipe extends RecipeSuggestion {
+  bookStatus: RecipeBookStatus;
+  source: SavedRecipeSource;
+  sourceUrl?: string;
+  hasNonUkOrigin?: boolean;
+  originalTemperatureNote?: string;
+  originalSteps?: string[];
+  notes?: string;
+  savedAt: string;
+  updatedAt: string;
+}
+
+export interface RecipeItemStorePrice {
+  storeSlug: string;
+  storeName: string;
+  price: number;
+  loyaltyPrice?: number | null;
+  loyaltyScheme?: string | null;
+  unitPriceLabel?: string | null;
+  matchedTitle?: string;
+  packSize?: string;
+  storeUrl?: string;
+}
+
+export interface RecipeChecklistItem {
+  id: string;
+  name: string;
+  amount: string;
+  recipeTitle: string;
+  dietaryMode: RecipeDietarySwapMode;
+  checked: boolean;
+  addedAt: string;
+  priceQuotes?: RecipeItemStorePrice[];
+  priceCheckedAt?: string;
+  priceStatus?: 'idle' | 'loading' | 'loaded' | 'unavailable';
+  matchedProductTitle?: string;
+  matchedPackSize?: string;
+}
+
+export interface SharedRecipeSnapshot {
+  shareId: string;
+  ownerUid: string;
+  title: string;
+  summary: string;
+  category: RecipeCategory;
+  prepTimeMinutes: number;
+  cookTimeMinutes: number;
+  servings: number;
+  ingredients: RecipeIngredientItem[];
+  steps: string[];
+  stepVariations?: RecipeVariationOption[];
+  originalSteps?: string[];
+  hasNonUkOrigin?: boolean;
+  originalTemperatureNote?: string;
+  notes?: string;
+  sharedAt: string;
+}
+
+

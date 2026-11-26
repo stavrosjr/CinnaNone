@@ -1,59 +1,158 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
-  Bookmark,
-  FileText,
-  ScanBarcode,
+  ChefHat,
+  History,
+  LogIn,
+  LogOut,
+  ScanLine,
   Search,
+  ShoppingCart,
   SlidersHorizontal,
+  User as UserIcon,
 } from 'lucide-react';
 import { BarcodeScanner } from './components/BarcodeScanner';
-import { IngredientTextChecker } from './components/IngredientTextChecker';
+import { NearbyShopsCache } from './components/NearbyShopsCache';
+import { PriceCheckView } from './components/PriceCheckView';
 import { ProductSearch } from './components/ProductSearch';
 import { ProfileManager } from './components/ProfileManager';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import { RecipesView } from './components/RecipesView';
 import { SavedScansLibrary } from './components/SavedScansLibrary';
-import { ScanHistory } from './components/ScanHistory';
-import { VerdictPanel } from './components/VerdictPanel';
-import { analyzeProduct } from './lib/allergenEngine';
+import { type AlreadyScannedInfo, ScanResultModal } from './components/ScanResultModal';
+import {
+  extractBestPriceSnapshot,
+  type PriceSnapshotSummary,
+} from './components/SupermarketPriceComparator';
+import { analyzeProduct, formatTriggerDisplayNames } from './lib/allergenEngine';
+import {
+  cacheSingleProductOffline,
+  getOfflineProduct,
+} from './lib/offlineProductCache';
 import { auth, signInWithGoogle, signOutUser } from './lib/firebase';
 import {
+  clearAllScansFromCloud,
   deleteCustomTriggerFromCloud,
   deleteProfileFromCloud,
+  deleteRecipeFromCloud,
   deleteScanFromCloud,
+  deleteShoppingListItemFromCloud,
+  fetchSharedRecipeFromCloud,
   loadCloudProfiles,
   saveUserActiveProfileId,
+  saveUserDefaultMeasurementUnit,
   subscribeToCloudScans,
+  subscribeToRecipeBook,
+  subscribeToShoppingList,
+  syncMissingRecipesToCloud,
   upsertProfileToCloud,
+  upsertRecipeToCloud,
   upsertScanToCloud,
+  upsertShoppingListItemToCloud,
   updateScanPantryMarkInCloud,
 } from './lib/firestoreStore';
+import { classifyRecipeCategory, decodeSharedRecipeUrlParam } from './lib/recipeUtils';
 import {
+  buildInitialShoppingListItem,
+  buildShoppingListItemId,
   loadActiveProfileId,
+  loadDefaultMeasurementUnit,
   loadHistory,
   loadPantryMarks,
   loadProfiles,
+  loadRecipeBook,
+  loadRecipeChecklist,
+  loadRecipeDietaryFlag,
+  loadShoppingList,
+  mergePriceSnapshotIntoItem,
   saveActiveProfileId,
+  saveDefaultMeasurementUnit,
   saveHistory,
   savePantryMarks,
   saveProfiles,
+  saveRecipeBook,
+  saveRecipeChecklist,
+  saveRecipeDietaryFlag,
+  saveShoppingList,
 } from './lib/storage';
+import { SharedRecipeModal } from './components/SharedRecipeModal';
 import type {
   DietaryPreference,
+  MeasurementUnitDefault,
   PantryMark,
   ProductData,
+  RecipeBookStatus,
+  RecipeCategory,
+  RecipeChecklistItem,
+  SavedRecipe,
   ScanHistoryItem,
+  ShoppingListItem,
+  SupermarketComparisonResponse,
   UserProfile,
 } from './types/allergen';
 
-type AppTab = 'scanner' | 'saved' | 'search' | 'text' | 'profile';
+type AppTab = 'scan' | 'history' | 'allergy' | 'prices' | 'recipes' | 'profile';
+
+const ACTIVE_TAB_SESSION_KEY = 'cinnanone_active_tab_v1';
+const OPEN_MODAL_SESSION_KEY = 'cinnanone_open_modal_v1';
+const MODAL_OCR_DRAFT_KEY = 'cinnanone_modal_ocr_draft_v1';
+
+interface PersistedModalSession {
+  isResultOpen: boolean;
+  currentProduct: ProductData | null;
+  notFoundBarcode: string | null;
+  alreadyScannedInfo: AlreadyScannedInfo | null;
+}
+
+function loadPersistedTab(): AppTab {
+  try {
+    const raw = sessionStorage.getItem(ACTIVE_TAB_SESSION_KEY);
+    if (raw === 'text') return 'allergy';
+    if (
+      raw === 'scan' ||
+      raw === 'history' ||
+      raw === 'allergy' ||
+      raw === 'prices' ||
+      raw === 'recipes' ||
+      raw === 'profile'
+    ) {
+      return raw;
+    }
+  } catch {
+    // Ignore sessionStorage errors
+  }
+  return 'scan';
+}
+
+function loadPersistedModal(): PersistedModalSession | null {
+  try {
+    const raw = sessionStorage.getItem(OPEN_MODAL_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PersistedModalSession;
+    if (parsed && parsed.isResultOpen && (parsed.currentProduct || parsed.notFoundBarcode)) {
+      return parsed;
+    }
+  } catch {
+    // Ignore sessionStorage errors
+  }
+  return null;
+}
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<AppTab>('scanner');
+  const initialModal = useMemo(() => loadPersistedModal(), []);
+  const [activeTab, setActiveTab] = useState<AppTab>(() => loadPersistedTab());
+  const [allergyMode, setAllergyMode] = useState<'search' | 'paste'>(() => {
+    try {
+      return sessionStorage.getItem(ACTIVE_TAB_SESSION_KEY) === 'text' ? 'paste' : 'search';
+    } catch {
+      return 'search';
+    }
+  });
 
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
 
   const [profiles, setProfiles] = useState<UserProfile[]>(() => loadProfiles());
   const [activeProfileId, setActiveProfileId] = useState<string>(() =>
@@ -63,17 +162,80 @@ export default function App() {
   const [pantryMarks, setPantryMarks] = useState<Record<string, PantryMark>>(() =>
     loadPantryMarks()
   );
+  const [shoppingList, setShoppingList] = useState<ShoppingListItem[]>(() =>
+    loadShoppingList()
+  );
+  const [recipeChecklist, setRecipeChecklist] = useState<RecipeChecklistItem[]>(() =>
+    loadRecipeChecklist()
+  );
+  const [recipeBook, setRecipeBook] = useState<SavedRecipe[]>(() => loadRecipeBook());
+  const [recipeDietaryFlag, setRecipeDietaryFlag] = useState<DietaryPreference>(() =>
+    loadRecipeDietaryFlag()
+  );
+  const [pendingBookOpen, setPendingBookOpen] = useState<{
+    recipeId: string;
+    category?: RecipeCategory;
+    nonce: number;
+  } | null>(null);
+  const [defaultMeasurementUnit, setDefaultMeasurementUnit] = useState<MeasurementUnitDefault>(() =>
+    loadDefaultMeasurementUnit()
+  );
+  const [sharedModalOpen, setSharedModalOpen] = useState(false);
+  const [sharedModalRecipe, setSharedModalRecipe] = useState<SavedRecipe | null>(null);
+  const [sharedModalLoading, setSharedModalLoading] = useState(false);
+  const [sharedModalError, setSharedModalError] = useState<string | null>(null);
+  const [syncRetrySeq, setSyncRetrySeq] = useState(0);
+  const [externalPriceSearch, setExternalPriceSearch] = useState<{
+    term: string;
+    nonce: number;
+  } | null>(null);
 
-  const [currentProduct, setCurrentProduct] = useState<ProductData | null>(null);
+  const [currentProduct, setCurrentProduct] = useState<ProductData | null>(
+    () => initialModal?.currentProduct ?? null
+  );
+  const [isResultOpen, setIsResultOpen] = useState(
+    () => Boolean(initialModal?.isResultOpen)
+  );
+  const [alreadyScannedInfo, setAlreadyScannedInfo] =
+    useState<AlreadyScannedInfo | null>(() => initialModal?.alreadyScannedInfo ?? null);
   const [isLoadingProduct, setIsLoadingProduct] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
-  const [notFoundBarcode, setNotFoundBarcode] = useState<string | null>(null);
+  const [notFoundBarcode, setNotFoundBarcode] = useState<string | null>(
+    () => initialModal?.notFoundBarcode ?? null
+  );
+  const [lastAttemptedBarcode, setLastAttemptedBarcode] = useState<string>(
+    () => initialModal?.notFoundBarcode ?? ''
+  );
 
   const localHistoryRef = useRef(history);
   localHistoryRef.current = history;
 
+  const pantryMarksRef = useRef(pantryMarks);
+  pantryMarksRef.current = pantryMarks;
+
   const localProfilesRef = useRef(profiles);
   localProfilesRef.current = profiles;
+
+  const localShoppingListRef = useRef(shoppingList);
+  localShoppingListRef.current = shoppingList;
+
+  const localRecipeBookRef = useRef(recipeBook);
+  localRecipeBookRef.current = recipeBook;
+
+  const profileMenuRef = useRef<HTMLDivElement | null>(null);
+  const isAppMountedRef = useRef(true);
+  const bgPriceControllersRef = useRef<Set<AbortController>>(new Set());
+
+  useEffect(() => {
+    isAppMountedRef.current = true;
+    return () => {
+      isAppMountedRef.current = false;
+      for (const controller of bgPriceControllersRef.current) {
+        controller.abort();
+      }
+      bgPriceControllersRef.current.clear();
+    };
+  }, []);
 
   const activeProfile = useMemo(() => {
     return profiles.find((p) => p.id === activeProfileId) || profiles[0];
@@ -95,23 +257,183 @@ export default function App() {
     savePantryMarks(pantryMarks);
   }, [pantryMarks]);
 
+  useEffect(() => {
+    saveShoppingList(shoppingList);
+  }, [shoppingList]);
+
+  useEffect(() => {
+    saveRecipeChecklist(recipeChecklist);
+  }, [recipeChecklist]);
+
+  useEffect(() => {
+    saveRecipeBook(recipeBook);
+  }, [recipeBook]);
+
+  useEffect(() => {
+    saveRecipeDietaryFlag(recipeDietaryFlag);
+  }, [recipeDietaryFlag]);
+
+  useEffect(() => {
+    saveDefaultMeasurementUnit(defaultMeasurementUnit);
+  }, [defaultMeasurementUnit]);
+
+  // Detect incoming ?share=<shareId> or ?recipe=<encoded> recipe links on load
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const shareId = params.get('share')?.trim();
+    const encodedRecipe = params.get('recipe')?.trim();
+
+    if (!shareId && !encodedRecipe) return;
+
+    const cleanUrl = () => {
+      try {
+        window.history.replaceState({}, '', `${window.location.pathname}${window.location.hash}`);
+      } catch {
+        // Ignore history errors
+      }
+    };
+
+    if (shareId) {
+      let cancelled = false;
+      setSharedModalOpen(true);
+      setSharedModalLoading(true);
+      setSharedModalError(null);
+      setSharedModalRecipe(null);
+
+      fetchSharedRecipeFromCloud(shareId)
+        .then((fetched) => {
+          if (cancelled) return;
+          if (!fetched) {
+            setSharedModalError('This shared recipe link has expired or was removed.');
+          } else {
+            setSharedModalRecipe(fetched);
+          }
+          cleanUrl();
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setSharedModalError('Could not load this shared recipe right now.');
+        })
+        .finally(() => {
+          if (!cancelled) setSharedModalLoading(false);
+        });
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (encodedRecipe) {
+      const decoded = decodeSharedRecipeUrlParam(encodedRecipe);
+      cleanUrl();
+      setSharedModalOpen(true);
+      setSharedModalLoading(false);
+      if (!decoded) {
+        setSharedModalRecipe(null);
+        setSharedModalError('That shared recipe link appears incomplete or damaged.');
+      } else {
+        const now = new Date().toISOString();
+        setSharedModalError(null);
+        setSharedModalRecipe({
+          ...decoded,
+          bookStatus: 'try_later',
+          source: 'url',
+          savedAt: now,
+          updatedAt: now,
+        });
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(ACTIVE_TAB_SESSION_KEY, activeTab);
+    } catch {
+      // Ignore sessionStorage errors
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    try {
+      if (isResultOpen && (currentProduct || notFoundBarcode)) {
+        sessionStorage.setItem(
+          OPEN_MODAL_SESSION_KEY,
+          JSON.stringify({
+            isResultOpen: true,
+            currentProduct,
+            notFoundBarcode,
+            alreadyScannedInfo,
+          } satisfies PersistedModalSession)
+        );
+      } else if (!isResultOpen) {
+        sessionStorage.removeItem(OPEN_MODAL_SESSION_KEY);
+      }
+    } catch {
+      // Ignore sessionStorage errors
+    }
+  }, [isResultOpen, currentProduct, notFoundBarcode, alreadyScannedInfo]);
+
+  // Close top-right profile menu on outside click or Escape
+  useEffect(() => {
+    if (!profileMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (
+        profileMenuRef.current &&
+        !profileMenuRef.current.contains(e.target as Node)
+      ) {
+        setProfileMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setProfileMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [profileMenuOpen]);
+
   // Firebase Auth & Real-Time Firestore Sync
   useEffect(() => {
+    let disposed = false;
+    let authSessionSeq = 0;
     let unsubscribeScans: (() => void) | undefined;
+    let unsubscribeShoppingList: (() => void) | undefined;
+    let unsubscribeRecipeBook: (() => void) | undefined;
 
-    const unsubscribeAuth = onAuthStateChanged(auth, async (user) => {
-      setAuthUser(user);
+    const clearCloudListeners = () => {
       if (unsubscribeScans) {
         unsubscribeScans();
         unsubscribeScans = undefined;
       }
-
-      if (!user) {
-        return;
+      if (unsubscribeShoppingList) {
+        unsubscribeShoppingList();
+        unsubscribeShoppingList = undefined;
       }
+      if (unsubscribeRecipeBook) {
+        unsubscribeRecipeBook();
+        unsubscribeRecipeBook = undefined;
+      }
+    };
 
+    const runSyncForUser = async (user: User, currentSeq: number) => {
+      const isStaleSession = () => disposed || currentSeq !== authSessionSeq;
+      let coreFailure = false;
+
+      // 1. Sync profiles & preferences cleanly
       try {
         const cloud = await loadCloudProfiles(user.uid);
+        if (isStaleSession()) return;
+
+        if (cloud.defaultMeasurementUnit) {
+          setDefaultMeasurementUnit(cloud.defaultMeasurementUnit);
+        }
+
         if (cloud.profiles.length > 0) {
           setProfiles(cloud.profiles);
           if (
@@ -123,30 +445,81 @@ export default function App() {
             setActiveProfileId(cloud.profiles[0].id);
           }
         } else {
-          // Seed cloud with current local profiles on first sign-in
           for (const prof of localProfilesRef.current) {
-            await upsertProfileToCloud(user.uid, prof);
+            if (isStaleSession()) return;
+            try {
+              await upsertProfileToCloud(user.uid, prof);
+            } catch (err) {
+              console.warn('Skipped syncing profile:', err);
+            }
           }
-          await saveUserActiveProfileId(
-            user.uid,
-            localProfilesRef.current[0]?.id || 'default-profile'
-          );
-        }
-
-        // Push any locally scanned items to cloud so nothing is lost
-        const localScans = localHistoryRef.current;
-        if (localScans.length > 0) {
-          for (const item of localScans) {
-            await upsertScanToCloud(user.uid, item);
+          if (isStaleSession()) return;
+          try {
+            await saveUserActiveProfileId(
+              user.uid,
+              localProfilesRef.current[0]?.id || 'default-profile'
+            );
+          } catch (err) {
+            console.warn('Could not save active profile preference:', err);
           }
         }
+      } catch (err) {
+        console.error('Profile cloud sync error:', err);
+        coreFailure = true;
+      }
 
-        unsubscribeScans = subscribeToCloudScans(user.uid, (cloudScans) => {
+      if (isStaleSession()) return;
+
+      // 2. Upload local scans/shopping/recipes with per-item isolation so one record never blocks sync
+      for (const item of localHistoryRef.current) {
+        if (isStaleSession()) return;
+        try {
+          await upsertScanToCloud(user.uid, item);
+        } catch (err) {
+          console.warn('Skipped syncing scan record:', item.barcode, err);
+        }
+      }
+
+      for (const listItem of localShoppingListRef.current) {
+        if (isStaleSession()) return;
+        try {
+          await upsertShoppingListItemToCloud(user.uid, listItem);
+        } catch (err) {
+          console.warn('Skipped syncing shopping list item:', listItem.id, err);
+        }
+      }
+
+      if (localRecipeBookRef.current.length > 0) {
+        if (isStaleSession()) return;
+        try {
+          await syncMissingRecipesToCloud(user.uid, localRecipeBookRef.current);
+        } catch (err) {
+          console.warn('Recipe book cloud sync warning:', err);
+        }
+      }
+
+      if (isStaleSession()) return;
+
+      // 3. Always attach real-time listeners independently
+      const handleListenerError = (label: string) => (err: unknown) => {
+        if (isStaleSession()) return;
+        console.error(`${label} listener error:`, err);
+        setAuthNotice('Signed in, but could not sync some cloud records right now.');
+      };
+
+      const nextUnsubScans = subscribeToCloudScans(
+        user.uid,
+        (cloudScans) => {
+          if (isStaleSession()) return;
           setHistory(cloudScans);
           setPantryMarks((prev) => {
             const next = { ...prev };
             for (const scan of cloudScans) {
-              if (scan.pantryMark === 'safe' || scan.pantryMark === 'avoid') {
+              if (
+                scan.pantryMark === 'safe' ||
+                scan.pantryMark === 'avoid' ||
+                scan.pantryMark === 'details'
+              ) {
                 next[scan.barcode] = {
                   barcode: scan.barcode,
                   productName: scan.productName,
@@ -159,20 +532,72 @@ export default function App() {
             }
             return next;
           });
-        });
-      } catch (err) {
-        console.error('Cloud sync error:', err);
-        setAuthNotice('Signed in, but could not sync cloud records right now.');
+        },
+        handleListenerError('Scans')
+      );
+
+      const nextUnsubShopping = subscribeToShoppingList(
+        user.uid,
+        (cloudList) => {
+          if (isStaleSession()) return;
+          setShoppingList(cloudList);
+        },
+        handleListenerError('ShoppingList')
+      );
+
+      const nextUnsubRecipes = subscribeToRecipeBook(
+        user.uid,
+        (cloudRecipes) => {
+          if (isStaleSession()) return;
+          setRecipeBook(cloudRecipes);
+        },
+        handleListenerError('RecipeBook')
+      );
+
+      if (isStaleSession()) {
+        nextUnsubScans();
+        nextUnsubShopping();
+        nextUnsubRecipes();
+        return;
       }
+
+      unsubscribeScans = nextUnsubScans;
+      unsubscribeShoppingList = nextUnsubShopping;
+      unsubscribeRecipeBook = nextUnsubRecipes;
+
+      if (coreFailure) {
+        setAuthNotice('Signed in, but could not sync cloud records right now.');
+      } else {
+        setAuthNotice((prev) =>
+          prev && prev.includes('sync cloud records') ? null : prev
+        );
+      }
+    };
+
+    const unsubscribeAuth = onAuthStateChanged(auth, async (user) => {
+      const currentSeq = ++authSessionSeq;
+      if (disposed) return;
+
+      setAuthUser(user);
+      clearCloudListeners();
+
+      if (!user) {
+        return;
+      }
+
+      await runSyncForUser(user, currentSeq);
     });
 
     return () => {
+      disposed = true;
+      authSessionSeq += 1;
       unsubscribeAuth();
-      if (unsubscribeScans) unsubscribeScans();
+      clearCloudListeners();
     };
-  }, []);
+  }, [syncRetrySeq]);
 
   const handleSignIn = async () => {
+    setProfileMenuOpen(false);
     setAuthBusy(true);
     setAuthNotice(null);
     try {
@@ -188,6 +613,7 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    setProfileMenuOpen(false);
     setAuthBusy(true);
     setAuthNotice(null);
     try {
@@ -202,13 +628,22 @@ export default function App() {
     return analyzeProduct(currentProduct, activeProfile);
   }, [currentProduct, activeProfile]);
 
+  const captureAlreadyScannedInfo = useCallback((barcode: string): AlreadyScannedInfo | null => {
+    const existing = localHistoryRef.current.find((item) => item.barcode === barcode);
+    const existingMark = pantryMarksRef.current[barcode];
+    if (!existing && !existingMark) return null;
+    return {
+      previousScannedAt: existing?.scannedAt || existingMark?.updatedAt || '',
+      markStatus: existingMark?.status || existing?.pantryMark || 'none',
+      note: existingMark?.note || existing?.note || '',
+    };
+  }, []);
+
   const recordScanToHistory = useCallback(
     (product: ProductData) => {
       const analysis = analyzeProduct(product, activeProfile);
-      const matchedNames = Array.from(
-        new Set(analysis.matches.map((m) => m.triggerName))
-      );
-      const existingMark = pantryMarks[product.barcode];
+      const matchedNames = formatTriggerDisplayNames(analysis.matches);
+      const existingMark = pantryMarksRef.current[product.barcode];
 
       const entry: ScanHistoryItem = {
         id: `${product.barcode}-${Date.now()}`,
@@ -217,6 +652,7 @@ export default function App() {
         brand: product.brand,
         thumbnailUrl: product.thumbnailUrl,
         productType: analysis.productType,
+        isNonFood: analysis.isNonFood,
         verdict: analysis.verdict,
         veganStatus: analysis.dietarySuitability.veganStatus,
         vegetarianStatus: analysis.dietarySuitability.vegetarianStatus,
@@ -238,17 +674,42 @@ export default function App() {
         );
       }
     },
-    [activeProfile, authUser, pantryMarks]
+    [activeProfile, authUser]
   );
 
   const handleBarcodeSubmit = useCallback(
     async (barcode: string) => {
-      setActiveTab('scanner');
+      setActiveTab('scan');
+      setLastAttemptedBarcode(barcode);
+      setIsResultOpen(true);
       setIsLoadingProduct(true);
       setLookupError(null);
       setNotFoundBarcode(null);
+      setAlreadyScannedInfo(captureAlreadyScannedInfo(barcode));
+
+      const findLocally = async (): Promise<ProductData | null> => {
+        const offlineCached = await getOfflineProduct(barcode);
+        const fromHistory = localHistoryRef.current.find((h) => h.barcode === barcode)?.product || null;
+        if (fromHistory?.isUserUpdated && !offlineCached?.isUserUpdated) {
+          return fromHistory;
+        }
+        return offlineCached || fromHistory;
+      };
 
       try {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          const localProduct = await findLocally();
+          if (localProduct) {
+            setAlreadyScannedInfo(captureAlreadyScannedInfo(localProduct.barcode));
+            setCurrentProduct(localProduct);
+            recordScanToHistory(localProduct);
+            return;
+          }
+          throw new Error(
+            'You are offline and this barcode is not in your cached shop products yet.'
+          );
+        }
+
         const res = await fetch(`/api/product/${encodeURIComponent(barcode)}`);
         const data = await res.json();
         if (!res.ok) {
@@ -256,45 +717,95 @@ export default function App() {
         }
 
         if (!data.found || !data.product) {
+          const localSaved = await findLocally();
+          if (localSaved && localSaved.isUserUpdated) {
+            setAlreadyScannedInfo(captureAlreadyScannedInfo(localSaved.barcode));
+            setCurrentProduct(localSaved);
+            recordScanToHistory(localSaved);
+            return;
+          }
           setCurrentProduct(null);
           setNotFoundBarcode(barcode);
           return;
         }
 
         const product: ProductData = data.product;
-        setCurrentProduct(product);
-        recordScanToHistory(product);
+        const localSaved = await findLocally();
+        const useLocalUpdated = Boolean(
+          localSaved?.isUserUpdated &&
+            (!product.lastModifiedAt ||
+              !localSaved.lastModifiedAt ||
+              localSaved.lastModifiedAt >= product.lastModifiedAt)
+        );
+        const resolvedProduct = useLocalUpdated && localSaved
+          ? {
+              ...localSaved,
+              quantity: localSaved.quantity || product.quantity,
+              nutrition: localSaved.nutrition ?? product.nutrition,
+            }
+          : product;
+
+        void cacheSingleProductOffline(resolvedProduct);
+        setAlreadyScannedInfo(captureAlreadyScannedInfo(resolvedProduct.barcode));
+        setCurrentProduct(resolvedProduct);
+        recordScanToHistory(resolvedProduct);
       } catch (err) {
+        const localFallback = await findLocally();
+        if (localFallback) {
+          setAlreadyScannedInfo(captureAlreadyScannedInfo(localFallback.barcode));
+          setCurrentProduct(localFallback);
+          recordScanToHistory(localFallback);
+          return;
+        }
         setCurrentProduct(null);
         setLookupError(
           err instanceof Error
             ? err.message
-            : 'Network error while reaching Open Food Facts UK.'
+            : 'Could not reach the product database right now.'
         );
       } finally {
         setIsLoadingProduct(false);
       }
     },
+    [captureAlreadyScannedInfo, recordScanToHistory]
+  );
+
+  const handleUpdateProduct = useCallback(
+    (updatedProduct: ProductData) => {
+      setNotFoundBarcode(null);
+      setLookupError(null);
+      setCurrentProduct((prev) =>
+        prev?.barcode === updatedProduct.barcode || !prev ? updatedProduct : prev
+      );
+      void cacheSingleProductOffline(updatedProduct);
+      recordScanToHistory(updatedProduct);
+    },
     [recordScanToHistory]
   );
 
+  const handleOpenSavedProductModal = useCallback((saved: ProductData) => {
+    setLookupError(null);
+    setNotFoundBarcode(null);
+    setAlreadyScannedInfo(captureAlreadyScannedInfo(saved.barcode));
+    setCurrentProduct(saved);
+    setIsResultOpen(true);
+  }, [captureAlreadyScannedInfo]);
+
   const handleSelectProductFromSearch = (product: ProductData) => {
-    if (product.barcode && product.barcode.length >= 7) {
+    if (product.barcode && /^\d{7,14}$/.test(product.barcode)) {
       handleBarcodeSubmit(product.barcode);
       return;
     }
-    setLookupError(null);
-    setNotFoundBarcode(null);
-    setCurrentProduct(product);
+    handleOpenSavedProductModal(product);
     recordScanToHistory(product);
-    setActiveTab('scanner');
   };
 
   const handleSelectHistoryItem = (item: ScanHistoryItem) => {
     setLookupError(null);
     setNotFoundBarcode(null);
+    setAlreadyScannedInfo(null);
     setCurrentProduct(item.product);
-    setActiveTab('scanner');
+    setIsResultOpen(true);
   };
 
   const handleDeleteScan = (barcode: string) => {
@@ -302,6 +813,19 @@ export default function App() {
     if (authUser) {
       deleteScanFromCloud(authUser.uid, barcode).catch((err) =>
         console.error('Failed to delete cloud scan:', err)
+      );
+    }
+  };
+
+  const handleClearAllScans = () => {
+    setHistory([]);
+    setPantryMarks({});
+    setCurrentProduct(null);
+    setAlreadyScannedInfo(null);
+    setIsResultOpen(false);
+    if (authUser) {
+      clearAllScansFromCloud(authUser.uid).catch((err) =>
+        console.error('Failed to clear cloud scans:', err)
       );
     }
   };
@@ -322,7 +846,6 @@ export default function App() {
     );
 
     if (authUser) {
-      // Delete any removed custom triggers from cloud
       if (previous) {
         const updatedCustomIds = new Set(
           updated.triggers.filter((t) => t.isCustom).map((t) => t.id)
@@ -339,13 +862,6 @@ export default function App() {
         console.error('Failed to sync profile:', err)
       );
     }
-  };
-
-  const handleChangeDietaryPreference = (pref: DietaryPreference) => {
-    handleUpdateProfile({
-      ...activeProfile,
-      dietaryPreference: pref,
-    });
   };
 
   const handleCreateProfile = (newProfile: UserProfile) => {
@@ -379,7 +895,7 @@ export default function App() {
 
   const handleSavePantryMark = (
     product: ProductData,
-    status: 'safe' | 'avoid',
+    status: 'safe' | 'avoid' | 'details',
     note: string
   ) => {
     const cleanNote = note.trim();
@@ -435,308 +951,758 @@ export default function App() {
     }
   };
 
+  const handleToggleShoppingListItem = useCallback(
+    (draft: Omit<ShoppingListItem, 'createdAt'>) => {
+      const fullItem = buildInitialShoppingListItem(draft);
+
+      setShoppingList((prev) => {
+        const filtered = prev.filter((item) => item.id !== fullItem.id);
+        return [fullItem, ...filtered];
+      });
+
+      if (authUser) {
+        upsertShoppingListItemToCloud(authUser.uid, fullItem).catch((err) =>
+          console.error('Failed to save shopping list item to cloud:', err)
+        );
+      }
+    },
+    [authUser]
+  );
+
+  const handleRemoveShoppingListItem = useCallback(
+    (itemId: string) => {
+      setShoppingList((prev) => prev.filter((item) => item.id !== itemId));
+      if (authUser) {
+        deleteShoppingListItemFromCloud(authUser.uid, itemId).catch((err) =>
+          console.error('Failed to remove shopping list item from cloud:', err)
+        );
+      }
+    },
+    [authUser]
+  );
+
+  const handleChangeDefaultMeasurementUnit = useCallback(
+    (unit: MeasurementUnitDefault) => {
+      setDefaultMeasurementUnit(unit);
+      if (authUser) {
+        saveUserDefaultMeasurementUnit(authUser.uid, unit, activeProfile.id).catch((err) =>
+          console.error('Failed to save measurement unit default:', err)
+        );
+      }
+    },
+    [authUser, activeProfile.id]
+  );
+
+  const handleSaveRecipeToBook = useCallback(
+    (recipe: SavedRecipe) => {
+      const normalized: SavedRecipe = {
+        ...recipe,
+        category: recipe.category || classifyRecipeCategory(recipe),
+      };
+      setRecipeBook((prev) => {
+        const filtered = prev.filter((r) => r.id !== normalized.id);
+        return [normalized, ...filtered];
+      });
+      if (authUser) {
+        upsertRecipeToCloud(authUser.uid, normalized).catch((err) =>
+          console.error('Failed to save recipe to cloud:', err)
+        );
+      }
+    },
+    [authUser]
+  );
+
+  const handleSaveSharedRecipe = useCallback(
+    (recipe: SavedRecipe, status: RecipeBookStatus) => {
+      const now = new Date().toISOString();
+      handleSaveRecipeToBook({
+        ...recipe,
+        id: `book_shared_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        bookStatus: status,
+        source: 'url',
+        savedAt: now,
+        updatedAt: now,
+      });
+      setSharedModalOpen(false);
+      setSharedModalRecipe(null);
+      setActiveTab('recipes');
+    },
+    [handleSaveRecipeToBook]
+  );
+
+  const handleConsumePendingBookOpen = useCallback(() => {
+    setPendingBookOpen(null);
+  }, []);
+
+  const handleDeleteRecipeFromBook = useCallback(
+    (recipeId: string) => {
+      setRecipeBook((prev) => prev.filter((r) => r.id !== recipeId));
+      if (authUser) {
+        deleteRecipeFromCloud(authUser.uid, recipeId).catch((err) =>
+          console.error('Failed to delete recipe from cloud:', err)
+        );
+      }
+    },
+    [authUser]
+  );
+
+  const handleUpdateShoppingListSnapshot = useCallback(
+    (itemId: string, snapshot: PriceSnapshotSummary) => {
+      let updatedItem: ShoppingListItem | null = null;
+      setShoppingList((prev) =>
+        prev.map((item) => {
+          if (item.id !== itemId) return item;
+          updatedItem = mergePriceSnapshotIntoItem(item, snapshot);
+          return updatedItem;
+        })
+      );
+
+      if (authUser && updatedItem) {
+        upsertShoppingListItemToCloud(authUser.uid, updatedItem).catch((err) =>
+          console.error('Failed to update shopping list snapshot in cloud:', err)
+        );
+      }
+    },
+    [authUser]
+  );
+
+  const handleToggleProductLike = useCallback(
+    (product: ProductData, snapshot: PriceSnapshotSummary) => {
+      const candidateId = buildShoppingListItemId({
+        barcode: product.barcode,
+        brand: product.brand,
+        title: product.name,
+      });
+
+      const existing = localShoppingListRef.current.find(
+        (item) =>
+          item.id === candidateId ||
+          (product.barcode && item.barcode === product.barcode)
+      );
+
+      if (existing) {
+        handleRemoveShoppingListItem(existing.id);
+        return;
+      }
+
+      handleToggleShoppingListItem({
+        id: candidateId,
+        title: product.name,
+        brand: product.brand || '',
+        packSize: product.quantity || '',
+        barcode: product.barcode || '',
+        stores: product.stores || '',
+        imageUrl: product.thumbnailUrl || product.imageUrl || null,
+        source: 'Barcode Scan',
+        bestStoreName: snapshot.bestStoreName,
+        bestPrice: snapshot.bestPrice,
+        bestUnitPriceLabel: snapshot.bestUnitPriceLabel,
+        bestLoyaltyScheme: snapshot.bestLoyaltyScheme,
+        hasSpecialOffer: snapshot.hasSpecialOffer,
+        offerSummary: snapshot.offerSummary,
+        offerStoreName: snapshot.offerStoreName,
+        offerPrice: snapshot.offerPrice,
+        exactCount: snapshot.exactCount,
+        lastCheckedAt: snapshot.checkedAt,
+      });
+    },
+    [handleRemoveShoppingListItem, handleToggleShoppingListItem]
+  );
+
+  const handlePriceSnapshotLoaded = useCallback(
+    (product: ProductData, snapshot: PriceSnapshotSummary) => {
+      const candidateId = buildShoppingListItemId({
+        barcode: product.barcode,
+        brand: product.brand,
+        title: product.name,
+      });
+
+      const existing = localShoppingListRef.current.find(
+        (item) =>
+          item.id === candidateId ||
+          (product.barcode && item.barcode === product.barcode)
+      );
+
+      if (existing) {
+        handleUpdateShoppingListSnapshot(existing.id, snapshot);
+      }
+    },
+    [handleUpdateShoppingListSnapshot]
+  );
+
+  const handleToggleHistoryLikeProduct = useCallback(
+    (product: ProductData) => {
+      const candidateId = buildShoppingListItemId({
+        barcode: product.barcode,
+        brand: product.brand,
+        title: product.name,
+      });
+
+      const existing = localShoppingListRef.current.find(
+        (item) =>
+          item.id === candidateId ||
+          (product.barcode && item.barcode === product.barcode)
+      );
+
+      if (existing) {
+        handleRemoveShoppingListItem(existing.id);
+        return;
+      }
+
+      handleToggleShoppingListItem({
+        id: candidateId,
+        title: product.name,
+        brand: product.brand || '',
+        packSize: product.quantity || '',
+        barcode: product.barcode || '',
+        stores: product.stores || '',
+        imageUrl: product.thumbnailUrl || product.imageUrl || null,
+        source: 'Scan History',
+        bestStoreName: product.stores?.split(',')[0]?.trim() || '',
+        bestPrice: null,
+        hasSpecialOffer: false,
+        exactCount: 0,
+        lastCheckedAt: '',
+      });
+
+      // Immediately fetch live prices & offers in the background so Shopping List stays fresh
+      const params = new URLSearchParams();
+      if (product.barcode) params.set('barcode', product.barcode);
+      if (product.name) params.set('q', product.name);
+      if (product.brand) params.set('brand', product.brand);
+      if (product.quantity) params.set('quantity', product.quantity);
+      if (product.stores) params.set('stores', product.stores);
+      if (product.categories) params.set('categories', product.categories);
+
+      const controller = new AbortController();
+      bgPriceControllersRef.current.add(controller);
+
+      fetch(`/api/supermarket-prices?${params.toString()}`, {
+        signal: controller.signal,
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: Partial<SupermarketComparisonResponse> | null) => {
+          if (!isAppMountedRef.current || controller.signal.aborted) return;
+          if (!data || !Array.isArray(data.offers)) return;
+          const snapshot = extractBestPriceSnapshot(
+            data.offers,
+            data.checkedAt || new Date().toISOString(),
+            true
+          );
+          handleUpdateShoppingListSnapshot(candidateId, snapshot);
+        })
+        .catch(() => {
+          // Will refresh automatically on opening Price Watch
+        })
+        .finally(() => {
+          bgPriceControllersRef.current.delete(controller);
+        });
+    },
+    [
+      handleRemoveShoppingListItem,
+      handleToggleShoppingListItem,
+      handleUpdateShoppingListSnapshot,
+    ]
+  );
+
+  const likedBarcodes = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of shoppingList) {
+      if (item.barcode) set.add(item.barcode);
+    }
+    return set;
+  }, [shoppingList]);
+
+  const isCurrentProductLiked = useMemo(() => {
+    if (!currentProduct) return false;
+    const candidateId = buildShoppingListItemId({
+      barcode: currentProduct.barcode,
+      brand: currentProduct.brand,
+      title: currentProduct.name,
+    });
+    return shoppingList.some(
+      (item) =>
+        item.id === candidateId ||
+        (currentProduct.barcode && item.barcode === currentProduct.barcode)
+    );
+  }, [currentProduct, shoppingList]);
+
+  const clearModalSession = useCallback(() => {
+    try {
+      sessionStorage.removeItem(OPEN_MODAL_SESSION_KEY);
+      sessionStorage.removeItem(MODAL_OCR_DRAFT_KEY);
+    } catch {
+      // Ignore sessionStorage errors
+    }
+  }, []);
+
+  const handleCreateCopycatRecipe = useCallback(
+    (recipe: SavedRecipe) => {
+      handleSaveRecipeToBook(recipe);
+      clearModalSession();
+      setIsResultOpen(false);
+      setPendingBookOpen({
+        recipeId: recipe.id,
+        category: 'Copycat Recipes',
+        nonce: Date.now(),
+      });
+      setActiveTab('recipes');
+    },
+    [handleSaveRecipeToBook, clearModalSession]
+  );
+
   const activeTriggers = activeProfile.triggers.filter((t) => t.enabled);
 
+  const needsDetailsCount = useMemo(() => {
+    return history.filter(
+      (item) => (pantryMarks[item.barcode]?.status || item.pantryMark) === 'details'
+    ).length;
+  }, [history, pantryMarks]);
+
+  const uncheckedChecklistCount = useMemo(
+    () => recipeChecklist.filter((item) => !item.checked).length,
+    [recipeChecklist]
+  );
+
+  const navItems: Array<{
+    id: AppTab;
+    label: string;
+    Icon: React.ComponentType<{ className?: string }>;
+    badge?: number;
+  }> = [
+    { id: 'scan', label: 'Scan', Icon: ScanLine },
+    {
+      id: 'history',
+      label: 'History',
+      Icon: History,
+      badge: needsDetailsCount > 0 ? needsDetailsCount : undefined,
+    },
+    { id: 'allergy', label: 'Allergy', Icon: Search },
+    { id: 'prices', label: 'Prices', Icon: ShoppingCart },
+    {
+      id: 'recipes',
+      label: 'Recipes',
+      Icon: ChefHat,
+      badge: uncheckedChecklistCount > 0 ? uncheckedChecklistCount : undefined,
+    },
+  ];
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#F7FAF7] text-[#191C1A]">
-      {/* Material Design 3 Top App Bar (3-zone contract) */}
-      <header className="sticky top-0 z-30 bg-[#EFF4F0]/95 backdrop-blur-md border-b border-[#DDE4DE]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-[52px] md:h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Brand Mark & Wordmark */}
+    <div className="min-h-screen bg-[#EFECE6] text-[#1E2421] flex justify-center items-start sm:py-6">
+      <div className="w-full max-w-md min-h-screen sm:min-h-[820px] bg-[#FAF7F2] sm:rounded-[36px] sm:shadow-[0_12px_40px_rgba(30,36,33,0.08)] sm:border sm:border-[#E4DFD5] flex flex-col overflow-x-clip relative">
+        {/* Sticky Top App Header */}
+        <header className="sticky top-0 z-30 bg-[#FAF7F2]/95 backdrop-blur-md border-b border-[#EAE4D9] px-4 py-3 flex items-center justify-between gap-2">
           <button
             type="button"
-            onClick={() => setActiveTab('scanner')}
-            className="inline-flex items-center gap-2.5 text-xl font-bold tracking-tight whitespace-nowrap shrink-0 font-display text-left"
+            onClick={() => setActiveTab('scan')}
+            className="flex items-center gap-2.5 text-left min-w-0"
           >
             <img
               src="/logo-mark.png"
               alt=""
               width={34}
               height={34}
-              className="w-8 h-8 md:w-9 md:h-9 object-contain shrink-0"
+              className="w-8 h-8 object-contain shrink-0"
             />
-            <span>
-              <span className="text-[#C26520]">Cinna</span>
-              <span className="text-[#2B2B2B]">None</span>
-            </span>
+            <div className="leading-none">
+              <div className="text-lg font-extrabold tracking-tight font-display">
+                <span className="text-[#C85A28]">Cinna</span>
+                <span className="text-[#1E2421]">None</span>
+              </div>
+              <div className="text-[10px] font-medium text-[#646E68]">
+                Allergy &amp; Food Companion
+              </div>
+            </div>
           </button>
 
-          {/* Zone 2: 5 concise single-line nav links (Desktop) */}
-          <nav
-            aria-label="Primary navigation"
-            className="hidden md:flex items-center gap-6 text-sm font-medium"
-          >
-            {(
-              [
-                { id: 'scanner', label: 'Scanner' },
-                { id: 'saved', label: `Saved Scans (${history.length})` },
-                { id: 'search', label: 'UK Search' },
-                { id: 'text', label: 'Text Check' },
-                { id: 'profile', label: 'My Profile' },
-              ] as const
-            ).map((navItem) => {
-              const isActive = activeTab === navItem.id;
-              return (
-                <button
-                  key={navItem.id}
-                  type="button"
-                  onClick={() => setActiveTab(navItem.id)}
-                  className={`py-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                    isActive
-                      ? 'border-[#0D6E52] text-[#002116]'
-                      : 'border-transparent text-[#404943] hover:text-[#191C1A]'
-                  }`}
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
+
+            {/* Top-Right Profile Silhouette Menu */}
+            <div ref={profileMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setProfileMenuOpen((prev) => !prev)}
+                aria-haspopup="menu"
+                aria-expanded={profileMenuOpen}
+                aria-label="Account and profile menu"
+                className={`w-9 h-9 rounded-full flex items-center justify-center border transition-colors ${
+                  authUser
+                    ? 'bg-[#E7F2EC] border-[#146C43]/35 text-[#146C43]'
+                    : 'bg-white border-[#E4DDD0] text-[#1E2421] hover:bg-[#EFEAE1]'
+                }`}
+              >
+                <UserIcon className="w-4 h-4 fill-current" />
+              </button>
+
+              {profileMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Profile menu"
+                  className="absolute right-0 mt-2 w-60 rounded-2xl bg-white border border-[#E4DFD5] shadow-xl py-2 z-50"
                 >
-                  {navItem.label}
-                </button>
-              );
-            })}
-          </nav>
+                  <div className="px-3.5 py-2 border-b border-[#F1ECE3]">
+                    <div className="text-xs font-extrabold text-[#1E2421] truncate">
+                      {activeProfile.name}
+                    </div>
+                    <div className="text-[11px] text-[#646E68] truncate mt-0.5">
+                      {authUser ? authUser.email || 'Signed in' : 'Not signed in'}
+                    </div>
+                  </div>
 
-          {/* Zone 3: 1 primary action (Google Cloud Save / Sign Out) */}
-          <div className="flex items-center shrink-0">
-            {authUser ? (
-              <button
-                type="button"
-                onClick={handleSignOut}
-                disabled={authBusy}
-                className="min-h-[40px] md:min-h-[42px] px-4 py-2 rounded-full bg-[#D3E8DD] text-[#0E2018] text-xs sm:text-sm font-medium hover:brightness-95 transition-all whitespace-nowrap shrink-0"
-              >
-                {authBusy ? 'Signing out...' : 'Synced · Sign Out'}
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleSignIn}
-                disabled={authBusy}
-                className="min-h-[40px] md:min-h-[42px] px-4 py-2 rounded-full bg-[#0D6E52] text-white text-xs sm:text-sm font-medium hover:brightness-110 transition-all whitespace-nowrap shrink-0"
-              >
-                {authBusy ? 'Connecting...' : 'Sign In to Save'}
-              </button>
-            )}
-          </div>
-        </div>
-      </header>
-
-      {/* Main Content Workspace */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 pt-5 pb-24 md:pb-12 space-y-5">
-        {authNotice && (
-          <div
-            role="status"
-            className="rounded-2xl bg-[#FFDF9E] px-4 py-3 text-xs text-[#3B2800] flex items-center justify-between gap-3"
-          >
-            <span>{authNotice}</span>
-            <button
-              type="button"
-              onClick={() => setAuthNotice(null)}
-              className="underline font-medium shrink-0"
-            >
-              Dismiss
-            </button>
-          </div>
-        )}
-
-        {/* Hero Intro & Active Profile Context Strip */}
-        <section className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-4 border-b border-[#DDE4DE]">
-          <div className="max-w-2xl">
-            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#191C1A] text-balance">
-              UK Food Barcode Allergen &amp; Cinnamon Scanner
-            </h1>
-            <p className="text-sm text-[#404943] mt-1.5 leading-relaxed">
-              Scan UK supermarket barcodes for cinnamon, custom allergens, and Vegetarian/Vegan suitability—and save every item by product type.
-            </p>
-          </div>
-
-          <div className="bg-white border border-[#DDE4DE] rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-4 shrink-0">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 text-xs text-[#404943]">
-                <span>Active profile:</span>
-                {profiles.length > 1 ? (
-                  <select
-                    aria-label="Switch active dietary profile"
-                    value={activeProfile.id}
-                    onChange={(e) => handleSelectProfile(e.target.value)}
-                    className="font-semibold text-[#191C1A] bg-transparent focus:outline-none underline cursor-pointer"
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setProfileMenuOpen(false);
+                      setActiveTab('profile');
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-[#1E2421] hover:bg-[#FAF7F2] flex items-center gap-2.5 transition-colors"
                   >
-                    {profiles.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <span className="font-semibold text-[#191C1A]">
-                    {activeProfile.name}
-                  </span>
-                )}
-                {activeProfile.dietaryPreference !== 'none' && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-semibold text-[#0D6E52] capitalize">
-                      {activeProfile.dietaryPreference}
-                    </span>
-                  </>
-                )}
-              </div>
-              <p className="text-xs text-[#404943] mt-0.5 max-w-md truncate">
-                {activeTriggers.length > 0
-                  ? `Flagging: ${activeTriggers.map((t) => t.name).join(' · ')}`
-                  : 'No triggers active — add triggers in My Profile'}
-              </p>
-            </div>
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-[#146C43]" />
+                    Dietary Profile &amp; Triggers
+                  </button>
 
-            <div className="flex items-center gap-2 shrink-0">
-              <PWAInstallButton />
-              <button
-                type="button"
-                onClick={() => setActiveTab('profile')}
-                className="min-h-[40px] px-3.5 py-1.5 rounded-full bg-[#EFF4F0] hover:bg-[#D3E8DD] text-xs font-medium text-[#191C1A] whitespace-nowrap shrink-0 transition-colors"
-              >
-                Edit Profile
-              </button>
+                  <div className="my-1 border-t border-[#F1ECE3]" />
+
+                  {authUser ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={handleSignOut}
+                      disabled={authBusy}
+                      className="w-full px-3.5 py-2.5 text-left text-xs font-bold text-[#B04819] hover:bg-[#C85A28]/10 flex items-center gap-2.5 transition-colors disabled:opacity-50"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      {authBusy ? 'Signing out...' : 'Sign Out'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={handleSignIn}
+                      disabled={authBusy}
+                      className="w-full px-3.5 py-2.5 text-left text-xs font-bold text-[#146C43] hover:bg-[#E7F2EC]/60 flex items-center gap-2.5 transition-colors disabled:opacity-50"
+                    >
+                      <LogIn className="w-3.5 h-3.5" />
+                      {authBusy ? 'Signing in...' : 'Sign In with Google'}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           </div>
-        </section>
+        </header>
 
-        {/* Active View */}
-        {activeTab === 'scanner' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <div className="lg:col-span-5 space-y-6">
+        {/* Main Scrollable Content */}
+        <main className="flex-1 px-4 pt-3.5 pb-24 space-y-3.5">
+          {authNotice && (
+            <div
+              role="status"
+              className="rounded-2xl bg-amber-500/15 border border-amber-500/30 px-3.5 py-2.5 text-xs text-amber-900 flex items-center justify-between gap-2"
+            >
+              <span>{authNotice}</span>
+              <div className="flex items-center gap-2.5 shrink-0">
+                {authUser && authNotice.toLowerCase().includes('sync') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthNotice(null);
+                      setSyncRetrySeq((n) => n + 1);
+                    }}
+                    className="font-extrabold text-[#146C43] underline"
+                  >
+                    Retry Sync
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setAuthNotice(null)}
+                  className="font-bold underline"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Scan Tab */}
+          {activeTab === 'scan' && (
+            <div className="space-y-3.5">
               <BarcodeScanner
                 onBarcodeSubmit={handleBarcodeSubmit}
                 isLoading={isLoadingProduct}
                 lastScannedBarcode={currentProduct?.barcode}
-                dietaryPreference={activeProfile.dietaryPreference}
-                onChangeDietaryPreference={handleChangeDietaryPreference}
-              />
-            </div>
-
-            <div className="lg:col-span-7 space-y-6">
-              <VerdictPanel
-                product={currentProduct}
-                analysis={currentAnalysis}
-                showDietarySuitability={activeProfile.dietaryPreference !== 'none'}
-                isLoading={isLoadingProduct}
-                error={lookupError}
-                notFoundBarcode={notFoundBarcode}
-                pantryMark={
-                  currentProduct ? pantryMarks[currentProduct.barcode] : undefined
-                }
-                onSavePantryMark={handleSavePantryMark}
-                onRemovePantryMark={handleRemovePantryMark}
+                activeProfile={activeProfile}
+                onSaveProductToDatabase={handleUpdateProduct}
+                onOpenSavedProduct={handleOpenSavedProductModal}
                 onOpenProfile={() => setActiveTab('profile')}
-                onOpenTextChecker={() => setActiveTab('text')}
+                onStartManualAdd={(barcode) => {
+                  clearModalSession();
+                  setLookupError(null);
+                  setCurrentProduct(null);
+                  setNotFoundBarcode(barcode || 'manual');
+                  setIsResultOpen(true);
+                }}
               />
 
-              <ScanHistory
-                history={history}
-                profile={activeProfile}
-                onSelectHistoryItem={handleSelectHistoryItem}
-                onViewAllSaved={() => setActiveTab('saved')}
-              />
+              {/* Compact Active Profile Card */}
+              <div className="bg-white rounded-2xl p-3.5 border border-[#EAE4D9] shadow-2xs space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-[#646E68]">
+                      <span>Active Profile</span>
+                      {profiles.length > 1 && (
+                        <select
+                          aria-label="Switch active dietary profile"
+                          value={activeProfile.id}
+                          onChange={(e) => handleSelectProfile(e.target.value)}
+                          className="font-extrabold text-[#146C43] bg-transparent underline cursor-pointer outline-none normal-case text-xs"
+                        >
+                          {profiles.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                    <div className="text-sm font-extrabold text-[#1E2421] truncate">
+                      {activeProfile.name}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('profile')}
+                    className="px-2.5 py-1 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#E4DDD0] text-xs font-bold text-[#146C43] inline-flex items-center gap-1 shrink-0"
+                  >
+                    <SlidersHorizontal className="w-3 h-3" />
+                    Edit
+                  </button>
+                </div>
+
+                {/* Active Trigger Chips */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {activeTriggers.length > 0 ? (
+                    activeTriggers.map((trigger) => (
+                      <span
+                        key={trigger.id}
+                        className="px-2 py-0.5 rounded-md bg-[#E7F2EC] text-[#146C43] text-[11px] font-bold"
+                      >
+                        {trigger.name}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="text-[11px] text-[#646E68]">
+                      No triggers active — tap Edit to choose what to flag
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Nearby Shops Offline Cache */}
+              <NearbyShopsCache />
             </div>
-          </div>
-        )}
+          )}
 
-        {activeTab === 'saved' && (
-          <SavedScansLibrary
-            history={history}
-            profile={activeProfile}
-            pantryMarks={pantryMarks}
-            isSignedIn={Boolean(authUser)}
-            userEmail={authUser?.email}
-            onSignIn={handleSignIn}
-            onSelectScan={handleSelectHistoryItem}
-            onDeleteScan={handleDeleteScan}
-            onGoToScanner={() => setActiveTab('scanner')}
-          />
-        )}
+          {activeTab === 'history' && (
+            <SavedScansLibrary
+              history={history}
+              profile={activeProfile}
+              pantryMarks={pantryMarks}
+              isSignedIn={Boolean(authUser)}
+              userEmail={authUser?.email}
+              onSignIn={handleSignIn}
+              onSelectScan={handleSelectHistoryItem}
+              onSavePantryMark={handleSavePantryMark}
+              onRemovePantryMark={handleRemovePantryMark}
+              onDeleteScan={handleDeleteScan}
+              onClearAllScans={handleClearAllScans}
+              onGoToScanner={() => setActiveTab('scan')}
+              onUpdateProduct={handleUpdateProduct}
+              likedBarcodes={likedBarcodes}
+              onToggleLikeProduct={handleToggleHistoryLikeProduct}
+            />
+          )}
 
-        {activeTab === 'search' && (
-          <ProductSearch
-            profile={activeProfile}
-            onSelectProduct={handleSelectProductFromSearch}
-          />
-        )}
+          {activeTab === 'allergy' && (
+            <ProductSearch
+              profile={activeProfile}
+              history={history}
+              pantryMarks={pantryMarks}
+              onSelectProduct={handleSelectProductFromSearch}
+              onOpenProfile={() => setActiveTab('profile')}
+              mode={allergyMode}
+              onModeChange={setAllergyMode}
+            />
+          )}
 
-        {activeTab === 'text' && (
-          <IngredientTextChecker
-            profile={activeProfile}
-            onOpenProfile={() => setActiveTab('profile')}
-          />
-        )}
+          {activeTab === 'prices' && (
+            <PriceCheckView
+              shoppingList={shoppingList}
+              isSignedIn={Boolean(authUser)}
+              onSignIn={handleSignIn}
+              onToggleShoppingListItem={handleToggleShoppingListItem}
+              onRemoveShoppingListItem={handleRemoveShoppingListItem}
+              onUpdateShoppingListSnapshot={handleUpdateShoppingListSnapshot}
+              externalSearchRequest={externalPriceSearch}
+            />
+          )}
 
-        {activeTab === 'profile' && (
-          <ProfileManager
-            profiles={profiles}
-            activeProfile={activeProfile}
-            pantryMarks={pantryMarks}
-            onSelectProfile={handleSelectProfile}
-            onUpdateProfile={handleUpdateProfile}
-            onCreateProfile={handleCreateProfile}
-            onDeleteProfile={handleDeleteProfile}
-            onRemovePantryMark={handleRemovePantryMark}
-            onSelectBarcode={handleBarcodeSubmit}
-          />
-        )}
-      </main>
+          {activeTab === 'recipes' && (
+            <RecipesView
+              activeProfile={activeProfile}
+              history={history}
+              pantryMarks={pantryMarks}
+              shoppingList={shoppingList}
+              checklist={recipeChecklist}
+              onChangeChecklist={setRecipeChecklist}
+              recipeBook={recipeBook}
+              defaultMeasurementUnit={defaultMeasurementUnit}
+              onChangeDefaultMeasurementUnit={handleChangeDefaultMeasurementUnit}
+              recipeDietaryFlag={recipeDietaryFlag}
+              onChangeRecipeDietaryFlag={setRecipeDietaryFlag}
+              pendingBookOpen={pendingBookOpen}
+              onConsumePendingBookOpen={handleConsumePendingBookOpen}
+              signedInUid={authUser?.uid || null}
+              onSaveRecipeToBook={handleSaveRecipeToBook}
+              onDeleteRecipeFromBook={handleDeleteRecipeFromBook}
+              onOpenProfile={() => setActiveTab('profile')}
+              onCheckItemPrice={(itemName) => {
+                setExternalPriceSearch({ term: itemName, nonce: Date.now() });
+                setActiveTab('prices');
+              }}
+            />
+          )}
 
-      {/* Desktop Footer */}
-      <footer className="hidden md:block border-t border-[#DDE4DE] bg-[#EFF4F0]">
-        <div className="max-w-7xl mx-auto px-6 py-4 flex flex-wrap items-center justify-between gap-4 text-xs text-[#404943]">
-          <span>
-            CinnaNone · Product data powered by Open Food Facts UK
-          </span>
-          <span>
-            Informational aid only — always inspect physical UK food packaging before consumption.
-          </span>
-        </div>
-      </footer>
+          {activeTab === 'profile' && (
+            <ProfileManager
+              profiles={profiles}
+              activeProfile={activeProfile}
+              pantryMarks={pantryMarks}
+              defaultMeasurementUnit={defaultMeasurementUnit}
+              onChangeDefaultMeasurementUnit={handleChangeDefaultMeasurementUnit}
+              onSelectProfile={handleSelectProfile}
+              onUpdateProfile={handleUpdateProfile}
+              onCreateProfile={handleCreateProfile}
+              onDeleteProfile={handleDeleteProfile}
+              onRemovePantryMark={handleRemovePantryMark}
+              onSelectBarcode={handleBarcodeSubmit}
+            />
+          )}
+        </main>
 
-      {/* M3 Mobile Bottom Navigation Bar */}
-      <nav
-        aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#EFF4F0]/95 backdrop-blur-md border-t border-[#DDE4DE] pb-safe"
-      >
-        <div className="grid grid-cols-5 items-center h-16">
-          {(
-            [
-              { id: 'scanner', label: 'Scan', Icon: ScanBarcode },
-              { id: 'saved', label: 'Saved', Icon: Bookmark },
-              { id: 'search', label: 'Search', Icon: Search },
-              { id: 'text', label: 'Text', Icon: FileText },
-              { id: 'profile', label: 'Profile', Icon: SlidersHorizontal },
-            ] as const
-          ).map(({ id, label, Icon }) => {
+        {/* Bottom Navigation Bar */}
+        <nav
+          aria-label="Primary navigation"
+          className="sticky bottom-0 z-30 bg-white/95 backdrop-blur-md border-t border-[#EAE4D9] px-1 py-1.5 flex items-center justify-around sm:rounded-b-[36px]"
+        >
+          {navItems.map(({ id, label, Icon, badge }) => {
             const isActive = activeTab === id;
             return (
               <button
                 key={id}
                 type="button"
                 onClick={() => setActiveTab(id)}
-                className="min-h-[44px] h-full flex flex-col items-center justify-center transition-colors"
+                className={`relative flex-1 py-1.5 flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                  isActive
+                    ? 'text-[#146C43]'
+                    : 'text-[#8C948F] hover:text-[#1E2421]'
+                }`}
               >
-                <span
-                  className={`w-12 h-7 rounded-full flex items-center justify-center transition-colors ${
-                    isActive
-                      ? 'bg-[#BCEFD8] text-[#002116]'
-                      : 'text-[#404943]'
-                  }`}
-                >
-                  <Icon className="w-4 h-4" />
-                </span>
-                <span
-                  className={`text-[11px] font-medium tracking-tight mt-0.5 whitespace-nowrap ${
-                    isActive ? 'text-[#002116] font-semibold' : 'text-[#404943]'
-                  }`}
-                >
+                <div className="relative">
+                  <Icon className={`w-5 h-5 ${isActive ? 'stroke-[2.5]' : 'stroke-2'}`} />
+                  {badge !== undefined && (
+                    <span className="absolute -top-1 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-[#C85A28] text-white text-[9px] font-extrabold flex items-center justify-center tabular-nums">
+                      {badge}
+                    </span>
+                  )}
+                </div>
+                <span className={`text-[10px] whitespace-nowrap ${isActive ? 'font-extrabold' : 'font-semibold'}`}>
                   {label}
                 </span>
               </button>
             );
           })}
-        </div>
-      </nav>
+        </nav>
+
+        {/* Scan Result Modal Drawer */}
+        <ScanResultModal
+          isOpen={isResultOpen}
+          product={currentProduct}
+          analysis={currentAnalysis}
+          activeProfile={activeProfile}
+          isLoading={isLoadingProduct}
+          error={lookupError}
+          notFoundBarcode={notFoundBarcode}
+          lastAttemptedBarcode={lastAttemptedBarcode || notFoundBarcode || ''}
+          onRetryLookup={(b) => {
+            if (b && /^\d{7,14}$/.test(b)) {
+              void handleBarcodeSubmit(b);
+            }
+          }}
+          onStartManualAdd={(b) => {
+            clearModalSession();
+            setLookupError(null);
+            setCurrentProduct(null);
+            setNotFoundBarcode(b || 'manual');
+            setIsResultOpen(true);
+          }}
+          alreadyScannedInfo={alreadyScannedInfo}
+          pantryMark={
+            currentProduct ? pantryMarks[currentProduct.barcode] : undefined
+          }
+          isLiked={isCurrentProductLiked}
+          onToggleLike={handleToggleProductLike}
+          onPriceSnapshotLoaded={handlePriceSnapshotLoaded}
+          onSavePantryMark={handleSavePantryMark}
+          onRemovePantryMark={handleRemovePantryMark}
+          onUpdateProduct={handleUpdateProduct}
+          recipeBook={recipeBook}
+          onCreateCopycatRecipe={handleCreateCopycatRecipe}
+          onOpenSavedCopycat={(recipe) => {
+            clearModalSession();
+            setIsResultOpen(false);
+            setPendingBookOpen({
+              recipeId: recipe.id,
+              category: 'Copycat Recipes',
+              nonce: Date.now(),
+            });
+            setActiveTab('recipes');
+          }}
+          recipeDietaryFlag={recipeDietaryFlag}
+          onOpenProfile={() => setActiveTab('profile')}
+          onOpenTextChecker={() => {
+            setAllergyMode('paste');
+            setActiveTab('allergy');
+          }}
+          onClose={() => {
+            clearModalSession();
+            setIsResultOpen(false);
+          }}
+          onScanAnother={() => {
+            clearModalSession();
+            setIsResultOpen(false);
+            setActiveTab('scan');
+          }}
+        />
+        <SharedRecipeModal
+          isOpen={sharedModalOpen}
+          recipe={sharedModalRecipe}
+          isLoading={sharedModalLoading}
+          error={sharedModalError}
+          activeProfile={activeProfile}
+          defaultMeasurementUnit={defaultMeasurementUnit}
+          recipeDietaryFlag={recipeDietaryFlag}
+          onSaveToBook={handleSaveSharedRecipe}
+          onClose={() => {
+            setSharedModalOpen(false);
+            setSharedModalRecipe(null);
+            setSharedModalError(null);
+          }}
+        />
+      </div>
       <OfflineIndicator />
     </div>
   );

@@ -1,26 +1,22 @@
 import React, { useMemo, useState } from 'react';
-import {
-  AlertTriangle,
-  Leaf,
-  OctagonAlert,
-  ShieldCheck,
-  TriangleAlert,
-} from 'lucide-react';
 import { analyzeIngredientText } from '../lib/allergenEngine';
 import type { UserProfile } from '../types/allergen';
+import { DietaryCheckPanel } from './DietaryCheckPanel';
+import { DietaryTicks, ResultBanner } from './StatusBadge';
 
 interface IngredientTextCheckerProps {
   profile: UserProfile;
   onOpenProfile: () => void;
+  embedded?: boolean;
 }
 
 const SAMPLE_LABELS = [
   {
-    label: 'Bakery Cinnamon Bun',
+    label: 'Cinnamon Bun',
     text: 'Wheat Flour (Wheat Flour, Calcium Carbonate, Iron, Niacin, Thiamin), Water, Sugar, Butter (Milk), Brown Sugar, Yeast, Cinnamon (1.5%), Free Range Egg, Salt. May contain nuts and sesame.',
   },
   {
-    label: 'UK Curry Sauce (Hidden Spices)',
+    label: 'Curry Sauce (Spices)',
     text: 'Water, Tomatoes (28%), Onion, Cream (Milk), Rapeseed Oil, Sugar, Modified Maize Starch, Garlic Puree, Ginger Puree, Spices, Salt, Coriander Leaf, Concentrated Lemon Juice.',
   },
   {
@@ -32,47 +28,72 @@ const SAMPLE_LABELS = [
 export const IngredientTextChecker: React.FC<IngredientTextCheckerProps> = ({
   profile,
   onOpenProfile,
+  embedded = false,
 }) => {
   const [rawText, setRawText] = useState('');
 
   const analysis = useMemo(() => {
     if (!rawText.trim()) return null;
-    return analyzeIngredientText(rawText, profile);
+    return analyzeIngredientText(rawText, profile, { includeCulinaryAmbiguity: true });
   }, [rawText, profile]);
+
+  const parsedIngredientItems = useMemo(() => {
+    return rawText
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2)
+      .slice(0, 40);
+  }, [rawText]);
 
   const activeNames = profile.triggers
     .filter((t) => t.enabled)
     .map((t) => t.name)
     .join(', ');
 
+  const Wrapper = embedded ? 'div' : 'section';
+  const wrapperClass = embedded
+    ? 'space-y-4'
+    : 'bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-4';
+
   return (
-    <section className="bg-white rounded-[28px] p-5 sm:p-6 border border-[#DDE4DE] shadow-xs space-y-5">
+    <Wrapper className={wrapperClass}>
       <div>
-        <h2 className="text-xl font-bold text-[#191C1A]">Ingredient Text Checker</h2>
-        <p className="text-sm text-[#404943] mt-1">
-          Paste any ingredient list from Tesco, Sainsbury&apos;s, Ocado, Waitrose, or a bakery label to check triggers and Vegetarian/Vegan suitability for{' '}
-          <span className="font-medium text-[#191C1A]">{profile.name}</span>.
-        </p>
-        <p className="text-xs text-[#404943] mt-1">
-          Active triggers: {activeNames || 'None selected'}{' '}
-          <button type="button" onClick={onOpenProfile} className="underline hover:text-[#191C1A]">
+        {!embedded && (
+          <h2 className="text-lg font-extrabold text-[#1E2421] tracking-tight">
+            Paste Ingredient List
+          </h2>
+        )}
+        <p className="text-xs text-[#646E68]">
+          Checking pasted text against{' '}
+          <span className="font-semibold text-[#1E2421]">
+            {activeNames || 'No triggers selected'}
+          </span>{' '}
+          ·{' '}
+          <button
+            type="button"
+            onClick={onOpenProfile}
+            className="font-semibold text-[#146C43] underline"
+          >
             Edit profile
           </button>
         </p>
       </div>
 
       <div>
-        <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-          <label htmlFor="paste-ingredients" className="text-xs font-medium text-[#404943]">
-            Ingredients Text
+        <div className="flex items-center justify-between gap-2 mb-1.5">
+          <label
+            htmlFor="paste-ingredients"
+            className="text-[11px] font-bold uppercase tracking-wider text-[#6E7771]"
+          >
+            Ingredients
           </label>
           {rawText && (
             <button
               type="button"
               onClick={() => setRawText('')}
-              className="text-xs font-medium text-[#404943] hover:text-[#191C1A] underline"
+              className="text-xs font-semibold text-[#646E68] hover:text-[#1E2421] underline"
             >
-              Clear text
+              Clear
             </button>
           )}
         </div>
@@ -81,106 +102,52 @@ export const IngredientTextChecker: React.FC<IngredientTextCheckerProps> = ({
           rows={5}
           value={rawText}
           onChange={(e) => setRawText(e.target.value)}
-          placeholder="Paste ingredient list here, e.g. Wheat flour, sugar, vegetable oils, soya flour, cinnamon, spices..."
-          className="w-full p-4 rounded-2xl border border-[#707973]/60 text-sm text-[#191C1A] placeholder:text-[#707973] focus:outline-none focus:ring-2 focus:ring-[#0D6E52] leading-relaxed"
+          placeholder="Paste ingredients from any pack, menu, or website (e.g. Wheat flour, sugar, soya flour, cinnamon, spices...)"
+          className="w-full p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] focus:bg-white text-xs text-[#1E2421] placeholder:text-[#98A09B] outline-none leading-relaxed transition-all"
         />
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-xs text-[#707973]">Load sample label:</span>
-        {SAMPLE_LABELS.map((sample) => (
-          <button
-            key={sample.label}
-            type="button"
-            onClick={() => setRawText(sample.text)}
-            className="min-h-[36px] px-3 py-1 rounded-lg bg-[#EFF4F0] hover:bg-[#D3E8DD] text-xs font-medium text-[#191C1A] transition-colors"
-          >
-            {sample.label}
-          </button>
-        ))}
+      <div className="space-y-1.5">
+        <span className="block text-[10px] font-bold uppercase tracking-wider text-[#6E7771]">
+          Sample Labels
+        </span>
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+          {SAMPLE_LABELS.map((sample) => (
+            <button
+              key={sample.label}
+              type="button"
+              onClick={() => setRawText(sample.text)}
+              className="shrink-0 px-3 py-1.5 rounded-full bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#E4DDD0] text-xs font-semibold text-[#1E2421] transition-colors whitespace-nowrap"
+            >
+              {sample.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {analysis && (
-        <div className="space-y-4 pt-3 border-t border-[#E8EEE9]">
-          {analysis.verdict === 'avoid' && (
-            <div className="rounded-2xl bg-[#FFDAD6] p-4 flex items-start gap-3">
-              <OctagonAlert className="w-5 h-5 text-[#BA1A1A] shrink-0 mt-0.5" />
-              <div>
-                <h3 className="text-sm font-bold text-[#410002]">
-                  Flagged Triggers Found ({analysis.matches.length})
-                </h3>
-                <p className="text-xs text-[#410002] mt-1">
-                  {analysis.matches
-                    .map((m) => `${m.triggerName}: "${m.matchedTerms.join(', ')}"`)
-                    .join(' · ')}
-                </p>
-              </div>
-            </div>
-          )}
+        <div className="space-y-3 pt-3 border-t border-[#F1ECE3]">
+          <ResultBanner analysis={analysis} />
 
-          {analysis.verdict === 'hidden_risk' && (
-            <div className="rounded-2xl bg-[#FFDF9E] p-4 flex items-start gap-3">
-              <TriangleAlert className="w-5 h-5 text-[#8C5000] shrink-0 mt-0.5" />
-              <div>
-                <h3 className="text-sm font-bold text-[#3B2800]">
-                  Possible Hidden Source Detected
-                </h3>
-                <p className="text-xs text-[#3B2800] mt-1">
-                  {analysis.matches
-                    .map((m) => `${m.triggerName}: "${m.matchedTerms.join(', ')}"`)
-                    .join(' · ')}
-                </p>
-              </div>
-            </div>
-          )}
+          <div className="space-y-2">
+            <DietaryTicks suitability={analysis.dietarySuitability} />
+            <DietaryCheckPanel
+              title="Pasted Ingredient List"
+              ingredients={parsedIngredientItems}
+              profile={profile}
+              suitability={analysis.dietarySuitability}
+            />
+          </div>
 
-          {analysis.verdict === 'may_contain' && (
-            <div className="rounded-2xl bg-[#FFDF9E] p-4 flex items-start gap-3">
-              <AlertTriangle className="w-5 h-5 text-[#8C5000] shrink-0 mt-0.5" />
-              <div>
-                <h3 className="text-sm font-bold text-[#3B2800]">
-                  May Contain Trace Warning
-                </h3>
-                <p className="text-xs text-[#3B2800] mt-1">
-                  {analysis.matches
-                    .map((m) => `${m.triggerName}: "${m.matchedTerms.join(', ')}"`)
-                    .join(' · ')}
-                </p>
-              </div>
-            </div>
-          )}
-
-          {analysis.verdict === 'safe' && (
-            <div className="rounded-2xl bg-[#BCEFD8] p-4 flex items-start gap-3">
-              <ShieldCheck className="w-5 h-5 text-[#0D6E52] shrink-0 mt-0.5" />
-              <div>
-                <h3 className="text-sm font-bold text-[#002116]">
-                  No Active Triggers Detected in Text
-                </h3>
-                <p className="text-xs text-[#002116] mt-1">
-                  Checked against {analysis.activeTriggerCount} active profile{' '}
-                  {analysis.activeTriggerCount === 1 ? 'trigger' : 'triggers'}.
-                </p>
-              </div>
-            </div>
-          )}
-
-          {profile.dietaryPreference !== 'none' && (
-            <div className="rounded-2xl bg-[#EFF4F0] p-3.5 flex items-start gap-2.5 text-xs text-[#191C1A]">
-              <Leaf className="w-4 h-4 text-[#0D6E52] shrink-0 mt-0.5" />
-              <span>{analysis.dietarySuitability.summary}</span>
-            </div>
-          )}
-
-          <div className="rounded-2xl bg-[#EFF4F0] p-4 text-sm text-[#191C1A] leading-relaxed">
+          <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-3.5 text-xs text-[#2F3733] leading-relaxed">
             {analysis.segments.map((seg, i) => {
               if (!seg.severity) {
                 return <React.Fragment key={i}>{seg.text}</React.Fragment>;
               }
               const cls =
                 seg.severity === 'direct'
-                  ? 'bg-[#FFDAD6] text-[#410002] font-semibold px-1 rounded-xs underline decoration-[#BA1A1A] decoration-2 underline-offset-2'
-                  : 'bg-[#FFDF9E] text-[#3B2800] font-semibold px-1 rounded-xs underline decoration-[#8C5000] decoration-dashed underline-offset-2';
+                  ? 'bg-[#C85A28]/15 text-[#9E3E14] font-bold px-1 py-0.5 rounded-md border border-[#C85A28]/30'
+                  : 'bg-amber-500/20 text-amber-900 font-bold px-1 py-0.5 rounded-md border border-amber-500/40';
               return (
                 <mark key={i} title={`Matches: ${seg.triggerNames.join(', ')}`} className={cls}>
                   {seg.text}
@@ -190,6 +157,6 @@ export const IngredientTextChecker: React.FC<IngredientTextCheckerProps> = ({
           </div>
         </div>
       )}
-    </section>
+    </Wrapper>
   );
 };

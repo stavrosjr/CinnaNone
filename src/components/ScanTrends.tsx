@@ -56,6 +56,9 @@ const SHORT_CATEGORY_LABELS: Record<ProductType, string> = {
   'Drinks & Teas': 'Drinks & Teas',
   'Meals & Ready Foods': 'Meals',
   'Baking & Pantry': 'Baking & Pantry',
+  'Toiletries & Skincare': 'Toiletries',
+  'Oral Care & Lip Balm': 'Oral Care',
+  'Medicines & Supplements': 'Meds & Vit.',
   Other: 'Other',
 };
 
@@ -167,13 +170,13 @@ export const ScanTrends: React.FC<ScanTrendsProps> = ({
 
   if (rows.length === 0) {
     return (
-      <section className="bg-white rounded-[28px] p-6 border border-[#DDE4DE] shadow-xs text-center space-y-2">
-        <div className="w-11 h-11 rounded-2xl bg-[#EFF4F0] text-[#0D6E52] flex items-center justify-center mx-auto">
+      <section className="bg-white rounded-2xl p-5 border border-[#EAE4D9] shadow-xs text-center space-y-1.5">
+        <div className="w-10 h-10 rounded-xl bg-[#FAF7F2] text-[#146C43] flex items-center justify-center mx-auto">
           <BarChart3 className="w-5 h-5" />
         </div>
-        <h3 className="text-base font-semibold text-[#191C1A]">Scan Trends</h3>
-        <p className="text-sm text-[#404943] max-w-md mx-auto">
-          Scan your first few UK food products to visualize category breakdowns and Safe vs. Avoid trends over time.
+        <h3 className="text-sm font-bold text-[#1E2421]">Scan Trends</h3>
+        <p className="text-xs text-[#646E68] max-w-xs mx-auto">
+          Scan a few products to see your category breakdown and Safe vs Avoid trends over time.
         </p>
       </section>
     );
@@ -182,41 +185,39 @@ export const ScanTrends: React.FC<ScanTrendsProps> = ({
   return (
     <section
       aria-label="Scan Trends"
-      className="bg-white rounded-[28px] p-5 sm:p-6 border border-[#DDE4DE] shadow-xs space-y-5"
+      className="bg-white rounded-3xl p-4 border border-[#EAE4D9] shadow-xs space-y-4"
     >
       {/* Header + Time Range Segmented Filter */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div>
-          <h3 className="text-lg font-bold text-[#191C1A]">Scan Trends</h3>
-          <p className="text-xs text-[#404943] mt-0.5">
-            Distribution of product categories and Safe vs. Avoid verdicts over time
+          <h3 className="text-sm font-extrabold text-[#1E2421]">Scan Trends</h3>
+          <p className="text-[11px] text-[#646E68]">
+            Categories &amp; Safe vs Avoid over time
           </p>
         </div>
 
         <div
           role="group"
           aria-label="Scan trends time range"
-          className="inline-flex rounded-full border border-[#707973]/50 overflow-hidden bg-white"
+          className="inline-flex rounded-xl border border-[#E2DBD0] overflow-hidden bg-[#EFEAE1] p-0.5"
         >
           {(
             [
-              { id: '7d', label: '7 Days' },
-              { id: '30d', label: '30 Days' },
-              { id: 'all', label: 'All Time' },
+              { id: '7d', label: '7D' },
+              { id: '30d', label: '30D' },
+              { id: 'all', label: 'All' },
             ] as const
-          ).map((opt, idx) => {
+          ).map((opt) => {
             const active = timeRange === opt.id;
             return (
               <button
                 key={opt.id}
                 type="button"
                 onClick={() => setTimeRange(opt.id)}
-                className={`min-h-[38px] px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                  idx > 0 ? 'border-l border-[#707973]/40' : ''
-                } ${
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors whitespace-nowrap ${
                   active
-                    ? 'bg-[#D3E8DD] text-[#0E2018]'
-                    : 'text-[#404943] hover:bg-[#EFF4F0]'
+                    ? 'bg-white text-[#1E2421] shadow-xs'
+                    : 'text-[#646E68] hover:text-[#1E2421]'
                 }`}
               >
                 {opt.label}
@@ -226,95 +227,88 @@ export const ScanTrends: React.FC<ScanTrendsProps> = ({
         </div>
       </div>
 
-      {/* M3 Tonal KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="rounded-2xl bg-[#EFF4F0] p-4">
-          <span className="block text-xs text-[#404943]">Scanned Items</span>
-          <span className="block text-2xl font-bold text-[#191C1A] tabular-nums mt-1">
+      {/* Compact KPI Strip */}
+      <div className="grid grid-cols-3 gap-2">
+        <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-3">
+          <span className="block text-[10px] font-semibold text-[#646E68] uppercase">Total</span>
+          <span className="block text-lg font-extrabold text-[#1E2421] tabular-nums">
             {summary.total}
           </span>
         </div>
 
-        <div className="rounded-2xl bg-[#BCEFD8]/65 p-4">
-          <span className="block text-xs text-[#002116]">Safe / Clear</span>
-          <span className="block text-2xl font-bold text-[#002116] tabular-nums mt-1">
+        <div className="rounded-2xl bg-[#E7F2EC] p-3">
+          <span className="block text-[10px] font-semibold text-[#146C43] uppercase">Safe</span>
+          <span className="block text-lg font-extrabold text-[#146C43] tabular-nums">
             {summary.safe}{' '}
-            <span className="text-sm font-medium opacity-80">({summary.safePct}%)</span>
+            <span className="text-[11px] font-semibold opacity-80">({summary.safePct}%)</span>
           </span>
         </div>
 
-        <div className="rounded-2xl bg-[#FFDAD6]/75 p-4">
-          <span className="block text-xs text-[#410002]">Avoid Verdicts</span>
-          <span className="block text-2xl font-bold text-[#410002] tabular-nums mt-1">
+        <div className="rounded-2xl bg-[#C85A28]/12 p-3">
+          <span className="block text-[10px] font-semibold text-[#B04819] uppercase">Avoid</span>
+          <span className="block text-lg font-extrabold text-[#B04819] tabular-nums">
             {summary.avoid}
-          </span>
-        </div>
-
-        <div className="rounded-2xl bg-[#EFF4F0] p-4">
-          <span className="block text-xs text-[#404943]">Top Category</span>
-          <span className="block text-sm font-bold text-[#191C1A] mt-2 truncate">
-            {summary.topCategory}
           </span>
         </div>
       </div>
 
-      {/* Two Recharts Visualizations */}
+      {/* Two Recharts Visualisations */}
       {rangedRows.length === 0 ? (
-        <div className="rounded-2xl bg-[#EFF4F0] p-6 text-center text-xs text-[#404943]">
-          No scans recorded in this time window. Switch to &ldquo;All Time&rdquo; to view older scans.
+        <div className="rounded-2xl bg-[#FAF7F2] p-4 text-center text-xs text-[#646E68]">
+          No scans in this window. Switch to &ldquo;All&rdquo; to view older scans.
         </div>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          {/* Chart 1: Product Category Distribution */}
-          <div className="rounded-2xl bg-[#F7FAF7] border border-[#E8EEE9] p-4 space-y-2">
+        <div className="space-y-3.5">
+          {/* Chart 1: Product Categories */}
+          <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-3.5 space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <h4 className="text-sm font-semibold text-[#191C1A]">
-                Product Category Distribution
+              <h4 className="text-xs font-bold text-[#1E2421]">
+                Product Categories
               </h4>
               {selectedCategory !== 'All' && (
                 <button
                   type="button"
                   onClick={() => onSelectCategory('All')}
-                  className="text-xs font-medium text-[#0D6E52] underline"
+                  className="text-[11px] font-semibold text-[#146C43] underline"
                 >
                   Clear filter
                 </button>
               )}
             </div>
-            <p className="text-[11px] text-[#404943]">
-              Click a bar to filter your saved scans below by category
+            <p className="text-[10px] text-[#646E68]">
+              Tap a bar to filter your scan history
             </p>
 
-            <div className="h-[250px] w-full pt-2">
+            <div className="h-[210px] w-full pt-1">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart
                   data={categoryData}
                   layout="vertical"
-                  margin={{ top: 4, right: 18, left: 4, bottom: 4 }}
+                  margin={{ top: 4, right: 14, left: 0, bottom: 4 }}
                 >
-                  <CartesianGrid strokeDasharray="3 3" stroke="#DDE4DE" horizontal={false} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E4DDD0" horizontal={false} />
                   <XAxis
                     type="number"
                     allowDecimals={false}
-                    tick={{ fill: '#404943', fontSize: 11 }}
-                    axisLine={{ stroke: '#C0C9C2' }}
+                    tick={{ fill: '#646E68', fontSize: 10 }}
+                    axisLine={{ stroke: '#DDD6C9' }}
                     tickLine={false}
                   />
                   <YAxis
                     type="category"
                     dataKey="shortName"
-                    width={118}
-                    tick={{ fill: '#191C1A', fontSize: 11 }}
+                    width={108}
+                    tick={{ fill: '#1E2421', fontSize: 10 }}
                     axisLine={false}
                     tickLine={false}
                   />
                   <Tooltip
-                    cursor={{ fill: '#E8EEE9' }}
+                    cursor={{ fill: '#EFEAE1' }}
                     contentStyle={{
                       backgroundColor: '#FFFFFF',
-                      borderColor: '#C0C9C2',
-                      borderRadius: '14px',
-                      fontSize: '12px',
+                      borderColor: '#DDD6C9',
+                      borderRadius: '12px',
+                      fontSize: '11px',
                     }}
                     formatter={(value, _name, item) => {
                       const payload = item?.payload as CategoryDatum | undefined;
@@ -328,7 +322,7 @@ export const ScanTrends: React.FC<ScanTrendsProps> = ({
                   <Bar
                     dataKey="count"
                     radius={[0, 8, 8, 0]}
-                    barSize={20}
+                    barSize={18}
                     onClick={(entry) => {
                       const cat = (entry as unknown as CategoryDatum)?.category;
                       if (cat) {
@@ -343,7 +337,7 @@ export const ScanTrends: React.FC<ScanTrendsProps> = ({
                       return (
                         <Cell
                           key={entry.category}
-                          fill={isDimmed ? '#A7C4B7' : '#0D6E52'}
+                          fill={isDimmed ? '#A7C4B7' : '#146C43'}
                         />
                       );
                     })}
@@ -353,72 +347,70 @@ export const ScanTrends: React.FC<ScanTrendsProps> = ({
             </div>
           </div>
 
-          {/* Chart 2: Safe vs Avoid Verdicts Over Time */}
-          <div className="rounded-2xl bg-[#F7FAF7] border border-[#E8EEE9] p-4 space-y-2">
+          {/* Chart 2: Safe vs Avoid Over Time */}
+          <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-3.5 space-y-1.5">
             <div>
-              <h4 className="text-sm font-semibold text-[#191C1A]">
-                Safe vs. Avoid Verdicts Over Time
+              <h4 className="text-xs font-bold text-[#1E2421]">
+                Safe vs Avoid Over Time
               </h4>
-              <p className="text-[11px] text-[#404943]">
-                Daily breakdown of Clear, Caution/Hidden Risk, and Avoid verdicts
+              <p className="text-[10px] text-[#646E68]">
+                Daily Safe, Caution, and Avoid results
               </p>
             </div>
 
-            <div className="h-[250px] w-full pt-2">
+            <div className="h-[200px] w-full pt-1">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart
                   data={timelineData}
-                  margin={{ top: 4, right: 12, left: -16, bottom: 4 }}
+                  margin={{ top: 4, right: 8, left: -20, bottom: 4 }}
                 >
-                  <CartesianGrid strokeDasharray="3 3" stroke="#DDE4DE" vertical={false} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E4DDD0" vertical={false} />
                   <XAxis
                     dataKey="label"
-                    tick={{ fill: '#404943', fontSize: 11 }}
-                    axisLine={{ stroke: '#C0C9C2' }}
+                    tick={{ fill: '#646E68', fontSize: 10 }}
+                    axisLine={{ stroke: '#DDD6C9' }}
                     tickLine={false}
                   />
                   <YAxis
                     allowDecimals={false}
-                    tick={{ fill: '#404943', fontSize: 11 }}
+                    tick={{ fill: '#646E68', fontSize: 10 }}
                     axisLine={false}
                     tickLine={false}
                   />
                   <Tooltip
-                    cursor={{ fill: '#E8EEE9' }}
+                    cursor={{ fill: '#EFEAE1' }}
                     contentStyle={{
                       backgroundColor: '#FFFFFF',
-                      borderColor: '#C0C9C2',
-                      borderRadius: '14px',
-                      fontSize: '12px',
+                      borderColor: '#DDD6C9',
+                      borderRadius: '12px',
+                      fontSize: '11px',
                     }}
                   />
                   <Legend
-                    wrapperStyle={{ fontSize: '11px', paddingTop: '6px' }}
+                    wrapperStyle={{ fontSize: '10px', paddingTop: '4px' }}
                     iconType="circle"
                   />
                   <Bar
                     dataKey="safe"
-                    name="Safe / Clear"
+                    name="Safe"
                     stackId="verdicts"
-                    fill="#0D6E52"
-                    radius={[0, 0, 0, 0]}
-                    maxBarSize={36}
+                    fill="#146C43"
+                    maxBarSize={32}
                   />
                   <Bar
                     dataKey="caution"
-                    name="Hidden Risk / Traces"
+                    name="Caution"
                     stackId="verdicts"
                     fill="#D97706"
-                    radius={[0, 0, 0, 0]}
-                    maxBarSize={36}
+                    maxBarSize={32}
                   />
                   <Bar
                     dataKey="avoid"
                     name="Avoid"
                     stackId="verdicts"
-                    fill="#BA1A1A"
+                    fill="#C85A28"
                     radius={[6, 6, 0, 0]}
-                    maxBarSize={36}
+                    maxBarSize={32}
                   />
                 </BarChart>
               </ResponsiveContainer>

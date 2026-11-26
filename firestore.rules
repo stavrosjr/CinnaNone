@@ -34,12 +34,166 @@ service cloud.firestore {
         && (arr.size() == 0 || arr[0] is string);
     }
 
+    function isValidNutrientValue(val) {
+      return val == null || (val is number && val >= 0 && val <= 10000);
+    }
+
+    function isValidNutritionMetrics(m) {
+      return m is map
+        && m.keys().hasAll([
+          'energyKcal',
+          'energyKj',
+          'fat',
+          'saturatedFat',
+          'carbohydrates',
+          'sugars',
+          'fibre',
+          'protein',
+          'salt'
+        ])
+        && m.keys().hasOnly([
+          'energyKcal',
+          'energyKj',
+          'fat',
+          'saturatedFat',
+          'carbohydrates',
+          'sugars',
+          'fibre',
+          'protein',
+          'salt'
+        ])
+        && isValidNutrientValue(m.energyKcal)
+        && isValidNutrientValue(m.energyKj)
+        && isValidNutrientValue(m.fat)
+        && isValidNutrientValue(m.saturatedFat)
+        && isValidNutrientValue(m.carbohydrates)
+        && isValidNutrientValue(m.sugars)
+        && isValidNutrientValue(m.fibre)
+        && isValidNutrientValue(m.protein)
+        && isValidNutrientValue(m.salt);
+    }
+
+    function isValidProductNutrition(n) {
+      return n is map
+        && n.keys().hasAll(['basis', 'servingSize', 'per100'])
+        && n.keys().hasOnly(['basis', 'servingSize', 'per100', 'perServing'])
+        && n.basis in ['100g', '100ml']
+        && n.servingSize is string && n.servingSize.size() <= 60
+        && isValidNutritionMetrics(n.per100)
+        && (!('perServing' in n) || n.perServing == null || isValidNutritionMetrics(n.perServing));
+    }
+
+    function isValidPriceHistoryPoint(pt) {
+      return pt is map
+        && pt.keys().hasAll(['price', 'storeName', 'isOffer', 'loyaltyScheme', 'checkedAt'])
+        && pt.keys().hasOnly(['price', 'storeName', 'isOffer', 'loyaltyScheme', 'checkedAt'])
+        && pt.price is number && pt.price >= 0 && pt.price <= 10000
+        && pt.storeName is string && pt.storeName.size() <= 80
+        && pt.isOffer is bool
+        && pt.loyaltyScheme is string && pt.loyaltyScheme.size() <= 140
+        && pt.checkedAt is string && pt.checkedAt.size() <= 40;
+    }
+
+    function isValidPriceHistoryList(arr) {
+      return arr is list
+        && arr.size() <= 25
+        && (arr.size() == 0 || isValidPriceHistoryPoint(arr[0]));
+    }
+
+    function isValidRestockStoreQuote(q) {
+      return q is map
+        && q.keys().hasAll([
+          'storeSlug',
+          'storeName',
+          'price',
+          'loyaltyPrice',
+          'loyaltyScheme',
+          'unitPriceLabel',
+          'matchedTitle',
+          'packSize',
+          'storeUrl'
+        ])
+        && q.keys().hasOnly([
+          'storeSlug',
+          'storeName',
+          'price',
+          'loyaltyPrice',
+          'loyaltyScheme',
+          'unitPriceLabel',
+          'matchedTitle',
+          'packSize',
+          'storeUrl'
+        ])
+        && q.storeSlug is string && q.storeSlug.size() >= 1 && q.storeSlug.size() <= 40
+        && q.storeName is string && q.storeName.size() >= 1 && q.storeName.size() <= 60
+        && q.price is number && q.price >= 0 && q.price <= 10000
+        && (q.loyaltyPrice == null || (q.loyaltyPrice is number && q.loyaltyPrice >= 0 && q.loyaltyPrice <= 10000))
+        && q.loyaltyScheme is string && q.loyaltyScheme.size() <= 80
+        && q.unitPriceLabel is string && q.unitPriceLabel.size() <= 60
+        && q.matchedTitle is string && q.matchedTitle.size() <= 200
+        && q.packSize is string && q.packSize.size() <= 60
+        && q.storeUrl is string && q.storeUrl.size() <= 500;
+    }
+
+    function isValidRestockStoreQuotesList(arr) {
+      return arr is list
+        && arr.size() <= 10
+        && (arr.size() == 0 || isValidRestockStoreQuote(arr[0]));
+    }
+
+    function isValidRecipeIngredient(ing) {
+      return ing is map
+        && ing.keys().hasAll([
+          'item',
+          'amount',
+          'isPlantBased',
+          'vegetarianSwap',
+          'veganSwap',
+          'originalItem',
+          'originalAmount',
+          'ukEquivalentNote',
+          'isUkConverted'
+        ])
+        && ing.keys().hasOnly([
+          'item',
+          'amount',
+          'isPlantBased',
+          'vegetarianSwap',
+          'veganSwap',
+          'originalItem',
+          'originalAmount',
+          'ukEquivalentNote',
+          'isUkConverted',
+          'section',
+          'variation'
+        ])
+        && ing.item is string && ing.item.size() >= 1 && ing.item.size() <= 120
+        && ing.amount is string && ing.amount.size() <= 60
+        && ing.isPlantBased is bool
+        && ing.vegetarianSwap is string && ing.vegetarianSwap.size() <= 140
+        && ing.veganSwap is string && ing.veganSwap.size() <= 140
+        && ing.originalItem is string && ing.originalItem.size() <= 120
+        && ing.originalAmount is string && ing.originalAmount.size() <= 60
+        && ing.ukEquivalentNote is string && ing.ukEquivalentNote.size() <= 140
+        && ing.isUkConverted is bool
+        && (!('section' in ing) || (ing.section is string && ing.section.size() <= 80))
+        && (!('variation' in ing) || ing.variation in ['all', 'meat', 'veg']);
+    }
+
+    function isValidRecipeIngredientsList(arr) {
+      return arr is list
+        && arr.size() >= 1
+        && arr.size() <= 35
+        && isValidRecipeIngredient(arr[0]);
+    }
+
     function isValidUserPreferences(data, userId) {
       return data.keys().hasAll(['userId', 'activeProfileId', 'updatedAt'])
-        && data.keys().hasOnly(['userId', 'activeProfileId', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'activeProfileId', 'defaultMeasurementUnit', 'updatedAt'])
         && data.userId == userId
         && data.userId == request.auth.uid
         && isValidId(data.activeProfileId)
+        && (!('defaultMeasurementUnit' in data) || data.defaultMeasurementUnit in ['uk', 'original'])
         && data.updatedAt == request.time;
     }
 
@@ -147,6 +301,10 @@ service cloud.firestore {
           'thumbnailUrl',
           'imageUrl',
           'productType',
+          'customProductType',
+          'isUserUpdated',
+          'isNonFood',
+          'openFactsDatabase',
           'ingredientsText',
           'allergensText',
           'allergensTags',
@@ -162,6 +320,7 @@ service cloud.firestore {
           'matchedTriggerNames',
           'pantryMark',
           'note',
+          'nutrition',
           'scannedAt',
           'updatedAt'
         ])
@@ -176,6 +335,25 @@ service cloud.firestore {
         && data.thumbnailUrl is string && data.thumbnailUrl.size() <= 500
         && data.imageUrl is string && data.imageUrl.size() <= 500
         && data.productType is string && data.productType.size() >= 1 && data.productType.size() <= 50
+        && (!('customProductType' in data) || data.customProductType == null || data.customProductType in [
+          'Biscuits & Cakes',
+          'Bread & Bakery',
+          'Cereals & Breakfast',
+          'Chocolate & Confectionery',
+          'Sauces & Condiments',
+          'Dairy & Alternatives',
+          'Snacks & Crisps',
+          'Drinks & Teas',
+          'Meals & Ready Foods',
+          'Baking & Pantry',
+          'Toiletries & Skincare',
+          'Oral Care & Lip Balm',
+          'Medicines & Supplements',
+          'Other'
+        ])
+        && (!('isUserUpdated' in data) || data.isUserUpdated is bool)
+        && (!('isNonFood' in data) || data.isNonFood is bool)
+        && (!('openFactsDatabase' in data) || data.openFactsDatabase == null || data.openFactsDatabase in ['openfoodfacts', 'openbeautyfacts', 'openproductsfacts'])
         && data.ingredientsText is string && data.ingredientsText.size() <= 6000
         && data.allergensText is string && data.allergensText.size() <= 1000
         && isValidStringList(data.allergensTags, 30)
@@ -189,10 +367,318 @@ service cloud.firestore {
         && data.veganStatus in ['vegan', 'non_vegan', 'maybe_vegan', 'unknown']
         && data.vegetarianStatus in ['vegetarian', 'non_vegetarian', 'maybe_vegetarian', 'unknown']
         && isValidStringList(data.matchedTriggerNames, 30)
-        && data.pantryMark in ['none', 'safe', 'avoid']
+        && data.pantryMark in ['none', 'safe', 'avoid', 'details']
         && data.note is string && data.note.size() <= 300
+        && (!('nutrition' in data) || data.nutrition == null || isValidProductNutrition(data.nutrition))
         && data.scannedAt is timestamp
         && data.updatedAt == request.time;
+    }
+
+    function isValidShoppingListItem(data, userId, itemId) {
+      return data.keys().hasAll([
+          'userId',
+          'itemId',
+          'title',
+          'brand',
+          'packSize',
+          'barcode',
+          'stores',
+          'imageUrl',
+          'source',
+          'directProductUrl',
+          'bestStoreName',
+          'bestPrice',
+          'bestUnitPriceLabel',
+          'bestLoyaltyScheme',
+          'hasSpecialOffer',
+          'offerSummary',
+          'offerStoreName',
+          'offerPrice',
+          'lowestPriceSeen',
+          'lowestPriceStore',
+          'lowestPriceAt',
+          'priceHistory',
+          'exactCount',
+          'lastCheckedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'itemId',
+          'title',
+          'brand',
+          'packSize',
+          'barcode',
+          'stores',
+          'imageUrl',
+          'source',
+          'directProductUrl',
+          'bestStoreName',
+          'bestPrice',
+          'bestUnitPriceLabel',
+          'bestLoyaltyScheme',
+          'hasSpecialOffer',
+          'offerSummary',
+          'offerStoreName',
+          'offerPrice',
+          'lowestPriceSeen',
+          'lowestPriceStore',
+          'lowestPriceAt',
+          'priceHistory',
+          'exactCount',
+          'lastCheckedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.itemId)
+        && data.itemId == itemId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.brand is string && data.brand.size() <= 150
+        && data.packSize is string && data.packSize.size() <= 60
+        && data.barcode is string && data.barcode.size() <= 32 && data.barcode.matches('^[a-zA-Z0-9_\\-]*$')
+        && data.stores is string && data.stores.size() <= 500
+        && data.imageUrl is string && data.imageUrl.size() <= 500
+        && data.source is string && data.source.size() >= 1 && data.source.size() <= 50
+        && data.directProductUrl is string && data.directProductUrl.size() <= 500
+        && data.bestStoreName is string && data.bestStoreName.size() <= 80
+        && (data.bestPrice == null || (data.bestPrice is number && data.bestPrice >= 0 && data.bestPrice <= 10000))
+        && data.bestUnitPriceLabel is string && data.bestUnitPriceLabel.size() <= 60
+        && data.bestLoyaltyScheme is string && data.bestLoyaltyScheme.size() <= 60
+        && data.hasSpecialOffer is bool
+        && data.offerSummary is string && data.offerSummary.size() <= 140
+        && data.offerStoreName is string && data.offerStoreName.size() <= 80
+        && (data.offerPrice == null || (data.offerPrice is number && data.offerPrice >= 0 && data.offerPrice <= 10000))
+        && (data.lowestPriceSeen == null || (data.lowestPriceSeen is number && data.lowestPriceSeen >= 0 && data.lowestPriceSeen <= 10000))
+        && data.lowestPriceStore is string && data.lowestPriceStore.size() <= 80
+        && data.lowestPriceAt is string && data.lowestPriceAt.size() <= 40
+        && isValidPriceHistoryList(data.priceHistory)
+        && data.exactCount is int && data.exactCount >= 0 && data.exactCount <= 50
+        && data.lastCheckedAt is string && data.lastCheckedAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidRestockItem(data, userId, itemId) {
+      return data.keys().hasAll([
+          'userId',
+          'itemId',
+          'name',
+          'brand',
+          'packSize',
+          'barcode',
+          'imageUrl',
+          'directProductUrl',
+          'quantityCount',
+          'note',
+          'bought',
+          'bestStoreName',
+          'bestPrice',
+          'bestUnitPriceLabel',
+          'loyaltyScheme',
+          'loyaltyPrice',
+          'matchedProductTitle',
+          'storeQuotes',
+          'priceCheckedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'itemId',
+          'name',
+          'brand',
+          'packSize',
+          'barcode',
+          'imageUrl',
+          'directProductUrl',
+          'quantityCount',
+          'note',
+          'bought',
+          'bestStoreName',
+          'bestPrice',
+          'bestUnitPriceLabel',
+          'loyaltyScheme',
+          'loyaltyPrice',
+          'matchedProductTitle',
+          'storeQuotes',
+          'priceCheckedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.itemId)
+        && data.itemId == itemId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
+        && data.brand is string && data.brand.size() <= 150
+        && data.packSize is string && data.packSize.size() <= 60
+        && data.barcode is string && data.barcode.size() <= 32 && data.barcode.matches('^[a-zA-Z0-9_\\-]*$')
+        && data.imageUrl is string && data.imageUrl.size() <= 500
+        && data.directProductUrl is string && data.directProductUrl.size() <= 500
+        && data.quantityCount is int && data.quantityCount >= 1 && data.quantityCount <= 99
+        && data.note is string && data.note.size() <= 200
+        && data.bought is bool
+        && data.bestStoreName is string && data.bestStoreName.size() <= 80
+        && (data.bestPrice == null || (data.bestPrice is number && data.bestPrice >= 0 && data.bestPrice <= 10000))
+        && data.bestUnitPriceLabel is string && data.bestUnitPriceLabel.size() <= 60
+        && data.loyaltyScheme is string && data.loyaltyScheme.size() <= 80
+        && (data.loyaltyPrice == null || (data.loyaltyPrice is number && data.loyaltyPrice >= 0 && data.loyaltyPrice <= 10000))
+        && data.matchedProductTitle is string && data.matchedProductTitle.size() <= 200
+        && isValidRestockStoreQuotesList(data.storeQuotes)
+        && data.priceCheckedAt is string && data.priceCheckedAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidSavedRecipe(data, userId, recipeId) {
+      return data.keys().hasAll([
+          'userId',
+          'recipeId',
+          'title',
+          'summary',
+          'prepTimeMinutes',
+          'cookTimeMinutes',
+          'servings',
+          'bookStatus',
+          'source',
+          'sourceUrl',
+          'hasNonUkOrigin',
+          'originalTemperatureNote',
+          'matchedUserIngredients',
+          'ingredients',
+          'steps',
+          'originalSteps',
+          'notes',
+          'savedAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'recipeId',
+          'title',
+          'summary',
+          'prepTimeMinutes',
+          'cookTimeMinutes',
+          'servings',
+          'bookStatus',
+          'category',
+          'source',
+          'sourceUrl',
+          'hasNonUkOrigin',
+          'originalTemperatureNote',
+          'matchedUserIngredients',
+          'ingredients',
+          'steps',
+          'stepVariations',
+          'originalSteps',
+          'notes',
+          'savedAt',
+          'updatedAt'
+        ])
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.recipeId)
+        && data.recipeId == recipeId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.summary is string && data.summary.size() <= 240
+        && data.prepTimeMinutes is int && data.prepTimeMinutes >= 0 && data.prepTimeMinutes <= 360
+        && data.cookTimeMinutes is int && data.cookTimeMinutes >= 0 && data.cookTimeMinutes <= 480
+        && data.servings is int && data.servings >= 1 && data.servings <= 24
+        && data.bookStatus in ['favourite', 'try_later']
+        && (!('category' in data) || data.category in [
+          'Mains & Dinners',
+          'Pasta & Rice',
+          'Breakfast & Brunch',
+          'Soups & Salads',
+          'Light Bites & Sides',
+          'Baking & Desserts',
+          'Drinks & Smoothies',
+          'Sauces & Basics',
+          'Copycat Recipes',
+          'Other'
+        ])
+        && data.source in ['ai', 'custom', 'url', 'ocr', 'copycat']
+        && data.sourceUrl is string && data.sourceUrl.size() <= 500
+        && data.hasNonUkOrigin is bool
+        && data.originalTemperatureNote is string && data.originalTemperatureNote.size() <= 140
+        && isValidStringList(data.matchedUserIngredients, 20)
+        && isValidRecipeIngredientsList(data.ingredients)
+        && isValidStringList(data.steps, 30)
+        && (!('stepVariations' in data) || isValidStringList(data.stepVariations, 30))
+        && isValidStringList(data.originalSteps, 30)
+        && data.notes is string && data.notes.size() <= 400
+        && data.savedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidSharedRecipe(data, shareId) {
+      return data.keys().hasAll([
+          'shareId',
+          'ownerUid',
+          'title',
+          'summary',
+          'category',
+          'prepTimeMinutes',
+          'cookTimeMinutes',
+          'servings',
+          'hasNonUkOrigin',
+          'originalTemperatureNote',
+          'ingredients',
+          'steps',
+          'originalSteps',
+          'notes',
+          'sharedAt'
+        ])
+        && data.keys().hasOnly([
+          'shareId',
+          'ownerUid',
+          'title',
+          'summary',
+          'category',
+          'prepTimeMinutes',
+          'cookTimeMinutes',
+          'servings',
+          'hasNonUkOrigin',
+          'originalTemperatureNote',
+          'ingredients',
+          'steps',
+          'stepVariations',
+          'originalSteps',
+          'notes',
+          'sharedAt'
+        ])
+        && isValidId(data.shareId)
+        && data.shareId == shareId
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.summary is string && data.summary.size() <= 240
+        && data.category in [
+          'Mains & Dinners',
+          'Pasta & Rice',
+          'Breakfast & Brunch',
+          'Soups & Salads',
+          'Light Bites & Sides',
+          'Baking & Desserts',
+          'Drinks & Smoothies',
+          'Sauces & Basics',
+          'Copycat Recipes',
+          'Other'
+        ]
+        && data.prepTimeMinutes is int && data.prepTimeMinutes >= 0 && data.prepTimeMinutes <= 360
+        && data.cookTimeMinutes is int && data.cookTimeMinutes >= 0 && data.cookTimeMinutes <= 480
+        && data.servings is int && data.servings >= 1 && data.servings <= 24
+        && data.hasNonUkOrigin is bool
+        && data.originalTemperatureNote is string && data.originalTemperatureNote.size() <= 140
+        && isValidRecipeIngredientsList(data.ingredients)
+        && isValidStringList(data.steps, 30)
+        && (!('stepVariations' in data) || isValidStringList(data.stepVariations, 30))
+        && isValidStringList(data.originalSteps, 30)
+        && data.notes is string && data.notes.size() <= 400
+        && data.sharedAt is timestamp;
     }
 
     match /users/{userId} {
@@ -205,7 +691,7 @@ service cloud.firestore {
         && isValidId(userId)
         && isValidUserPreferences(incoming(), userId)
         && incoming().userId == existing().userId
-        && incoming().diff(existing()).affectedKeys().hasOnly(['activeProfileId', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['activeProfileId', 'defaultMeasurementUnit', 'updatedAt']);
       allow delete: if false;
 
       match /profiles/{profileId} {
@@ -279,6 +765,10 @@ service cloud.firestore {
                 'thumbnailUrl',
                 'imageUrl',
                 'productType',
+                'customProductType',
+                'isUserUpdated',
+                'isNonFood',
+                'openFactsDatabase',
                 'ingredientsText',
                 'allergensText',
                 'allergensTags',
@@ -292,6 +782,7 @@ service cloud.firestore {
                 'veganStatus',
                 'vegetarianStatus',
                 'matchedTriggerNames',
+                'nutrition',
                 'scannedAt',
                 'updatedAt'
               ])
@@ -304,6 +795,166 @@ service cloud.firestore {
           );
         allow delete: if isVerifiedOwner(userId) && isValidId(scanId);
       }
+
+      match /shoppingList/{itemId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(itemId);
+        allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(itemId)
+          && isValidShoppingListItem(incoming(), userId, itemId)
+          && incoming().createdAt == request.time;
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(itemId)
+          && isValidShoppingListItem(incoming(), userId, itemId)
+          && incoming().userId == existing().userId
+          && incoming().itemId == existing().itemId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'brand',
+            'packSize',
+            'barcode',
+            'stores',
+            'imageUrl',
+            'source',
+            'directProductUrl',
+            'bestStoreName',
+            'bestPrice',
+            'bestUnitPriceLabel',
+            'bestLoyaltyScheme',
+            'hasSpecialOffer',
+            'offerSummary',
+            'offerStoreName',
+            'offerPrice',
+            'lowestPriceSeen',
+            'lowestPriceStore',
+            'lowestPriceAt',
+            'priceHistory',
+            'exactCount',
+            'lastCheckedAt',
+            'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(itemId);
+      }
+
+      match /restockList/{itemId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(itemId);
+        allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(itemId)
+          && isValidRestockItem(incoming(), userId, itemId)
+          && incoming().createdAt == request.time;
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(itemId)
+          && isValidRestockItem(incoming(), userId, itemId)
+          && incoming().userId == existing().userId
+          && incoming().itemId == existing().itemId
+          && incoming().createdAt == existing().createdAt
+          && (
+            // Action: Toggle bought status or update quantity/note/details
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'brand',
+              'packSize',
+              'barcode',
+              'imageUrl',
+              'directProductUrl',
+              'quantityCount',
+              'note',
+              'bought',
+              'updatedAt'
+            ]) ||
+            // Action: Refresh supermarket price quotes or full item sync
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'brand',
+              'packSize',
+              'barcode',
+              'imageUrl',
+              'directProductUrl',
+              'quantityCount',
+              'note',
+              'bought',
+              'bestStoreName',
+              'bestPrice',
+              'bestUnitPriceLabel',
+              'loyaltyScheme',
+              'loyaltyPrice',
+              'matchedProductTitle',
+              'storeQuotes',
+              'priceCheckedAt',
+              'updatedAt'
+            ])
+          );
+        allow delete: if isVerifiedOwner(userId) && isValidId(itemId);
+      }
+
+      match /recipes/{recipeId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(recipeId);
+        allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(recipeId)
+          && isValidSavedRecipe(incoming(), userId, recipeId)
+          && incoming().savedAt == request.time;
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(recipeId)
+          && isValidSavedRecipe(incoming(), userId, recipeId)
+          && incoming().userId == existing().userId
+          && incoming().recipeId == existing().recipeId
+          && incoming().savedAt == existing().savedAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'summary',
+            'prepTimeMinutes',
+            'cookTimeMinutes',
+            'servings',
+            'bookStatus',
+            'category',
+            'source',
+            'sourceUrl',
+            'hasNonUkOrigin',
+            'originalTemperatureNote',
+            'matchedUserIngredients',
+            'ingredients',
+            'steps',
+            'stepVariations',
+            'originalSteps',
+            'notes',
+            'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(recipeId);
+      }
+    }
+
+    match /sharedRecipes/{shareId} {
+      allow get: if isValidId(shareId);
+      allow list: if false;
+      allow create: if isVerifiedOwner(incoming().ownerUid)
+        && isValidId(shareId)
+        && isValidSharedRecipe(incoming(), shareId)
+        && incoming().sharedAt == request.time;
+      allow update: if isVerifiedOwner(existing().ownerUid)
+        && isValidId(shareId)
+        && isValidSharedRecipe(incoming(), shareId)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().shareId == existing().shareId
+        && incoming().sharedAt == existing().sharedAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'summary',
+          'category',
+          'prepTimeMinutes',
+          'cookTimeMinutes',
+          'servings',
+          'hasNonUkOrigin',
+          'originalTemperatureNote',
+          'ingredients',
+          'steps',
+          'stepVariations',
+          'originalSteps',
+          'notes'
+        ]);
+      allow delete: if isVerifiedOwner(existing().ownerUid) && isValidId(shareId);
     }
   }
 }
