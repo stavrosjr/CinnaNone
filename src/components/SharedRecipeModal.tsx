@@ -202,7 +202,7 @@ export const SharedRecipeModal: React.FC<SharedRecipeModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl max-h-[92vh] flex flex-col overflow-hidden">
+      <div className="w-full sm:max-w-2xl lg:max-w-3xl bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl max-h-[92vh] flex flex-col overflow-hidden">
         {/* Modal Header */}
         <div className="px-4 py-3.5 border-b border-[#EAE4D9] flex items-center justify-between gap-2 bg-[#FAF7F2]">
           <div className="min-w-0">
@@ -395,56 +395,58 @@ export const SharedRecipeModal: React.FC<SharedRecipeModalProps> = ({
                 </div>
               )}
 
-              {/* Ingredients */}
-              <div className="space-y-1.5">
-                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#1E2421]">
-                  Ingredients
-                </h3>
-                <div className="rounded-2xl border border-[#EAE4D9] divide-y divide-[#F1ECE3]">
-                  {visibleIngredients.map((ing, idx) => {
-                    const baseAmt =
-                      showOriginal && ing.originalAmount ? ing.originalAmount : ing.amount;
-                    const rawName = showOriginal && ing.originalItem ? ing.originalItem : ing.item;
-                    const resolvedName = resolveIngredientTextForVariation(
-                      rawName,
-                      activeVariation,
-                      ing
-                    );
-                    const scaled = formatScaledIngredient(
-                      baseAmt,
-                      resolvedName,
-                      baseServings,
-                      targetServings
-                    );
-                    return (
-                      <div key={`${ing.item}-${idx}`} className="px-3 py-2 text-xs text-[#1E2421]">
-                        {scaled.amount && (
-                          <span className="font-extrabold text-[#146C43] tabular-nums mr-1.5">
-                            {scaled.amount}
-                          </span>
-                        )}
-                        <span className="font-semibold">{scaled.item}</span>
-                      </div>
-                    );
-                  })}
+              <div className="sm:grid sm:grid-cols-12 sm:gap-4 sm:items-start space-y-4 sm:space-y-0">
+                {/* Ingredients */}
+                <div className="sm:col-span-5 space-y-1.5">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#1E2421]">
+                    Ingredients
+                  </h3>
+                  <div className="rounded-2xl border border-[#EAE4D9] divide-y divide-[#F1ECE3]">
+                    {visibleIngredients.map((ing, idx) => {
+                      const baseAmt =
+                        showOriginal && ing.originalAmount ? ing.originalAmount : ing.amount;
+                      const rawName = showOriginal && ing.originalItem ? ing.originalItem : ing.item;
+                      const resolvedName = resolveIngredientTextForVariation(
+                        rawName,
+                        activeVariation,
+                        ing
+                      );
+                      const scaled = formatScaledIngredient(
+                        baseAmt,
+                        resolvedName,
+                        baseServings,
+                        targetServings
+                      );
+                      return (
+                        <div key={`${ing.item}-${idx}`} className="px-3 py-2 text-xs text-[#1E2421]">
+                          {scaled.amount && (
+                            <span className="font-extrabold text-[#146C43] tabular-nums mr-1.5">
+                              {scaled.amount}
+                            </span>
+                          )}
+                          <span className="font-semibold">{scaled.item}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
 
-              {/* Steps */}
-              <div className="space-y-1.5">
-                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#1E2421]">
-                  {showOriginal ? 'Original Steps' : 'Steps'}
-                </h3>
-                <ol className="rounded-2xl border border-[#EAE4D9] divide-y divide-[#F1ECE3]">
-                  {visibleSteps.map((entry, idx) => (
-                    <li key={idx} className="p-3 flex items-start gap-2.5 text-xs">
-                      <span className="w-5 h-5 rounded-full bg-[#146C43] text-white text-[11px] font-extrabold flex items-center justify-center shrink-0 tabular-nums mt-0.5">
-                        {idx + 1}
-                      </span>
-                      <span className="text-[#2F3733] leading-relaxed">{entry.stepText}</span>
-                    </li>
-                  ))}
-                </ol>
+                {/* Steps */}
+                <div className="sm:col-span-7 space-y-1.5">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#1E2421]">
+                    {showOriginal ? 'Original Steps' : 'Steps'}
+                  </h3>
+                  <ol className="rounded-2xl border border-[#EAE4D9] divide-y divide-[#F1ECE3]">
+                    {visibleSteps.map((entry, idx) => (
+                      <li key={idx} className="p-3 flex items-start gap-2.5 text-xs">
+                        <span className="w-5 h-5 rounded-full bg-[#146C43] text-white text-[11px] font-extrabold flex items-center justify-center shrink-0 tabular-nums mt-0.5">
+                          {idx + 1}
+                        </span>
+                        <span className="text-[#2F3733] leading-relaxed">{entry.stepText}</span>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
               </div>
             </>
           )}

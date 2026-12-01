@@ -785,6 +785,333 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "FamilyList": {
+      "title": "FamilyList",
+      "description": "Central family shopping list hub owned by one user that aggregates items from family members' lists.",
+      "type": "object",
+      "properties": {
+        "listId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["listId", "ownerUid", "title", "createdAt", "updatedAt"]
+    },
+    "FamilyInvite": {
+      "title": "FamilyInvite",
+      "description": "Capability-token invite link allowing a family member to join a FamilyList.",
+      "type": "object",
+      "properties": {
+        "inviteCode": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "listId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "listTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "suggestedName": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "suggestedColor": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^(forest|terracotta|plum|ocean|amber|slate|rose|teal|indigo|berry|crimson|lime|#[0-9a-fA-F]{6})$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "inviteCode",
+        "listId",
+        "ownerUid",
+        "listTitle",
+        "suggestedName",
+        "suggestedColor",
+        "createdAt"
+      ]
+    },
+    "FamilyMember": {
+      "title": "FamilyMember",
+      "description": "Authorized member of a FamilyList with display name and highlight color.",
+      "type": "object",
+      "properties": {
+        "listId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "colorKey": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^(forest|terracotta|plum|ocean|amber|slate|rose|teal|indigo|berry|crimson|lime|#[0-9a-fA-F]{6})$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "member"]
+        },
+        "inviteCode": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "listId",
+        "userId",
+        "ownerUid",
+        "displayName",
+        "colorKey",
+        "role",
+        "inviteCode",
+        "joinedAt",
+        "updatedAt"
+      ]
+    },
+    "FamilyListItem": {
+      "title": "FamilyListItem",
+      "description": "Shopping list item added by a family member or owner, tagged with contributor name and highlight color.",
+      "type": "object",
+      "properties": {
+        "listId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "itemId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "addedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "addedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "addedByColor": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^(forest|terracotta|plum|ocean|amber|slate|rose|teal|indigo|berry|crimson|lime|#[0-9a-fA-F]{6})$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "amount": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "quantityCount": {
+          "type": "integer"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "recipeTitle": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "checked": {
+          "type": "boolean"
+        },
+        "checkedByName": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "priceQuotes": {
+          "type": "array",
+          "description": "Up to 10 UK supermarket price quote maps."
+        },
+        "priceCheckedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "matchedProductTitle": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "matchedPackSize": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "listId",
+        "itemId",
+        "ownerUid",
+        "addedByUid",
+        "addedByName",
+        "addedByColor",
+        "name",
+        "amount",
+        "note",
+        "recipeTitle",
+        "checked",
+        "checkedByName",
+        "priceQuotes",
+        "priceCheckedAt",
+        "matchedProductTitle",
+        "matchedPackSize",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "JoinedFamilyList": {
+      "title": "JoinedFamilyList",
+      "description": "User's private reference to a FamilyList they have joined.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "listId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "inviteCode": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "colorKey": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^(forest|terracotta|plum|ocean|amber|slate|rose|teal|indigo|berry|crimson|lime|#[0-9a-fA-F]{6})$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "member"]
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "listId",
+        "ownerUid",
+        "title",
+        "inviteCode",
+        "displayName",
+        "colorKey",
+        "role",
+        "joinedAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -816,9 +1143,29 @@
       "schema": { "$ref": "#/entities/SavedRecipe" },
       "description": "User's saved Recipe Book (Favourites, Try Later, URL/OCR imports, and custom recipes)."
     },
+    "/users/{userId}/joinedFamilyLists/{listId}": {
+      "schema": { "$ref": "#/entities/JoinedFamilyList" },
+      "description": "Private references to family shopping lists the user joined via invite link."
+    },
     "/sharedRecipes/{shareId}": {
       "schema": { "$ref": "#/entities/SharedRecipe" },
       "description": "Public get-only (list disabled) PII-free recipe snapshots shared via unique link."
+    },
+    "/familyLists/{listId}": {
+      "schema": { "$ref": "#/entities/FamilyList" },
+      "description": "Central family shopping list hub."
+    },
+    "/familyLists/{listId}/invites/{inviteCode}": {
+      "schema": { "$ref": "#/entities/FamilyInvite" },
+      "description": "Invite capability tokens for joining a family shopping list."
+    },
+    "/familyLists/{listId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/FamilyMember" },
+      "description": "Authorized members of a family shopping list."
+    },
+    "/familyLists/{listId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/FamilyListItem" },
+      "description": "Shopping list items contributed by family members and the central list owner."
     }
   }
 }

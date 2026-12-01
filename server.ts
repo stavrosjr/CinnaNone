@@ -21,13 +21,28 @@ interface CacheEntry<T> {
 
 const productCache = new Map<string, CacheEntry<unknown>>();
 const searchCache = new Map<string, CacheEntry<unknown>>();
-const priceComparisonCache = new Map<string, CacheEntry<unknown>>();
+const priceSearchCache = new Map<string, CacheEntry<unknown>>();
+const ingredientPriceCache = new Map<string, CacheEntry<unknown>>();
+const productPriceCache = new Map<string, CacheEntry<unknown>>();
 const nearbyShopsCache = new Map<string, CacheEntry<unknown>>();
 const copycatCache = new Map<string, CacheEntry<unknown>>();
+const inFlightRequests = new Map<string, Promise<unknown>>();
 const PRICE_CACHE_TTL_MS = 1000 * 60 * 30; // 30 minutes
 const NEARBY_SHOPS_CACHE_TTL_MS = 1000 * 60 * 15; // 15 minutes
 const COPYCAT_CACHE_TTL_MS = 1000 * 60 * 30; // 30 minutes
 const MAX_CACHE_ENTRIES = 300;
+const MAX_DOCX_XML_BYTES = 15 * 1024 * 1024;
+
+function withInFlightDedup<T>(key: string, loader: () => Promise<T>): Promise<T> {
+  const existing = inFlightRequests.get(key) as Promise<T> | undefined;
+  if (existing) return existing;
+
+  const task = loader().finally(() => {
+    inFlightRequests.delete(key);
+  });
+  inFlightRequests.set(key, task);
+  return task;
+}
 
 function setBoundedCache<T>(
   cache: Map<string, CacheEntry<T>>,
@@ -307,10 +322,13 @@ const NON_FOOD_RECIPE_BLOCK_PATTERN = new RegExp(
   'i'
 );
 
-function getOpenFactsHost(database: OpenFactsDatabase): string {
+function getOpenFactsHost(
+  database: OpenFactsDatabase,
+  options?: { writeHost?: boolean }
+): string {
   if (database === 'openbeautyfacts') return 'world.openbeautyfacts.org';
   if (database === 'openproductsfacts') return 'world.openproductsfacts.org';
-  return 'uk.openfoodfacts.org';
+  return options?.writeHost ? 'world.openfoodfacts.org' : 'uk.openfoodfacts.org';
 }
 
 function normalizeProduct(
@@ -509,85 +527,87 @@ async function startServer() {
     }
 
     try {
-      const lookupSources: Array<{
-        host: string;
-        source:
-          | 'uk.openfoodfacts.org'
-          | 'world.openfoodfacts.org'
-          | 'world.openbeautyfacts.org'
-          | 'world.openproductsfacts.org';
-        database: OpenFactsDatabase;
-      }> = [
-        { host: 'uk.openfoodfacts.org', source: 'uk.openfoodfacts.org', database: 'openfoodfacts' },
-        {
-          host: 'world.openfoodfacts.org',
-          source: 'world.openfoodfacts.org',
-          database: 'openfoodfacts',
-        },
-        {
-          host: 'world.openbeautyfacts.org',
-          source: 'world.openbeautyfacts.org',
-          database: 'openbeautyfacts',
-        },
-        {
-          host: 'world.openproductsfacts.org',
-          source: 'world.openproductsfacts.org',
-          database: 'openproductsfacts',
-        },
-      ];
+      const result = await withInFlightDedup(`product:${rawBarcode}`, async () => {
+        const lookupSources: Array<{
+          host: string;
+          source:
+            | 'uk.openfoodfacts.org'
+            | 'world.openfoodfacts.org'
+            | 'world.openbeautyfacts.org'
+            | 'world.openproductsfacts.org';
+          database: OpenFactsDatabase;
+        }> = [
+          { host: 'uk.openfoodfacts.org', source: 'uk.openfoodfacts.org', database: 'openfoodfacts' },
+          {
+            host: 'world.openfoodfacts.org',
+            source: 'world.openfoodfacts.org',
+            database: 'openfoodfacts',
+          },
+          {
+            host: 'world.openbeautyfacts.org',
+            source: 'world.openbeautyfacts.org',
+            database: 'openbeautyfacts',
+          },
+          {
+            host: 'world.openproductsfacts.org',
+            source: 'world.openproductsfacts.org',
+            database: 'openproductsfacts',
+          },
+        ];
 
-      let matchedProduct: RawOffProduct | null = null;
-      let matchedSource: (typeof lookupSources)[number]['source'] = 'uk.openfoodfacts.org';
-      let matchedDatabase: OpenFactsDatabase = 'openfoodfacts';
-      let anySucceeded = false;
-      let lastErr: unknown = null;
+        let matchedProduct: RawOffProduct | null = null;
+        let matchedSource: (typeof lookupSources)[number]['source'] = 'uk.openfoodfacts.org';
+        let matchedDatabase: OpenFactsDatabase = 'openfoodfacts';
+        let anySucceeded = false;
+        let lastErr: unknown = null;
 
-      for (const candidate of lookupSources) {
-        const url = `https://${candidate.host}/api/v2/product/${rawBarcode}.json?fields=${OFF_FIELDS}`;
-        try {
-          const candidatePayload = (await fetchJsonWithTimeout(url, 7000, {
-            allowNotFound: true,
-          })) as {
-            status?: number;
-            product?: RawOffProduct;
-          };
-          anySucceeded = true;
-          if (candidatePayload.status === 1 && candidatePayload.product) {
-            matchedProduct = candidatePayload.product;
-            matchedSource = candidate.source;
-            matchedDatabase = candidate.database;
-            break;
+        for (const candidate of lookupSources) {
+          const url = `https://${candidate.host}/api/v2/product/${rawBarcode}.json?fields=${OFF_FIELDS}`;
+          try {
+            const candidatePayload = (await fetchJsonWithTimeout(url, 7000, {
+              allowNotFound: true,
+            })) as {
+              status?: number;
+              product?: RawOffProduct;
+            };
+            anySucceeded = true;
+            if (candidatePayload.status === 1 && candidatePayload.product) {
+              matchedProduct = candidatePayload.product;
+              matchedSource = candidate.source;
+              matchedDatabase = candidate.database;
+              break;
+            }
+          } catch (endpointErr) {
+            lastErr = endpointErr;
           }
-        } catch (endpointErr) {
-          lastErr = endpointErr;
         }
-      }
 
-      if (!anySucceeded && lastErr) {
-        throw lastErr;
-      }
+        if (!anySucceeded && lastErr) {
+          throw lastErr;
+        }
 
-      if (!matchedProduct) {
-        const notFound = {
-          found: false,
+        if (!matchedProduct) {
+          return {
+            found: false,
+            source: matchedSource,
+            barcode: rawBarcode,
+            product: null,
+          };
+        }
+
+        const payload = {
+          found: true,
           source: matchedSource,
           barcode: rawBarcode,
-          product: null,
+          product: normalizeProduct(matchedProduct, rawBarcode, matchedDatabase),
         };
-        res.json(notFound);
-        return;
-      }
 
-      const result = {
-        found: true,
-        source: matchedSource,
-        barcode: rawBarcode,
-        product: normalizeProduct(matchedProduct, rawBarcode, matchedDatabase),
-      };
+        setBoundedCache(productCache, rawBarcode, {
+          expiresAt: Date.now() + CACHE_TTL_MS,
+          data: payload,
+        });
 
-      setBoundedCache(productCache, rawBarcode, {
-        expiresAt: Date.now() + CACHE_TTL_MS,
-        data: result,
+        return payload;
       });
 
       res.json(result);
@@ -1259,6 +1279,255 @@ async function startServer() {
     return cards.sort((a, b) => b.score - a.score);
   }
 
+  interface ParsedTrolleyCardElement {
+    href: string;
+    brand: string;
+    desc: string;
+    size: string;
+    imageUrl: string | null;
+    guidePrice: number | null;
+    unitRaw: string;
+  }
+
+  function parseTrolleySearchCardElements(
+    html: string,
+    maxCards = 40
+  ): ParsedTrolleyCardElement[] {
+    const elements: ParsedTrolleyCardElement[] = [];
+    const cardRegex =
+      /<div class="product-item[^"]*"[^>]*>[\s\S]*?<a [^>]*href="(\/product\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
+    let m: RegExpExecArray | null;
+    while ((m = cardRegex.exec(html)) !== null && elements.length < maxCards) {
+      const href = m[1];
+      const inner = m[2];
+      const brand = decodeHtmlEntities(
+        inner.match(/<div class="_brand">([\s\S]*?)<\/div>/)?.[1] || ''
+      );
+      const desc = decodeHtmlEntities(
+        inner.match(/<div class="_desc">([\s\S]*?)<\/div>/)?.[1] || ''
+      );
+      const size = decodeHtmlEntities(
+        inner.match(/<div class="_size">([\s\S]*?)<\/div>/)?.[1] || ''
+      );
+      const imgSrc = inner.match(/<img [^>]*src="([^"]+)"/i)?.[1] || '';
+      const imageUrl = imgSrc
+        ? imgSrc.startsWith('http')
+          ? imgSrc
+          : `https://www.trolley.co.uk${imgSrc}`
+        : null;
+      const priceSection =
+        inner.match(/<div class="_price">([\s\S]*?)<\/div>\s*<\/div>/i)?.[1] || inner;
+      const unitRaw = decodeHtmlEntities(
+        inner.match(/<div class="_per-item">([\s\S]*?)<\/div>/i)?.[1] || ''
+      );
+      const priceBeforeUnit = priceSection.replace(/<div class="_per-item">[\s\S]*?<\/div>/gi, '');
+      const priceHit = priceBeforeUnit.match(/(?:&pound;|£)\s*(\d+(?:\.\d{2})?)/i);
+      const guidePrice = priceHit ? Number(parseFloat(priceHit[1]).toFixed(2)) : null;
+
+      elements.push({
+        href,
+        brand,
+        desc,
+        size,
+        imageUrl,
+        guidePrice,
+        unitRaw,
+      });
+    }
+    return elements;
+  }
+
+  interface ParsedComparisonRow {
+    rawStoreName: string;
+    standardPrice: number | null;
+    loyaltyPrice: number | null;
+    loyaltyScheme: string | null;
+    visitUrl: string | null;
+  }
+
+  function parseTrolleyComparisonRows(
+    pHtml: string,
+    defaultSchemeLabel: 'Offer' | 'Offer Price'
+  ): ParsedComparisonRow[] {
+    const ctStart = pHtml.indexOf('class="comparison-table"');
+    if (ctStart < 0) return [];
+    const ctEnd = pHtml.indexOf('<h2>Supermarket Alternatives</h2>', ctStart);
+    const ctSlice = pHtml.slice(ctStart, ctEnd > ctStart ? ctEnd : ctStart + 15000);
+    const rows = ctSlice.split('<div class="_item">').slice(1);
+    const parsed: ParsedComparisonRow[] = [];
+
+    for (const row of rows) {
+      const storeTitleMatch =
+        row.match(/class="store-logo[^"]*"[^>]*title="([^"]+)"/i) ||
+        row.match(/<title>([^<]+)<\/title>/i);
+      const rawStoreName = decodeHtmlEntities(storeTitleMatch?.[1] || '');
+      if (!rawStoreName) continue;
+
+      const priceHtml =
+        row.match(/<div class="_price">([\s\S]*?)<\/div>\s*<\/div>/i)?.[1] ||
+        row.match(/<b>([\s\S]*?)<\/b>/i)?.[1] ||
+        row;
+      const delMatch =
+        priceHtml.match(/<del>[\s\S]*?&pound;\s*(\d+(?:\.\d{2})?)/i) ||
+        priceHtml.match(/<del>[\s\S]*?£\s*(\d+(?:\.\d{2})?)/i);
+      const allPrices = [
+        ...priceHtml
+          .replace(/<del>[\s\S]*?<\/del>/gi, '')
+          .matchAll(/(?:&pound;|£)\s*(\d+(?:\.\d{2})?)/gi),
+      ].map((pm) => parseFloat(pm[1]));
+
+      const currentPrice = allPrices[0] ?? null;
+      const oldPrice = delMatch ? parseFloat(delMatch[1]) : null;
+      const standardPrice =
+        oldPrice && currentPrice && oldPrice > currentPrice
+          ? Number(oldPrice.toFixed(2))
+          : currentPrice !== null
+            ? Number(currentPrice.toFixed(2))
+            : null;
+      const loyaltyPrice =
+        oldPrice && currentPrice && oldPrice > currentPrice
+          ? Number(currentPrice.toFixed(2))
+          : null;
+
+      let loyaltyScheme: string | null = null;
+      if (loyaltyPrice !== null) {
+        const rowLower = row.toLowerCase();
+        if (rowLower.includes('clubcard')) loyaltyScheme = 'Clubcard';
+        else if (rowLower.includes('nectar')) loyaltyScheme = 'Nectar';
+        else if (rowLower.includes('more')) loyaltyScheme = 'More Card';
+        else if (rowLower.includes('member')) loyaltyScheme = 'Member Price';
+        else loyaltyScheme = defaultSchemeLabel;
+      }
+
+      const visitUrl =
+        row.match(/href="(https:\/\/redirect\.trolley\.co\.uk\/[^"]+)"/i)?.[1] || null;
+
+      parsed.push({
+        rawStoreName,
+        standardPrice,
+        loyaltyPrice,
+        loyaltyScheme,
+        visitUrl,
+      });
+    }
+
+    return parsed;
+  }
+
+  interface ParsedTrolleyAlternative {
+    altHref: string;
+    rawStoreName: string;
+    altTitle: string;
+    altPrice: number | null;
+    altSize: string;
+  }
+
+  function parseTrolleyAlternativeElements(
+    pHtml: string,
+    maxCount = 10
+  ): ParsedTrolleyAlternative[] {
+    const altIdx = pHtml.indexOf('store-alternatives');
+    if (altIdx < 0) return [];
+    const altSlice = pHtml.slice(altIdx, altIdx + 12000);
+    const altRegex =
+      /<a [^>]*href="(\/product\/[^"]+)"[^>]*class="size-item"[^>]*>([\s\S]*?)<\/a>/g;
+    const results: ParsedTrolleyAlternative[] = [];
+    let am: RegExpExecArray | null;
+    while ((am = altRegex.exec(altSlice)) !== null && results.length < maxCount) {
+      const altHref = `https://www.trolley.co.uk${am[1]}`;
+      const altInner = am[2];
+      const altStoreMatch =
+        altInner.match(/class="store-logo[^"]*"[^>]*title="([^"]+)"/i) ||
+        altInner.match(/<title>([^<]+)<\/title>/i);
+      const rawStoreName = decodeHtmlEntities(altStoreMatch?.[1] || '');
+      if (!rawStoreName) continue;
+
+      const divs = [...altInner.matchAll(/<div[^>]*>([\s\S]*?)<\/div>/g)].map((d) =>
+        decodeHtmlEntities(d[1])
+      );
+      const altTitle = divs.find((t) => t && !t.startsWith('£')) || '';
+      const priceHit = altInner.match(/(?:&pound;|£)\s*(\d+(?:\.\d{2})?)/i);
+      const altPrice = priceHit ? Number(parseFloat(priceHit[1]).toFixed(2)) : null;
+      const altSize = altTitle.match(/(\d+(?:\.\d+)?\s*(?:kg|g|ml|cl|l))\b/i)?.[1] || '';
+
+      results.push({
+        altHref,
+        rawStoreName,
+        altTitle,
+        altPrice,
+        altSize,
+      });
+    }
+    return results;
+  }
+
+  interface ParsedLidlGridItem {
+    title: string;
+    category: string;
+    price: number | null;
+    url: string | undefined;
+    imageUrl: string | null;
+    barcode: string | undefined;
+  }
+
+  function parseLidlSearchGridItems(html: string, maxItems = 24): ParsedLidlGridItem[] {
+    const gridRegex = /data-grid-data="([^"]+)"/g;
+    const items: ParsedLidlGridItem[] = [];
+    let gm: RegExpExecArray | null;
+    let count = 0;
+    while ((gm = gridRegex.exec(html)) !== null && count < maxItems) {
+      count++;
+      let parsed: {
+        fullTitle?: string;
+        title?: string;
+        canonicalUrl?: string;
+        canonicalPath?: string;
+        image?: string;
+        image_V1?: { image?: string };
+        ians?: string[];
+        price?: { price?: number };
+        keyfacts?: { analyticsCategory?: string; wonCategoryPrimary?: string };
+      } | null = null;
+      try {
+        parsed = JSON.parse(decodeHtmlEntities(gm[1]));
+      } catch {
+        continue;
+      }
+      if (!parsed) continue;
+      const title = decodeHtmlEntities(parsed.fullTitle || parsed.title || '').replace(/^-\s*/, '');
+      if (!title) continue;
+
+      const category = `${parsed.keyfacts?.analyticsCategory || ''} ${
+        parsed.keyfacts?.wonCategoryPrimary || ''
+      }`.trim();
+      const price =
+        typeof parsed.price?.price === 'number' && parsed.price.price > 0
+          ? Number(parsed.price.price.toFixed(2))
+          : null;
+      const itemHref = parsed.canonicalUrl || parsed.canonicalPath || '';
+      const url = itemHref
+        ? itemHref.startsWith('http')
+          ? itemHref
+          : `https://www.lidl.co.uk${itemHref}`
+        : undefined;
+      const rawBarcode = Array.isArray(parsed.ians)
+        ? String(parsed.ians[0] || '').replace(/[^0-9]/g, '')
+        : '';
+      const barcode =
+        rawBarcode.length >= 7 && rawBarcode.length <= 14 ? rawBarcode : undefined;
+
+      items.push({
+        title,
+        category,
+        price,
+        url,
+        imageUrl: parsed.image || parsed.image_V1?.image || null,
+        barcode,
+      });
+    }
+    return items;
+  }
+
   app.get('/api/price-search', async (req, res) => {
     const query = String(req.query.q || '').trim();
     if (query.length < 2) {
@@ -1266,256 +1535,195 @@ async function startServer() {
       return;
     }
 
-    const cacheKey = `psearch|${query.toLowerCase()}`;
-    const cached = priceComparisonCache.get(cacheKey);
+    const cacheKey = query.toLowerCase();
+    const cached = priceSearchCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       res.json(cached.data);
       return;
     }
 
-    const queryTokens = tokenizeMatchWords(query);
-    const isFoodQuery = !NON_FOOD_REJECT_TERMS.some((term) =>
-      query.toLowerCase().includes(term)
-    );
-
-    interface PriceSearchCandidate {
-      id: string;
-      title: string;
-      brand: string;
-      packSize?: string;
-      barcode?: string;
-      stores?: string;
-      imageUrl?: string | null;
-      guidePrice?: number | null;
-      guideUnitLabel?: string | null;
-      source: 'Trolley.co.uk' | 'Lidl UK' | 'Open Food Facts';
-      directProductUrl?: string;
-      _score: number;
-    }
-
-    const candidates: PriceSearchCandidate[] = [];
-
-    const trolleySearchPromise = (async () => {
-      try {
-        const html = await fetchTrolleyHtml(
-          `https://www.trolley.co.uk/search/?from=search&q=${encodeURIComponent(query)}`,
-          6500
-        );
-        const cardRegex =
-          /<div class="product-item[^"]*"[^>]*>[\s\S]*?<a [^>]*href="(\/product\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
-        let m: RegExpExecArray | null;
-        let count = 0;
-        while ((m = cardRegex.exec(html)) !== null && count < 28) {
-          count++;
-          const href = m[1];
-          const inner = m[2];
-          const brand = decodeHtmlEntities(
-            inner.match(/<div class="_brand">([\s\S]*?)<\/div>/)?.[1] || ''
-          );
-          const desc = decodeHtmlEntities(
-            inner.match(/<div class="_desc">([\s\S]*?)<\/div>/)?.[1] || ''
-          );
-          const packSize = decodeHtmlEntities(
-            inner.match(/<div class="_size">([\s\S]*?)<\/div>/)?.[1] || ''
-          );
-          const imgSrc = inner.match(/<img [^>]*src="([^"]+)"/i)?.[1] || '';
-          const imageUrl = imgSrc
-            ? imgSrc.startsWith('http')
-              ? imgSrc
-              : `https://www.trolley.co.uk${imgSrc}`
-            : null;
-
-          const priceSection = inner.match(/<div class="_price">([\s\S]*?)<\/div>\s*<\/div>/i)?.[1] || inner;
-          const unitRaw = decodeHtmlEntities(
-            inner.match(/<div class="_per-item">([\s\S]*?)<\/div>/i)?.[1] || ''
-          );
-          const priceBeforeUnit = priceSection.replace(/<div class="_per-item">[\s\S]*?<\/div>/gi, '');
-          const priceHit = priceBeforeUnit.match(/(?:&pound;|£)\s*(\d+(?:\.\d{2})?)/i);
-          const guidePrice = priceHit ? Number(parseFloat(priceHit[1]).toFixed(2)) : null;
-
-          const title = desc || brand;
-          if (!title) continue;
-          const combined = `${brand} ${title}`.trim();
-          if (isFoodQuery && containsForbiddenNonFoodTerm(combined, query)) continue;
-
-          const tokens = new Set(tokenizeMatchWords(combined));
-          const hits = queryTokens.filter((qt) => tokens.has(qt)).length;
-          if (queryTokens.length > 0 && hits === 0) continue;
-
-          const inferredMarket = matchSubBrandToMarket(brand);
-          const coverage = queryTokens.length > 0 ? hits / queryTokens.length : 1;
-          const score =
-            hits * 18 +
-            coverage * 25 +
-            (guidePrice !== null ? 15 : 0) +
-            (count <= 6 ? 12 - count : 0);
-
-          candidates.push({
-            id: `trolley_${href.replace(/[^a-zA-Z0-9_-]+/g, '_')}`,
-            title,
-            brand,
-            packSize: packSize || undefined,
-            stores: inferredMarket?.name || undefined,
-            imageUrl,
-            guidePrice,
-            guideUnitLabel: unitRaw || null,
-            source: 'Trolley.co.uk',
-            directProductUrl: `https://www.trolley.co.uk${href}`,
-            _score: score,
-          });
-        }
-      } catch {
-        // Continue gracefully if Trolley search fails
-      }
-    })();
-
-    const lidlSearchPromise = (async () => {
-      try {
-        const lidlUrl = `https://www.lidl.co.uk/q/search?q=${encodeURIComponent(query)}`;
-        const html = await fetchTrolleyHtml(lidlUrl, 5000);
-        const gridRegex = /data-grid-data="([^"]+)"/g;
-        let gm: RegExpExecArray | null;
-        let count = 0;
-        while ((gm = gridRegex.exec(html)) !== null && count < 18) {
-          count++;
-          let parsed: {
-            fullTitle?: string;
-            title?: string;
-            canonicalUrl?: string;
-            canonicalPath?: string;
-            image?: string;
-            image_V1?: { image?: string };
-            ians?: string[];
-            price?: { price?: number };
-            keyfacts?: { analyticsCategory?: string; wonCategoryPrimary?: string };
-          } | null = null;
-          try {
-            parsed = JSON.parse(decodeHtmlEntities(gm[1]));
-          } catch {
-            continue;
-          }
-          if (!parsed) continue;
-          const rawTitle = decodeHtmlEntities(parsed.fullTitle || parsed.title || '').replace(
-            /^-\s*/,
-            ''
-          );
-          if (!rawTitle) continue;
-
-          const lidlCategory = `${parsed.keyfacts?.analyticsCategory || ''} ${
-            parsed.keyfacts?.wonCategoryPrimary || ''
-          }`.trim();
-          if (isFoodQuery) {
-            if (lidlCategory && !lidlCategory.toLowerCase().includes('food')) continue;
-            if (containsForbiddenNonFoodTerm(rawTitle, query)) continue;
-          }
-
-          const tokens = new Set(tokenizeMatchWords(`${rawTitle} lidl`));
-          const hits = queryTokens.filter((qt) => tokens.has(qt)).length;
-          if (queryTokens.length > 0 && hits === 0) continue;
-
-          const itemHref = parsed.canonicalUrl || parsed.canonicalPath || '';
-          const fullUrl = itemHref
-            ? itemHref.startsWith('http')
-              ? itemHref
-              : `https://www.lidl.co.uk${itemHref}`
-            : undefined;
-          const guidePrice =
-            typeof parsed.price?.price === 'number' && parsed.price.price > 0
-              ? Number(parsed.price.price.toFixed(2))
-              : null;
-          const rawBarcode = Array.isArray(parsed.ians)
-            ? String(parsed.ians[0] || '').replace(/[^0-9]/g, '')
-            : '';
-          const validBarcode =
-            rawBarcode.length >= 7 && rawBarcode.length <= 14 ? rawBarcode : undefined;
-          const unit = computeUnitPrice(guidePrice, rawTitle);
-          const coverage = queryTokens.length > 0 ? hits / queryTokens.length : 1;
-
-          candidates.push({
-            id: `lidl_${(fullUrl || rawTitle).replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 80)}`,
-            title: rawTitle,
-            brand: 'Lidl',
-            barcode: validBarcode,
-            stores: 'Lidl',
-            imageUrl: parsed.image || parsed.image_V1?.image || null,
-            guidePrice,
-            guideUnitLabel: unit.unitPriceLabel,
-            source: 'Lidl UK',
-            directProductUrl: fullUrl,
-            _score: hits * 16 + coverage * 22 + (guidePrice !== null ? 14 : 0),
-          });
-        }
-      } catch {
-        // Continue gracefully if Lidl search fails
-      }
-    })();
-
-    const offSearchPromise = (async () => {
-      try {
-        const ukUrl = `https://search.openfoodfacts.org/search?q=${encodeURIComponent(
-          query
-        )}&countries_tags=en:united-kingdom&page_size=10&fields=code,product_name,product_name_en,brands,quantity,stores,image_front_small_url`;
-        const payload = (await fetchJsonWithTimeout(ukUrl, 6000)) as {
-          hits?: RawOffProduct[];
-        };
-        if (!Array.isArray(payload.hits)) return;
-        for (const raw of payload.hits) {
-          const title = (raw.product_name_en || raw.product_name || '').trim();
-          const code = String(raw.code || '').replace(/[^0-9]/g, '');
-          if (!title || code.length < 7) continue;
-          const brand = toCommaString(raw.brands);
-          const combined = `${brand} ${title}`.trim();
-          if (isFoodQuery && containsForbiddenNonFoodTerm(combined, query)) continue;
-
-          const tokens = new Set(tokenizeMatchWords(combined));
-          const hits = queryTokens.filter((qt) => tokens.has(qt)).length;
-          if (queryTokens.length > 0 && hits === 0) continue;
-
-          const coverage = queryTokens.length > 0 ? hits / queryTokens.length : 1;
-          candidates.push({
-            id: `off_${code}`,
-            title,
-            brand,
-            packSize: (raw.quantity || '').trim() || undefined,
-            barcode: code,
-            stores: toCommaString(raw.stores) || undefined,
-            imageUrl: raw.image_front_small_url || null,
-            guidePrice: null,
-            guideUnitLabel: null,
-            source: 'Open Food Facts',
-            _score: hits * 14 + coverage * 18,
-          });
-        }
-      } catch {
-        // Continue gracefully if OFF search fails
-      }
-    })();
-
     try {
-      await Promise.all([trolleySearchPromise, lidlSearchPromise, offSearchPromise]);
+      const responsePayload = await withInFlightDedup(`psearch:${cacheKey}`, async () => {
+        const queryTokens = tokenizeMatchWords(query);
+        const isFoodQuery = !NON_FOOD_REJECT_TERMS.some((term) =>
+          query.toLowerCase().includes(term)
+        );
 
-      // Deduplicate closely matching items across sources (prefer priced Trolley/Lidl entries)
-      const sorted = candidates.sort((a, b) => b._score - a._score);
-      const deduped: typeof candidates = [];
-      const seenKeys = new Set<string>();
-      for (const item of sorted) {
-        const normKey = `${item.brand.toLowerCase().split(',')[0].trim()}|${tokenizeMatchWords(
-          item.title
-        )
-          .slice(0, 4)
-          .join('_')}|${(item.packSize || '').toLowerCase().replace(/\s+/g, '')}`;
-        if (seenKeys.has(normKey)) continue;
-        seenKeys.add(normKey);
-        deduped.push(item);
-        if (deduped.length >= 24) break;
-      }
+        interface PriceSearchCandidate {
+          id: string;
+          title: string;
+          brand: string;
+          packSize?: string;
+          barcode?: string;
+          stores?: string;
+          imageUrl?: string | null;
+          guidePrice?: number | null;
+          guideUnitLabel?: string | null;
+          source: 'Trolley.co.uk' | 'Lidl UK' | 'Open Food Facts';
+          directProductUrl?: string;
+          _score: number;
+        }
 
-      const items = deduped.map(({ _score, ...rest }) => rest);
-      const responsePayload = { query, items };
+        const candidates: PriceSearchCandidate[] = [];
+        const offFallbackProducts: ReturnType<typeof normalizeProduct>[] = [];
 
-      setBoundedCache(priceComparisonCache, cacheKey, {
-        expiresAt: Date.now() + 1000 * 60 * 20,
-        data: responsePayload,
+        const trolleySearchPromise = (async () => {
+          try {
+            const html = await fetchTrolleyHtml(
+              `https://www.trolley.co.uk/search/?from=search&q=${encodeURIComponent(query)}`,
+              6500
+            );
+            const rawCards = parseTrolleySearchCardElements(html, 28);
+            rawCards.forEach((card, index) => {
+              const title = card.desc || card.brand;
+              if (!title) return;
+              const combined = `${card.brand} ${title}`.trim();
+              if (isFoodQuery && containsForbiddenNonFoodTerm(combined, query)) return;
+
+              const tokens = new Set(tokenizeMatchWords(combined));
+              const hits = queryTokens.filter((qt) => tokens.has(qt)).length;
+              if (queryTokens.length > 0 && hits === 0) return;
+
+              const inferredMarket = matchSubBrandToMarket(card.brand);
+              const coverage = queryTokens.length > 0 ? hits / queryTokens.length : 1;
+              const count = index + 1;
+              const score =
+                hits * 18 +
+                coverage * 25 +
+                (card.guidePrice !== null ? 15 : 0) +
+                (count <= 6 ? 12 - count : 0);
+
+              candidates.push({
+                id: `trolley_${card.href.replace(/[^a-zA-Z0-9_-]+/g, '_')}`,
+                title,
+                brand: card.brand,
+                packSize: card.size || undefined,
+                stores: inferredMarket?.name || undefined,
+                imageUrl: card.imageUrl,
+                guidePrice: card.guidePrice,
+                guideUnitLabel: card.unitRaw || null,
+                source: 'Trolley.co.uk',
+                directProductUrl: `https://www.trolley.co.uk${card.href}`,
+                _score: score,
+              });
+            });
+          } catch {
+            // Continue gracefully if Trolley search fails
+          }
+        })();
+
+        const lidlSearchPromise = (async () => {
+          try {
+            const lidlUrl = `https://www.lidl.co.uk/q/search?q=${encodeURIComponent(query)}`;
+            const html = await fetchTrolleyHtml(lidlUrl, 5000);
+            const gridItems = parseLidlSearchGridItems(html, 18);
+            for (const item of gridItems) {
+              if (isFoodQuery) {
+                if (item.category && !item.category.toLowerCase().includes('food')) continue;
+                if (containsForbiddenNonFoodTerm(item.title, query)) continue;
+              }
+
+              const tokens = new Set(tokenizeMatchWords(`${item.title} lidl`));
+              const hits = queryTokens.filter((qt) => tokens.has(qt)).length;
+              if (queryTokens.length > 0 && hits === 0) continue;
+
+              const unit = computeUnitPrice(item.price, item.title);
+              const coverage = queryTokens.length > 0 ? hits / queryTokens.length : 1;
+
+              candidates.push({
+                id: `lidl_${(item.url || item.title).replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 80)}`,
+                title: item.title,
+                brand: 'Lidl',
+                barcode: item.barcode,
+                stores: 'Lidl',
+                imageUrl: item.imageUrl,
+                guidePrice: item.price,
+                guideUnitLabel: unit.unitPriceLabel,
+                source: 'Lidl UK',
+                directProductUrl: item.url,
+                _score: hits * 16 + coverage * 22 + (item.price !== null ? 14 : 0),
+              });
+            }
+          } catch {
+            // Continue gracefully if Lidl search fails
+          }
+        })();
+
+        const offSearchPromise = (async () => {
+          try {
+            const ukUrl = `https://search.openfoodfacts.org/search?q=${encodeURIComponent(
+              query
+            )}&countries_tags=en:united-kingdom&page_size=12&fields=${OFF_FIELDS}`;
+            const payload = (await fetchJsonWithTimeout(ukUrl, 6000)) as {
+              hits?: RawOffProduct[];
+            };
+            if (!Array.isArray(payload.hits)) return;
+            for (const raw of payload.hits) {
+              const title = (raw.product_name_en || raw.product_name || '').trim();
+              const code = String(raw.code || '').replace(/[^0-9]/g, '');
+              if (!title || code.length < 7) continue;
+              const brand = toCommaString(raw.brands);
+              const combined = `${brand} ${title}`.trim();
+              if (isFoodQuery && containsForbiddenNonFoodTerm(combined, query)) continue;
+
+              const normalized = normalizeProduct(raw, code, 'openfoodfacts');
+              offFallbackProducts.push(normalized);
+
+              const tokens = new Set(tokenizeMatchWords(combined));
+              const hits = queryTokens.filter((qt) => tokens.has(qt)).length;
+              if (queryTokens.length > 0 && hits === 0) continue;
+
+              const coverage = queryTokens.length > 0 ? hits / queryTokens.length : 1;
+              candidates.push({
+                id: `off_${code}`,
+                title,
+                brand,
+                packSize: normalized.quantity || undefined,
+                barcode: code,
+                stores: normalized.stores || undefined,
+                imageUrl: normalized.thumbnailUrl || normalized.imageUrl,
+                guidePrice: null,
+                guideUnitLabel: null,
+                source: 'Open Food Facts',
+                _score: hits * 14 + coverage * 18,
+              });
+            }
+          } catch {
+            // Continue gracefully if OFF search fails
+          }
+        })();
+
+        await Promise.all([trolleySearchPromise, lidlSearchPromise, offSearchPromise]);
+
+        // Deduplicate closely matching items across sources (prefer priced Trolley/Lidl entries)
+        const sorted = candidates.sort((a, b) => b._score - a._score);
+        const deduped: typeof candidates = [];
+        const seenKeys = new Set<string>();
+        for (const item of sorted) {
+          const normKey = `${item.brand.toLowerCase().split(',')[0].trim()}|${tokenizeMatchWords(
+            item.title
+          )
+            .slice(0, 4)
+            .join('_')}|${(item.packSize || '').toLowerCase().replace(/\s+/g, '')}`;
+          if (seenKeys.has(normKey)) continue;
+          seenKeys.add(normKey);
+          deduped.push(item);
+          if (deduped.length >= 24) break;
+        }
+
+        const items = deduped.map(({ _score, ...rest }) => rest);
+        const payload = {
+          query,
+          items,
+          fallbackProducts: offFallbackProducts.slice(0, 12),
+        };
+
+        setBoundedCache(priceSearchCache, cacheKey, {
+          expiresAt: Date.now() + 1000 * 60 * 20,
+          data: payload,
+        });
+
+        return payload;
       });
 
       res.json(responsePayload);
@@ -1535,449 +1743,322 @@ async function startServer() {
       return;
     }
 
-    const cacheKey = `recprice|${rawQuery.toLowerCase()}`;
-    const cached = priceComparisonCache.get(cacheKey);
+    const cacheKey = rawQuery.toLowerCase();
+    const cached = ingredientPriceCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       res.json(cached.data);
       return;
     }
 
-    interface StorePriceQuote {
-      storeSlug: string;
-      storeName: string;
-      price: number;
-      loyaltyPrice: number | null;
-      loyaltyScheme: string | null;
-      unitPriceLabel: string | null;
-      matchedTitle: string;
-      packSize: string;
-      storeUrl: string;
-    }
+    try {
+      const payload = await withInFlightDedup(`recprice:${cacheKey}`, async () => {
+        interface StorePriceQuote {
+          storeSlug: string;
+          storeName: string;
+          price: number;
+          loyaltyPrice: number | null;
+          loyaltyScheme: string | null;
+          unitPriceLabel: string | null;
+          matchedTitle: string;
+          packSize: string;
+          storeUrl: string;
+        }
 
-    const cleanIngredientTerm = (input: string, stripSoftQualifiers: boolean): string => {
-      let text = input
-        .replace(/\([^)]*\)/g, ' ')
-        .replace(/^\s*\d+(?:[.,/]\d+)?\s*(?:x|kg|g|ml|cl|l|tbsp|tsp|oz|lb|tin|tins|can|cans|pack|packs|clove|cloves|slice|slices|sprig|sprigs|bunch|bunches)?\b/i, ' ')
-        .replace(/\b(?:finely|roughly|thinly|freshly)\s+(?:chopped|diced|sliced|grated|minced|crushed|ground)\b/gi, ' ')
-        .replace(/\b(?:chopped|diced|sliced|grated|minced|crushed|peeled|deseeded|halved|quartered|trimmed|washed|drained|rinsed|beaten|melted|softened|to taste|for frying|for serving|optional|or similar|or equivalent)\b/gi, ' ');
+        const cleanIngredientTerm = (input: string, stripSoftQualifiers: boolean): string => {
+          let text = input
+            .replace(/\([^)]*\)/g, ' ')
+            .replace(/^\s*\d+(?:[.,/]\d+)?\s*(?:x|kg|g|ml|cl|l|tbsp|tsp|oz|lb|tin|tins|can|cans|pack|packs|clove|cloves|slice|slices|sprig|sprigs|bunch|bunches)?\b/i, ' ')
+            .replace(/\b(?:finely|roughly|thinly|freshly)\s+(?:chopped|diced|sliced|grated|minced|crushed|ground)\b/gi, ' ')
+            .replace(/\b(?:chopped|diced|sliced|grated|minced|crushed|peeled|deseeded|halved|quartered|trimmed|washed|drained|rinsed|beaten|melted|softened|to taste|for frying|for serving|optional|or similar|or equivalent)\b/gi, ' ');
 
-      if (stripSoftQualifiers) {
-        text = text.replace(
-          /\b(?:fresh|tinned|canned|dried|free[- ]range|organic|large|medium|small|ripe|baby|extra virgin|unsalted|salted|cloves?|bunch(?:es)?|sprigs?|leaves?|fillets?|breasts?|halves?)\b/gi,
-          ' '
+          if (stripSoftQualifiers) {
+            text = text.replace(
+              /\b(?:fresh|tinned|canned|dried|free[- ]range|organic|large|medium|small|ripe|baby|extra virgin|unsalted|salted|cloves?|bunch(?:es)?|sprigs?|leaves?|fillets?|breasts?|halves?)\b/gi,
+              ' '
+            );
+          }
+
+          return text
+            .replace(/[,/;]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 80);
+        };
+
+        const primaryTerm = cleanIngredientTerm(rawQuery, false) || rawQuery;
+        const fallbackTerm = cleanIngredientTerm(rawQuery, true);
+        const termsToTry = Array.from(
+          new Set([primaryTerm, fallbackTerm].filter((t) => t.length >= 2))
         );
-      }
 
-      return text
-        .replace(/[,/;]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 80);
-    };
+        const lookupForTerm = async (
+          term: string
+        ): Promise<{ quotes: StorePriceQuote[]; matchedTitle: string; packSize: string }> => {
+          const storeMap = new Map<string, StorePriceQuote>();
+          const queryTokens = tokenizeMatchWords(term);
+          const isFoodQuery = !NON_FOOD_REJECT_TERMS.some((t) => term.toLowerCase().includes(t));
 
-    const primaryTerm = cleanIngredientTerm(rawQuery, false) || rawQuery;
-    const fallbackTerm = cleanIngredientTerm(rawQuery, true);
-    const termsToTry = Array.from(
-      new Set([primaryTerm, fallbackTerm].filter((t) => t.length >= 2))
-    );
-
-    const lookupForTerm = async (
-      term: string
-    ): Promise<{ quotes: StorePriceQuote[]; matchedTitle: string; packSize: string }> => {
-      const storeMap = new Map<string, StorePriceQuote>();
-      const queryTokens = tokenizeMatchWords(term);
-      const isFoodQuery = !NON_FOOD_REJECT_TERMS.some((t) => term.toLowerCase().includes(t));
-
-      const recordQuote = (quote: StorePriceQuote) => {
-        if (!Number.isFinite(quote.price) || quote.price <= 0) return;
-        const incomingEff =
-          typeof quote.loyaltyPrice === 'number' && quote.loyaltyPrice > 0
-            ? quote.loyaltyPrice
-            : quote.price;
-        const existing = storeMap.get(quote.storeSlug);
-        if (!existing) {
-          storeMap.set(quote.storeSlug, quote);
-          return;
-        }
-        const existingEff =
-          typeof existing.loyaltyPrice === 'number' && existing.loyaltyPrice > 0
-            ? existing.loyaltyPrice
-            : existing.price;
-        if (incomingEff < existingEff) {
-          storeMap.set(quote.storeSlug, quote);
-        }
-      };
-
-      const trolleyPromise = (async () => {
-        try {
-          const searchHtml = await fetchTrolleyHtml(
-            `https://www.trolley.co.uk/search/?from=search&q=${encodeURIComponent(term)}`,
-            6000
-          );
-
-          interface IngredientCard {
-            href: string;
-            brand: string;
-            desc: string;
-            size: string;
-            guidePrice: number | null;
-            unitRaw: string;
-            marketSlug: string | null;
-            marketName: string | null;
-            score: number;
-          }
-
-          const cards: IngredientCard[] = [];
-          const cardRegex =
-            /<div class="product-item[^"]*"[^>]*>[\s\S]*?<a [^>]*href="(\/product\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
-          let m: RegExpExecArray | null;
-          let idx = 0;
-
-          while ((m = cardRegex.exec(searchHtml)) !== null && idx < 24) {
-            idx++;
-            const href = m[1];
-            const inner = m[2];
-            const brand = decodeHtmlEntities(
-              inner.match(/<div class="_brand">([\s\S]*?)<\/div>/)?.[1] || ''
-            );
-            const desc = decodeHtmlEntities(
-              inner.match(/<div class="_desc">([\s\S]*?)<\/div>/)?.[1] || ''
-            );
-            const size = decodeHtmlEntities(
-              inner.match(/<div class="_size">([\s\S]*?)<\/div>/)?.[1] || ''
-            );
-            const title = desc || brand;
-            if (!title) continue;
-
-            const combined = `${brand} ${title}`.trim();
-            if (isFoodQuery && containsForbiddenNonFoodTerm(combined, term)) continue;
-
-            const tokens = new Set(tokenizeMatchWords(combined));
-            const hits = queryTokens.filter((qt) => tokens.has(qt)).length;
-            const coverage = queryTokens.length > 0 ? hits / queryTokens.length : 1;
-            if (queryTokens.length > 0 && hits === 0) continue;
-            if (queryTokens.length >= 2 && hits < 2 && coverage < 0.5) continue;
-
-            const priceSection =
-              inner.match(/<div class="_price">([\s\S]*?)<\/div>\s*<\/div>/i)?.[1] || inner;
-            const unitRaw = decodeHtmlEntities(
-              inner.match(/<div class="_per-item">([\s\S]*?)<\/div>/i)?.[1] || ''
-            );
-            const priceBeforeUnit = priceSection.replace(/<div class="_per-item">[\s\S]*?<\/div>/gi, '');
-            const priceHit = priceBeforeUnit.match(/(?:&pound;|£)\s*(\d+(?:\.\d{2})?)/i);
-            const guidePrice = priceHit ? Number(parseFloat(priceHit[1]).toFixed(2)) : null;
-
-            const inferredMarket = matchSubBrandToMarket(brand);
-            const score =
-              hits * 18 +
-              coverage * 24 +
-              (guidePrice !== null ? 14 : 0) +
-              (inferredMarket ? 6 : 0) +
-              (idx <= 6 ? 10 - idx : 0);
-
-            cards.push({
-              href,
-              brand,
-              desc,
-              size,
-              guidePrice,
-              unitRaw,
-              marketSlug: inferredMarket?.slug || null,
-              marketName: inferredMarket?.name || null,
-              score,
-            });
-          }
-
-          cards.sort((a, b) => b.score - a.score);
-
-          // Record own-brand supermarket search cards that carry a valid price
-          for (const card of cards) {
-            if (card.marketSlug && card.marketName && card.guidePrice !== null && card.guidePrice > 0) {
-              const fullTitle = [card.brand, card.desc].filter(Boolean).join(' ').trim();
-              recordQuote({
-                storeSlug: card.marketSlug,
-                storeName: card.marketName,
-                price: card.guidePrice,
-                loyaltyPrice: null,
-                loyaltyScheme: null,
-                unitPriceLabel: card.unitRaw || null,
-                matchedTitle: fullTitle,
-                packSize: card.size,
-                storeUrl: `https://www.trolley.co.uk${card.href}`,
-              });
+          const recordQuote = (quote: StorePriceQuote) => {
+            if (!Number.isFinite(quote.price) || quote.price <= 0) return;
+            const incomingEff =
+              typeof quote.loyaltyPrice === 'number' && quote.loyaltyPrice > 0
+                ? quote.loyaltyPrice
+                : quote.price;
+            const existing = storeMap.get(quote.storeSlug);
+            if (!existing) {
+              storeMap.set(quote.storeSlug, quote);
+              return;
             }
-          }
+            const existingEff =
+              typeof existing.loyaltyPrice === 'number' && existing.loyaltyPrice > 0
+                ? existing.loyaltyPrice
+                : existing.price;
+            if (incomingEff < existingEff) {
+              storeMap.set(quote.storeSlug, quote);
+            }
+          };
 
-          // Inspect top 2 matching product pages for multi-store comparison tables & alternatives
-          const pagesToInspect = cards.slice(0, 2);
-          await Promise.all(
-            pagesToInspect.map(async (card) => {
-              try {
-                const productUrl = `https://www.trolley.co.uk${card.href}`;
-                const pHtml = await fetchTrolleyHtml(productUrl, 5500);
-                const pageTitle = decodeHtmlEntities(
-                  pHtml.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || ''
-                );
-                if (isFoodQuery && containsForbiddenNonFoodTerm(pageTitle, term)) return;
+          const trolleyPromise = (async () => {
+            try {
+              const searchHtml = await fetchTrolleyHtml(
+                `https://www.trolley.co.uk/search/?from=search&q=${encodeURIComponent(term)}`,
+                6000
+              );
 
-                const pagePackSize =
-                  decodeHtmlEntities(
-                    pHtml.match(/<div class="_size">[\s\S]*?<div[^>]*>([\s\S]*?)<\/div>/)?.[1] || ''
-                  ) || card.size;
-                const fullTitle = [card.brand, card.desc].filter(Boolean).join(' ').trim();
+              interface IngredientCard {
+                href: string;
+                brand: string;
+                desc: string;
+                size: string;
+                guidePrice: number | null;
+                unitRaw: string;
+                marketSlug: string | null;
+                marketName: string | null;
+                score: number;
+              }
 
-                const ctStart = pHtml.indexOf('class="comparison-table"');
-                if (ctStart >= 0) {
-                  const ctEnd = pHtml.indexOf('<h2>Supermarket Alternatives</h2>', ctStart);
-                  const ctSlice = pHtml.slice(ctStart, ctEnd > ctStart ? ctEnd : ctStart + 15000);
-                  const rows = ctSlice.split('<div class="_item">').slice(1);
-                  for (const row of rows) {
-                    const rawStore = decodeHtmlEntities(
-                      (
-                        row.match(/class="store-logo[^"]*"[^>]*title="([^"]+)"/i) ||
-                        row.match(/<title>([^<]+)<\/title>/i)
-                      )?.[1] || ''
+              const cards: IngredientCard[] = [];
+              const rawCards = parseTrolleySearchCardElements(searchHtml, 24);
+
+              rawCards.forEach((rawCard, index) => {
+                const title = rawCard.desc || rawCard.brand;
+                if (!title) return;
+
+                const combined = `${rawCard.brand} ${title}`.trim();
+                if (isFoodQuery && containsForbiddenNonFoodTerm(combined, term)) return;
+
+                const tokens = new Set(tokenizeMatchWords(combined));
+                const hits = queryTokens.filter((qt) => tokens.has(qt)).length;
+                const coverage = queryTokens.length > 0 ? hits / queryTokens.length : 1;
+                if (queryTokens.length > 0 && hits === 0) return;
+                if (queryTokens.length >= 2 && hits < 2 && coverage < 0.5) return;
+
+                const inferredMarket = matchSubBrandToMarket(rawCard.brand);
+                const idx = index + 1;
+                const score =
+                  hits * 18 +
+                  coverage * 24 +
+                  (rawCard.guidePrice !== null ? 14 : 0) +
+                  (inferredMarket ? 6 : 0) +
+                  (idx <= 6 ? 10 - idx : 0);
+
+                cards.push({
+                  href: rawCard.href,
+                  brand: rawCard.brand,
+                  desc: rawCard.desc,
+                  size: rawCard.size,
+                  guidePrice: rawCard.guidePrice,
+                  unitRaw: rawCard.unitRaw,
+                  marketSlug: inferredMarket?.slug || null,
+                  marketName: inferredMarket?.name || null,
+                  score,
+                });
+              });
+
+              cards.sort((a, b) => b.score - a.score);
+
+              for (const card of cards) {
+                if (card.marketSlug && card.marketName && card.guidePrice !== null && card.guidePrice > 0) {
+                  const fullTitle = [card.brand, card.desc].filter(Boolean).join(' ').trim();
+                  recordQuote({
+                    storeSlug: card.marketSlug,
+                    storeName: card.marketName,
+                    price: card.guidePrice,
+                    loyaltyPrice: null,
+                    loyaltyScheme: null,
+                    unitPriceLabel: card.unitRaw || null,
+                    matchedTitle: fullTitle,
+                    packSize: card.size,
+                    storeUrl: `https://www.trolley.co.uk${card.href}`,
+                  });
+                }
+              }
+
+              const pagesToInspect = cards.slice(0, 2);
+              await Promise.all(
+                pagesToInspect.map(async (card) => {
+                  try {
+                    const productUrl = `https://www.trolley.co.uk${card.href}`;
+                    const pHtml = await fetchTrolleyHtml(productUrl, 5500);
+                    const pageTitle = decodeHtmlEntities(
+                      pHtml.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || ''
                     );
-                    const market = matchSupermarket(rawStore);
-                    if (!market) continue;
+                    if (isFoodQuery && containsForbiddenNonFoodTerm(pageTitle, term)) return;
 
-                    const priceHtml =
-                      row.match(/<div class="_price">([\s\S]*?)<\/div>\s*<\/div>/i)?.[1] ||
-                      row.match(/<b>([\s\S]*?)<\/b>/i)?.[1] ||
-                      row;
-                    const delMatch =
-                      priceHtml.match(/<del>[\s\S]*?&pound;\s*(\d+(?:\.\d{2})?)/i) ||
-                      priceHtml.match(/<del>[\s\S]*?£\s*(\d+(?:\.\d{2})?)/i);
-                    const allPrices = [
-                      ...priceHtml
-                        .replace(/<del>[\s\S]*?<\/del>/gi, '')
-                        .matchAll(/(?:&pound;|£)\s*(\d+(?:\.\d{2})?)/gi),
-                    ].map((pm) => parseFloat(pm[1]));
+                    const pagePackSize =
+                      decodeHtmlEntities(
+                        pHtml.match(/<div class="_size">[\s\S]*?<div[^>]*>([\s\S]*?)<\/div>/)?.[1] || ''
+                      ) || card.size;
+                    const fullTitle = [card.brand, card.desc].filter(Boolean).join(' ').trim();
 
-                    const currentPrice = allPrices[0] ?? null;
-                    if (currentPrice === null || currentPrice <= 0) continue;
-                    const oldPrice = delMatch ? parseFloat(delMatch[1]) : null;
-                    const standardPrice =
-                      oldPrice && oldPrice > currentPrice
-                        ? Number(oldPrice.toFixed(2))
-                        : Number(currentPrice.toFixed(2));
-                    const loyaltyPrice =
-                      oldPrice && oldPrice > currentPrice
-                        ? Number(currentPrice.toFixed(2))
-                        : null;
-
-                    let loyaltyScheme: string | null = null;
-                    if (loyaltyPrice !== null) {
-                      const rowLower = row.toLowerCase();
-                      if (rowLower.includes('clubcard')) loyaltyScheme = 'Clubcard';
-                      else if (rowLower.includes('nectar')) loyaltyScheme = 'Nectar';
-                      else if (rowLower.includes('more')) loyaltyScheme = 'More Card';
-                      else if (rowLower.includes('member')) loyaltyScheme = 'Member Price';
-                      else loyaltyScheme = 'Offer';
+                    for (const row of parseTrolleyComparisonRows(pHtml, 'Offer')) {
+                      const market = matchSupermarket(row.rawStoreName);
+                      if (!market || row.standardPrice === null || row.standardPrice <= 0) continue;
+                      const unit = computeUnitPrice(
+                        row.loyaltyPrice ?? row.standardPrice,
+                        pagePackSize
+                      );
+                      recordQuote({
+                        storeSlug: market.slug,
+                        storeName: market.name,
+                        price: row.standardPrice,
+                        loyaltyPrice: row.loyaltyPrice,
+                        loyaltyScheme: row.loyaltyScheme,
+                        unitPriceLabel: unit.unitPriceLabel,
+                        matchedTitle: fullTitle,
+                        packSize: pagePackSize,
+                        storeUrl: row.visitUrl || productUrl,
+                      });
                     }
 
-                    const unit = computeUnitPrice(loyaltyPrice ?? standardPrice, pagePackSize);
-                    const visitUrl =
-                      row.match(/href="(https:\/\/redirect\.trolley\.co\.uk\/[^"]+)"/i)?.[1] ||
-                      productUrl;
+                    for (const alt of parseTrolleyAlternativeElements(pHtml, 10)) {
+                      const market = matchSupermarket(alt.rawStoreName);
+                      if (!market) continue;
+                      const altTitle = alt.altTitle || term;
+                      if (isFoodQuery && containsForbiddenNonFoodTerm(altTitle, term)) continue;
 
-                    recordQuote({
-                      storeSlug: market.slug,
-                      storeName: market.name,
-                      price: standardPrice,
-                      loyaltyPrice,
-                      loyaltyScheme,
-                      unitPriceLabel: unit.unitPriceLabel,
-                      matchedTitle: fullTitle,
-                      packSize: pagePackSize,
-                      storeUrl: visitUrl,
-                    });
+                      const altTokens = new Set(tokenizeMatchWords(altTitle));
+                      const overlap = queryTokens.filter((qt) => altTokens.has(qt)).length;
+                      if (queryTokens.length > 0 && overlap === 0) continue;
+                      if (alt.altPrice === null || alt.altPrice <= 0) continue;
+
+                      const unit = computeUnitPrice(alt.altPrice, alt.altSize || altTitle);
+                      recordQuote({
+                        storeSlug: market.slug,
+                        storeName: market.name,
+                        price: alt.altPrice,
+                        loyaltyPrice: null,
+                        loyaltyScheme: null,
+                        unitPriceLabel: unit.unitPriceLabel,
+                        matchedTitle: altTitle,
+                        packSize: alt.altSize,
+                        storeUrl: alt.altHref,
+                      });
+                    }
+                  } catch {
+                    // Ignore individual candidate fetch errors
                   }
-                }
-
-                // Also parse Supermarket Alternatives rows (often picks up Aldi / Sainsbury's / Asda equivalents)
-                const altIdx = pHtml.indexOf('store-alternatives');
-                if (altIdx >= 0) {
-                  const altSlice = pHtml.slice(altIdx, altIdx + 12000);
-                  const altRegex =
-                    /<a [^>]*href="(\/product\/[^"]+)"[^>]*class="size-item"[^>]*>([\s\S]*?)<\/a>/g;
-                  let am: RegExpExecArray | null;
-                  let altCount = 0;
-                  while ((am = altRegex.exec(altSlice)) !== null && altCount < 10) {
-                    const altHref = `https://www.trolley.co.uk${am[1]}`;
-                    const altInner = am[2];
-                    const rawAltStore = decodeHtmlEntities(
-                      (
-                        altInner.match(/class="store-logo[^"]*"[^>]*title="([^"]+)"/i) ||
-                        altInner.match(/<title>([^<]+)<\/title>/i)
-                      )?.[1] || ''
-                    );
-                    const market = matchSupermarket(rawAltStore);
-                    if (!market) continue;
-
-                    const divs = [...altInner.matchAll(/<div[^>]*>([\s\S]*?)<\/div>/g)].map((d) =>
-                      decodeHtmlEntities(d[1])
-                    );
-                    const altTitle = divs.find((t) => t && !t.startsWith('£')) || term;
-                    if (isFoodQuery && containsForbiddenNonFoodTerm(altTitle, term)) continue;
-
-                    const altTokens = new Set(tokenizeMatchWords(altTitle));
-                    const overlap = queryTokens.filter((qt) => altTokens.has(qt)).length;
-                    if (queryTokens.length > 0 && overlap === 0) continue;
-
-                    const priceHit = altInner.match(/(?:&pound;|£)\s*(\d+(?:\.\d{2})?)/i);
-                    const altPrice = priceHit ? Number(parseFloat(priceHit[1]).toFixed(2)) : null;
-                    if (altPrice === null || altPrice <= 0) continue;
-
-                    const altSize = altTitle.match(/(\d+(?:\.\d+)?\s*(?:kg|g|ml|cl|l))\b/i)?.[1] || '';
-                    const unit = computeUnitPrice(altPrice, altSize || altTitle);
-
-                    recordQuote({
-                      storeSlug: market.slug,
-                      storeName: market.name,
-                      price: altPrice,
-                      loyaltyPrice: null,
-                      loyaltyScheme: null,
-                      unitPriceLabel: unit.unitPriceLabel,
-                      matchedTitle: altTitle,
-                      packSize: altSize,
-                      storeUrl: altHref,
-                    });
-                    altCount++;
-                  }
-                }
-              } catch {
-                // Ignore individual candidate fetch errors
-              }
-            })
-          );
-        } catch {
-          // Continue gracefully if Trolley fails
-        }
-      })();
-
-      const lidlPromise = (async () => {
-        try {
-          const lidlUrl = `https://www.lidl.co.uk/q/search?q=${encodeURIComponent(term)}`;
-          const html = await fetchTrolleyHtml(lidlUrl, 4500);
-          const gridRegex = /data-grid-data="([^"]+)"/g;
-          let gm: RegExpExecArray | null;
-          let count = 0;
-          let bestLidl: {
-            price: number;
-            title: string;
-            url: string;
-            score: number;
-          } | null = null;
-
-          while ((gm = gridRegex.exec(html)) !== null && count < 14) {
-            count++;
-            let parsed: {
-              fullTitle?: string;
-              title?: string;
-              canonicalUrl?: string;
-              canonicalPath?: string;
-              price?: { price?: number };
-              keyfacts?: { analyticsCategory?: string; wonCategoryPrimary?: string };
-            } | null = null;
-            try {
-              parsed = JSON.parse(decodeHtmlEntities(gm[1]));
+                })
+              );
             } catch {
-              continue;
+              // Continue gracefully if Trolley fails
             }
-            if (!parsed) continue;
-            const rawTitle = decodeHtmlEntities(parsed.fullTitle || parsed.title || '').replace(
-              /^-\s*/,
-              ''
-            );
-            const lidlPrice =
-              typeof parsed.price?.price === 'number' && parsed.price.price > 0
-                ? Number(parsed.price.price.toFixed(2))
-                : null;
-            if (!rawTitle || lidlPrice === null) continue;
+          })();
 
-            const lidlCategory = `${parsed.keyfacts?.analyticsCategory || ''} ${
-              parsed.keyfacts?.wonCategoryPrimary || ''
-            }`.trim();
-            if (isFoodQuery) {
-              if (lidlCategory && !lidlCategory.toLowerCase().includes('food')) continue;
-              if (containsForbiddenNonFoodTerm(rawTitle, term)) continue;
+          const lidlPromise = (async () => {
+            try {
+              const lidlUrl = `https://www.lidl.co.uk/q/search?q=${encodeURIComponent(term)}`;
+              const html = await fetchTrolleyHtml(lidlUrl, 4500);
+              const gridItems = parseLidlSearchGridItems(html, 14);
+              let bestLidl: {
+                price: number;
+                title: string;
+                url: string;
+                score: number;
+              } | null = null;
+
+              for (const item of gridItems) {
+                if (item.price === null) continue;
+                if (isFoodQuery) {
+                  if (item.category && !item.category.toLowerCase().includes('food')) continue;
+                  if (containsForbiddenNonFoodTerm(item.title, term)) continue;
+                }
+
+                const tokens = new Set(tokenizeMatchWords(item.title));
+                const hits = queryTokens.filter((qt) => tokens.has(qt)).length;
+                const coverage = queryTokens.length > 0 ? hits / queryTokens.length : 1;
+                if (queryTokens.length > 0 && hits === 0) continue;
+                if (queryTokens.length >= 2 && hits < 2 && coverage < 0.5) continue;
+
+                const fullUrl = item.url || lidlUrl;
+                const score = hits * 18 + coverage * 20;
+
+                if (
+                  !bestLidl ||
+                  score > bestLidl.score ||
+                  (score === bestLidl.score && item.price < bestLidl.price)
+                ) {
+                  bestLidl = { price: item.price, title: item.title, url: fullUrl, score };
+                }
+              }
+
+              if (bestLidl) {
+                const unit = computeUnitPrice(bestLidl.price, bestLidl.title);
+                recordQuote({
+                  storeSlug: 'lidl',
+                  storeName: 'Lidl',
+                  price: bestLidl.price,
+                  loyaltyPrice: null,
+                  loyaltyScheme: null,
+                  unitPriceLabel: unit.unitPriceLabel,
+                  matchedTitle: bestLidl.title,
+                  packSize: '',
+                  storeUrl: bestLidl.url,
+                });
+              }
+            } catch {
+              // Continue gracefully if Lidl fails
             }
+          })();
 
-            const tokens = new Set(tokenizeMatchWords(rawTitle));
-            const hits = queryTokens.filter((qt) => tokens.has(qt)).length;
-            const coverage = queryTokens.length > 0 ? hits / queryTokens.length : 1;
-            if (queryTokens.length > 0 && hits === 0) continue;
-            if (queryTokens.length >= 2 && hits < 2 && coverage < 0.5) continue;
+          await Promise.all([trolleyPromise, lidlPromise]);
 
-            const itemHref = parsed.canonicalUrl || parsed.canonicalPath || '';
-            const fullUrl = itemHref
-              ? itemHref.startsWith('http')
-                ? itemHref
-                : `https://www.lidl.co.uk${itemHref}`
-              : `https://www.lidl.co.uk/q/search?q=${encodeURIComponent(term)}`;
-            const score = hits * 18 + coverage * 20;
+          const quotes = Array.from(storeMap.values()).sort((a, b) => {
+            const aEff = a.loyaltyPrice && a.loyaltyPrice > 0 ? a.loyaltyPrice : a.price;
+            const bEff = b.loyaltyPrice && b.loyaltyPrice > 0 ? b.loyaltyPrice : b.price;
+            return aEff - bEff;
+          });
 
-            if (!bestLidl || score > bestLidl.score || (score === bestLidl.score && lidlPrice < bestLidl.price)) {
-              bestLidl = { price: lidlPrice, title: rawTitle, url: fullUrl, score };
-            }
-          }
+          return {
+            quotes,
+            matchedTitle: quotes[0]?.matchedTitle || '',
+            packSize: quotes[0]?.packSize || '',
+          };
+        };
 
-          if (bestLidl) {
-            const unit = computeUnitPrice(bestLidl.price, bestLidl.title);
-            recordQuote({
-              storeSlug: 'lidl',
-              storeName: 'Lidl',
-              price: bestLidl.price,
-              loyaltyPrice: null,
-              loyaltyScheme: null,
-              unitPriceLabel: unit.unitPriceLabel,
-              matchedTitle: bestLidl.title,
-              packSize: '',
-              storeUrl: bestLidl.url,
-            });
-          }
-        } catch {
-          // Continue gracefully if Lidl fails
+        let usedTerm = termsToTry[0] || rawQuery;
+        let result = await lookupForTerm(usedTerm);
+
+        if (result.quotes.length === 0 && termsToTry.length > 1) {
+          usedTerm = termsToTry[1];
+          result = await lookupForTerm(usedTerm);
         }
-      })();
 
-      await Promise.all([trolleyPromise, lidlPromise]);
+        const responsePayload = {
+          query: rawQuery,
+          searchedTerm: usedTerm,
+          matchedTitle: result.matchedTitle,
+          packSize: result.packSize,
+          storePrices: result.quotes,
+          checkedAt: new Date().toISOString(),
+        };
 
-      const quotes = Array.from(storeMap.values()).sort((a, b) => {
-        const aEff = a.loyaltyPrice && a.loyaltyPrice > 0 ? a.loyaltyPrice : a.price;
-        const bEff = b.loyaltyPrice && b.loyaltyPrice > 0 ? b.loyaltyPrice : b.price;
-        return aEff - bEff;
-      });
+        setBoundedCache(ingredientPriceCache, cacheKey, {
+          expiresAt: Date.now() + 1000 * 60 * 20,
+          data: responsePayload,
+        });
 
-      return {
-        quotes,
-        matchedTitle: quotes[0]?.matchedTitle || '',
-        packSize: quotes[0]?.packSize || '',
-      };
-    };
-
-    try {
-      let usedTerm = termsToTry[0] || rawQuery;
-      let result = await lookupForTerm(usedTerm);
-
-      if (result.quotes.length === 0 && termsToTry.length > 1) {
-        usedTerm = termsToTry[1];
-        result = await lookupForTerm(usedTerm);
-      }
-
-      const payload = {
-        query: rawQuery,
-        searchedTerm: usedTerm,
-        matchedTitle: result.matchedTitle,
-        packSize: result.packSize,
-        storePrices: result.quotes,
-        checkedAt: new Date().toISOString(),
-      };
-
-      setBoundedCache(priceComparisonCache, cacheKey, {
-        expiresAt: Date.now() + 1000 * 60 * 20,
-        data: payload,
+        return responsePayload;
       });
 
       res.json(payload);
@@ -2013,484 +2094,397 @@ async function startServer() {
       return;
     }
 
-    const cacheKey = `v3|${barcode}|${directProductUrl.toLowerCase()}|${query.toLowerCase()}|${reqBrand.toLowerCase()}|${reqQuantity.toLowerCase()}|${reqStores.toLowerCase()}`;
-    const cached = priceComparisonCache.get(cacheKey);
+    const cacheKey = directProductUrl
+      ? `dir|${directProductUrl.toLowerCase()}|${reqStores.toLowerCase()}`
+      : barcode
+        ? `bc|${barcode}|${reqQuantity.toLowerCase()}|${reqStores.toLowerCase()}`
+        : `q|${query.toLowerCase()}|${reqBrand.toLowerCase()}|${reqQuantity.toLowerCase()}|${reqStores.toLowerCase()}`;
+
+    const cached = productPriceCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       res.json(cached.data);
       return;
     }
 
     try {
-      let productBrands = reqBrand;
-      let productQuantity = reqQuantity;
-      let productCategories = reqCategories;
-      let productStoresList: string[] = reqStores
-        ? reqStores.split(',').map((s) => s.trim()).filter(Boolean)
-        : [];
-      let productName = query;
+      const responsePayload = await withInFlightDedup(`sprice:${cacheKey}`, async () => {
+        let productBrands = reqBrand;
+        let productQuantity = reqQuantity;
+        let productCategories = reqCategories;
+        let productStoresList: string[] = reqStores
+          ? reqStores.split(',').map((s) => s.trim()).filter(Boolean)
+          : [];
+        let productName = query;
 
-      if (barcode) {
-        try {
-          const url = `https://uk.openfoodfacts.org/api/v2/product/${barcode}.json?fields=product_name,product_name_en,brands,quantity,stores,stores_tags,categories`;
-          const payload = (await fetchJsonWithTimeout(url, 6500)) as {
-            status?: number;
-            product?: {
-              product_name?: string;
-              product_name_en?: string;
-              brands?: string;
-              quantity?: string;
-              stores?: string;
-              stores_tags?: string[];
-              categories?: string;
+        const hasFullClientMetadata = Boolean(query && reqBrand && reqQuantity);
+        if (barcode && !hasFullClientMetadata) {
+          try {
+            const url = `https://uk.openfoodfacts.org/api/v2/product/${barcode}.json?fields=product_name,product_name_en,brands,quantity,stores,stores_tags,categories`;
+            const payload = (await fetchJsonWithTimeout(url, 6500)) as {
+              status?: number;
+              product?: {
+                product_name?: string;
+                product_name_en?: string;
+                brands?: string;
+                quantity?: string;
+                stores?: string;
+                stores_tags?: string[];
+                categories?: string;
+              };
             };
-          };
-          if (payload.status === 1 && payload.product) {
-            productName =
-              payload.product.product_name_en ||
-              payload.product.product_name ||
-              query;
-            if (!productBrands && typeof payload.product.brands === 'string') {
-              productBrands = payload.product.brands;
+            if (payload.status === 1 && payload.product) {
+              productName =
+                payload.product.product_name_en ||
+                payload.product.product_name ||
+                query;
+              if (!productBrands && typeof payload.product.brands === 'string') {
+                productBrands = payload.product.brands;
+              }
+              if (!productQuantity && typeof payload.product.quantity === 'string') {
+                productQuantity = payload.product.quantity;
+              }
+              if (!productCategories && typeof payload.product.categories === 'string') {
+                productCategories = payload.product.categories;
+              }
+              const rawStores = [
+                ...productStoresList,
+                ...(typeof payload.product.stores === 'string'
+                  ? payload.product.stores.split(',')
+                  : []),
+                ...(Array.isArray(payload.product.stores_tags)
+                  ? payload.product.stores_tags
+                  : []),
+              ];
+              productStoresList = Array.from(
+                new Set(rawStores.map((s) => s.trim()).filter(Boolean))
+              );
             }
-            if (!productQuantity && typeof payload.product.quantity === 'string') {
-              productQuantity = payload.product.quantity;
-            }
-            if (!productCategories && typeof payload.product.categories === 'string') {
-              productCategories = payload.product.categories;
-            }
-            const rawStores = [
-              ...productStoresList,
-              ...(typeof payload.product.stores === 'string'
-                ? payload.product.stores.split(',')
-                : []),
-              ...(Array.isArray(payload.product.stores_tags)
-                ? payload.product.stores_tags
-                : []),
-            ];
-            productStoresList = Array.from(
-              new Set(rawStores.map((s) => s.trim()).filter(Boolean))
-            );
+          } catch {
+            // Continue with passed query/brand/quantity/stores
           }
-        } catch {
-          // Continue with passed query/brand/quantity/stores
         }
-      }
 
-      const displayProductName = productName || query || `Barcode ${barcode}`;
-      const primaryBrand = productBrands.split(',')[0]?.trim() || '';
-      const brandAlreadyInName =
-        primaryBrand.length > 0 &&
-        displayProductName.toLowerCase().includes(primaryBrand.toLowerCase());
-      const searchQueryLabel =
-        primaryBrand && !brandAlreadyInName
-          ? `${primaryBrand} ${displayProductName}`.trim()
-          : displayProductName.trim();
+        const displayProductName = productName || query || `Barcode ${barcode}`;
+        const primaryBrand = productBrands.split(',')[0]?.trim() || '';
+        const brandAlreadyInName =
+          primaryBrand.length > 0 &&
+          displayProductName.toLowerCase().includes(primaryBrand.toLowerCase());
+        const searchQueryLabel =
+          primaryBrand && !brandAlreadyInName
+            ? `${primaryBrand} ${displayProductName}`.trim()
+            : displayProductName.trim();
 
-      const isFoodQuery = !NON_FOOD_REJECT_TERMS.some((term) =>
-        `${displayProductName} ${productCategories}`.toLowerCase().includes(term)
-      );
+        const isFoodQuery = !NON_FOOD_REJECT_TERMS.some((term) =>
+          `${displayProductName} ${productCategories}`.toLowerCase().includes(term)
+        );
 
-      // Resolve retailer hints & exclusive ownership (e.g. Aldi, Lidl, Tesco, Sainsbury's, etc.)
-      const matchedStoreMarkets = productStoresList
-        .map((s) => matchSupermarket(s))
-        .filter((m): m is NonNullable<typeof m> => m !== null);
-      const brandInferredMarket = matchSubBrandToMarket(productBrands);
-      const uniqueHintMap = new Map<string, (typeof UK_SUPERMARKETS)[number]>();
-      for (const m of matchedStoreMarkets) uniqueHintMap.set(m.slug, m);
-      if (brandInferredMarket) uniqueHintMap.set(brandInferredMarket.slug, brandInferredMarket);
-      const knownRetailerHints = Array.from(uniqueHintMap.values());
+        const matchedStoreMarkets = productStoresList
+          .map((s) => matchSupermarket(s))
+          .filter((m): m is NonNullable<typeof m> => m !== null);
+        const brandInferredMarket = matchSubBrandToMarket(productBrands);
+        const uniqueHintMap = new Map<string, (typeof UK_SUPERMARKETS)[number]>();
+        for (const m of matchedStoreMarkets) uniqueHintMap.set(m.slug, m);
+        if (brandInferredMarket) uniqueHintMap.set(brandInferredMarket.slug, brandInferredMarket);
+        const knownRetailerHints = Array.from(uniqueHintMap.values());
 
-      // Exclusive supermarket when brand/sub-brand belongs to a single store or OFF stores points to one store + its brand
-      let exclusiveMarket: (typeof UK_SUPERMARKETS)[number] | null = null;
-      if (brandInferredMarket) {
-        exclusiveMarket = brandInferredMarket;
-      } else if (knownRetailerHints.length === 1 && matchedStoreMarkets.length >= 1) {
-        exclusiveMarket = knownRetailerHints[0];
-      }
-
-      const cleanNameOnly = displayProductName
-        .replace(/\([^)]*\)/g, ' ')
-        .replace(/\b\d+(?:\.\d+)?\s*(g|kg|ml|cl|l|pack|pk)\b/gi, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-
-      type OfferEntry = {
-        storeSlug: string;
-        storeName: string;
-        matchedProductTitle: string;
-        packSize?: string;
-        matchTier: 'exact' | 'equivalent' | 'similar';
-        standardPrice: number | null;
-        loyaltyPrice?: number | null;
-        loyaltyScheme?: string | null;
-        unitPriceValue?: number | null;
-        unitPriceLabel?: string | null;
-        unitBase?: 'kg' | 'L' | 'item' | null;
-        currency: string;
-        inStock: boolean;
-        source: 'Trolley.co.uk' | 'Open Prices' | 'Open Food Facts' | 'Lidl UK';
-        checkedDate?: string;
-        storeUrl?: string;
-      };
-
-      const offersMap = new Map<string, OfferEntry>();
-
-      const addOffer = (offer: OfferEntry) => {
-        const key = `${offer.storeSlug}:${offer.matchTier}`;
-        const existing = offersMap.get(key);
-        if (!existing) {
-          offersMap.set(key, offer);
-          return;
+        let exclusiveMarket: (typeof UK_SUPERMARKETS)[number] | null = null;
+        if (brandInferredMarket) {
+          exclusiveMarket = brandInferredMarket;
+        } else if (knownRetailerHints.length === 1 && matchedStoreMarkets.length >= 1) {
+          exclusiveMarket = knownRetailerHints[0];
         }
-        if (existing.standardPrice === null && offer.standardPrice !== null) {
-          offersMap.set(key, offer);
-        }
-      };
 
-      // 1. Run Open Prices (GBP barcode exact), Trolley.co.uk, and Lidl UK direct search concurrently
-      const openPricesPromise = barcode
-        ? fetchJsonWithTimeout(
-            `https://prices.openfoodfacts.org/api/v1/prices?product_code=${encodeURIComponent(
-              barcode
-            )}&currency=GBP&size=30`,
-            6000
-          ).catch(() => null)
-        : Promise.resolve(null);
+        const cleanNameOnly = displayProductName
+          .replace(/\([^)]*\)/g, ' ')
+          .replace(/\b\d+(?:\.\d+)?\s*(g|kg|ml|cl|l|pack|pk)\b/gi, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
 
-      const lidlDirectPromise = (async () => {
-        // Query Lidl UK when product is Lidl-affiliated or general grocery comparison
-        if (exclusiveMarket && exclusiveMarket.slug !== 'lidl') return;
-        const queryTerm = cleanNameOnly || displayProductName;
-        if (!queryTerm || queryTerm.length < 2) return;
-        try {
-          const lidlUrl = `https://www.lidl.co.uk/q/search?q=${encodeURIComponent(queryTerm)}`;
-          const html = await fetchTrolleyHtml(lidlUrl, 5000);
-          const gridRegex = /data-grid-data="([^"]+)"/g;
-          const coreTokens = tokenizeMatchWords(cleanNameOnly || displayProductName);
-          let gm: RegExpExecArray | null;
-          let count = 0;
+        type OfferEntry = {
+          storeSlug: string;
+          storeName: string;
+          matchedProductTitle: string;
+          packSize?: string;
+          matchTier: 'exact' | 'equivalent' | 'similar';
+          standardPrice: number | null;
+          loyaltyPrice?: number | null;
+          loyaltyScheme?: string | null;
+          unitPriceValue?: number | null;
+          unitPriceLabel?: string | null;
+          unitBase?: 'kg' | 'L' | 'item' | null;
+          currency: string;
+          inStock: boolean;
+          source: 'Trolley.co.uk' | 'Open Prices' | 'Open Food Facts' | 'Lidl UK';
+          checkedDate?: string;
+          storeUrl?: string;
+        };
 
-          let bestLidlMatch: {
-            title: string;
-            price: number | null;
-            url: string;
-            score: number;
-            exactEligible: boolean;
-          } | null = null;
+        const offersMap = new Map<string, OfferEntry>();
 
-          while ((gm = gridRegex.exec(html)) !== null && count < 24) {
-            count++;
-            let parsed: {
-              fullTitle?: string;
-              title?: string;
-              canonicalUrl?: string;
-              canonicalPath?: string;
-              price?: { price?: number; currencyCode?: string };
-              keyfacts?: { analyticsCategory?: string; wonCategoryPrimary?: string };
-            } | null = null;
-            try {
-              parsed = JSON.parse(decodeHtmlEntities(gm[1]));
-            } catch {
-              continue;
-            }
-            if (!parsed) continue;
-            const lidlTitle = decodeHtmlEntities(parsed.fullTitle || parsed.title || '');
-            if (!lidlTitle) continue;
-            const lidlCategory = `${parsed.keyfacts?.analyticsCategory || ''} ${
-              parsed.keyfacts?.wonCategoryPrimary || ''
-            }`.trim();
+        const addOffer = (offer: OfferEntry) => {
+          const key = `${offer.storeSlug}:${offer.matchTier}`;
+          const existing = offersMap.get(key);
+          if (!existing) {
+            offersMap.set(key, offer);
+            return;
+          }
+          if (existing.standardPrice === null && offer.standardPrice !== null) {
+            offersMap.set(key, offer);
+          }
+        };
 
-            if (isFoodQuery) {
-              if (lidlCategory && !lidlCategory.toLowerCase().includes('food')) {
-                continue;
-              }
-              if (containsForbiddenNonFoodTerm(lidlTitle, displayProductName)) {
-                continue;
-              }
-            }
+        const openPricesPromise = barcode
+          ? fetchJsonWithTimeout(
+              `https://prices.openfoodfacts.org/api/v1/prices?product_code=${encodeURIComponent(
+                barcode
+              )}&currency=GBP&size=30`,
+              6000
+            ).catch(() => null)
+          : Promise.resolve(null);
 
-            const titleTokens = new Set(tokenizeMatchWords(lidlTitle));
-            const hits = coreTokens.filter((t) => titleTokens.has(t)).length;
-            const coverage = coreTokens.length > 0 ? hits / coreTokens.length : 0;
-            if (hits === 0 || (coreTokens.length >= 2 && hits < 2 && coverage < 0.65)) {
-              continue;
-            }
-
-            const priceVal =
-              typeof parsed.price?.price === 'number' && parsed.price.price > 0
-                ? Number(parsed.price.price.toFixed(2))
-                : null;
-            const itemHref = parsed.canonicalUrl || parsed.canonicalPath || '';
-            const fullUrl = itemHref
-              ? itemHref.startsWith('http')
-                ? itemHref
-                : `https://www.lidl.co.uk${itemHref}`
-              : lidlUrl;
-
+        const lidlDirectPromise = (async () => {
+          if (exclusiveMarket && exclusiveMarket.slug !== 'lidl') return;
+          const queryTerm = cleanNameOnly || displayProductName;
+          if (!queryTerm || queryTerm.length < 2) return;
+          try {
+            const lidlUrl = `https://www.lidl.co.uk/q/search?q=${encodeURIComponent(queryTerm)}`;
+            const html = await fetchTrolleyHtml(lidlUrl, 5000);
+            const gridItems = parseLidlSearchGridItems(html, 24);
+            const coreTokens = tokenizeMatchWords(cleanNameOnly || displayProductName);
             const nonLidlBrandTokens = tokenizeMatchWords(
               productBrands
                 .split(',')
                 .filter((b) => !matchSupermarket(b))
                 .join(' ')
             );
-            const brandPresent =
-              nonLidlBrandTokens.length === 0 ||
-              nonLidlBrandTokens.some((bt) => titleTokens.has(bt));
 
-            const isDirectLidlMatch =
-              isLidlDirectUrl &&
-              fullUrl.replace(/\/$/, '').toLowerCase() ===
-                directProductUrl.replace(/\/$/, '').toLowerCase();
+            let bestLidlMatch: {
+              title: string;
+              price: number | null;
+              url: string;
+              score: number;
+              exactEligible: boolean;
+            } | null = null;
 
-            const exactEligible =
-              isDirectLidlMatch ||
-              ((exclusiveMarket?.slug === 'lidl' || brandPresent) &&
-                coverage >= 0.7 &&
-                hits >= Math.min(2, coreTokens.length));
-            const score =
-              (isDirectLidlMatch ? 200 : 0) +
-              hits * 15 +
-              coverage * 25 +
-              (brandPresent ? 15 : 0);
+            for (const item of gridItems) {
+              if (isFoodQuery) {
+                if (item.category && !item.category.toLowerCase().includes('food')) continue;
+                if (containsForbiddenNonFoodTerm(item.title, displayProductName)) continue;
+              }
 
-            if (!bestLidlMatch || score > bestLidlMatch.score) {
-              bestLidlMatch = {
-                title: lidlTitle.replace(/^-\s*/, ''),
-                price: priceVal,
-                url: fullUrl,
-                score,
-                exactEligible,
-              };
-            }
-          }
+              const titleTokens = new Set(tokenizeMatchWords(item.title));
+              const hits = coreTokens.filter((t) => titleTokens.has(t)).length;
+              const coverage = coreTokens.length > 0 ? hits / coreTokens.length : 0;
+              if (hits === 0 || (coreTokens.length >= 2 && hits < 2 && coverage < 0.65)) {
+                continue;
+              }
 
-          if (bestLidlMatch) {
-            const unit = computeUnitPrice(
-              bestLidlMatch.price,
-              bestLidlMatch.title,
-              productQuantity
-            );
-            addOffer({
-              storeSlug: 'lidl',
-              storeName: 'Lidl',
-              matchedProductTitle: bestLidlMatch.title,
-              packSize: productQuantity || undefined,
-              matchTier: bestLidlMatch.exactEligible ? 'exact' : 'equivalent',
-              standardPrice: bestLidlMatch.price,
-              loyaltyPrice: null,
-              loyaltyScheme: null,
-              unitPriceValue: unit.unitPriceValue,
-              unitPriceLabel: unit.unitPriceLabel,
-              unitBase: unit.unitBase,
-              currency: '£',
-              inStock: true,
-              source: 'Lidl UK',
-              storeUrl: bestLidlMatch.url,
-            });
-          }
-        } catch {
-          // Lidl lookup failed; continue gracefully
-        }
-      })();
+              const fullUrl = item.url || lidlUrl;
+              const brandPresent =
+                nonLidlBrandTokens.length === 0 ||
+                nonLidlBrandTokens.some((bt) => titleTokens.has(bt));
 
-      const trolleyPromise = (async () => {
-        try {
-          const nonStoreBrand = productBrands
-            .split(',')
-            .map((b) => b.trim())
-            .filter((b) => b && !matchSupermarket(b))
-            .join(' ');
-          const cleanNameNoBrand = nonStoreBrand
-            ? cleanNameOnly
-                .replace(
-                  new RegExp(`\\b${nonStoreBrand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi'),
-                  ''
-                )
-                .replace(/\s+/g, ' ')
-                .trim()
-            : cleanNameOnly;
+              const isDirectLidlMatch =
+                isLidlDirectUrl &&
+                fullUrl.replace(/\/$/, '').toLowerCase() ===
+                  directProductUrl.replace(/\/$/, '').toLowerCase();
 
-          const searchTerms = Array.from(
-            new Set(
-              [
-                exclusiveMarket && (cleanNameNoBrand || cleanNameOnly)
-                  ? `${exclusiveMarket.name} ${cleanNameNoBrand || cleanNameOnly}`
-                  : '',
-                nonStoreBrand && cleanNameNoBrand
-                  ? `${nonStoreBrand} ${cleanNameNoBrand}`
-                  : '',
-                searchQueryLabel,
-                cleanNameOnly,
-              ].filter((s) => s.length >= 2)
-            )
-          );
+              const exactEligible =
+                isDirectLidlMatch ||
+                ((exclusiveMarket?.slug === 'lidl' || brandPresent) &&
+                  coverage >= 0.7 &&
+                  hits >= Math.min(2, coreTokens.length));
+              const score =
+                (isDirectLidlMatch ? 200 : 0) +
+                hits * 15 +
+                coverage * 25 +
+                (brandPresent ? 15 : 0);
 
-          let bestCard: TrolleyCard | null = null;
-          let bestPageHtml: string | null = null;
-          let fallbackCards: TrolleyCard[] = [];
-
-          if (isTrolleyDirectUrl) {
-            try {
-              const pHtml = await fetchTrolleyHtml(directProductUrl);
-              const pageTitleRaw = decodeHtmlEntities(
-                pHtml.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || ''
-              );
-              const titleClean = pageTitleRaw.split('|')[0]?.trim() || displayProductName;
-              const pathname = new URL(directProductUrl).pathname;
-              bestCard = {
-                href: pathname,
-                brand: productBrands.split(',')[0]?.trim() || '',
-                desc: titleClean,
-                size: productQuantity,
-                score: 100,
-                brandMatched: true,
-                nameHits: 1,
-                nameCoverage: 1,
-                requiresStoreTableCheck: false,
-              };
-              bestPageHtml = pHtml;
-            } catch {
-              // Fall back to search if direct page fetch fails
-            }
-          }
-
-          if (!bestCard) {
-            for (const term of searchTerms) {
-              const searchHtml = await fetchTrolleyHtml(
-                `https://www.trolley.co.uk/search/?from=search&q=${encodeURIComponent(term)}`
-              );
-              const cards = parseTrolleySearchCards(
-                searchHtml,
-                productBrands,
-                displayProductName,
-                productQuantity,
-                isFoodQuery,
-                exclusiveMarket?.slug || null
-              );
-              if (cards.length > 0) {
-                fallbackCards = cards;
-                for (const candidate of cards.slice(0, 3)) {
-                  if (!candidate.brandMatched || candidate.score < 22) continue;
-                  const minRequiredHits =
-                    tokenizeMatchWords(cleanNameOnly || displayProductName).length >= 2 ? 2 : 1;
-                  if (candidate.nameHits < minRequiredHits && candidate.nameCoverage < 0.75) {
-                    continue;
-                  }
-
-                  // Fetch candidate page to inspect stores & verify title/non-food safety
-                  const candidateUrl = `https://www.trolley.co.uk${candidate.href}`;
-                  const pHtml = await fetchTrolleyHtml(candidateUrl);
-                  const pageTitleMatch = pHtml.match(/<title>([\s\S]*?)<\/title>/i);
-                  const pageTitle = decodeHtmlEntities(pageTitleMatch?.[1] || '');
-                  if (isFoodQuery && containsForbiddenNonFoodTerm(pageTitle, displayProductName)) {
-                    continue;
-                  }
-
-                  if (candidate.requiresStoreTableCheck && exclusiveMarket) {
-                    const hasExclusiveStoreInTable = pHtml
-                      .toLowerCase()
-                      .includes(`title="${exclusiveMarket.name.toLowerCase()}"`);
-                    if (!hasExclusiveStoreInTable) {
-                      continue;
-                    }
-                  }
-
-                  bestCard = candidate;
-                  bestPageHtml = pHtml;
-                  break;
-                }
-                if (bestCard) break;
+              if (!bestLidlMatch || score > bestLidlMatch.score) {
+                bestLidlMatch = {
+                  title: item.title,
+                  price: item.price,
+                  url: fullUrl,
+                  score,
+                  exactEligible,
+                };
               }
             }
-          }
 
-          if (bestCard && bestPageHtml) {
-            const productUrl = `https://www.trolley.co.uk${bestCard.href}`;
-            const pHtml = bestPageHtml;
-            const pagePackSizeMatch = pHtml.match(
-              /<div class="_size">[\s\S]*?<div[^>]*>([\s\S]*?)<\/div>/
-            );
-            const pagePackSize =
-              decodeHtmlEntities(pagePackSizeMatch?.[1] || '') ||
-              bestCard.size ||
-              productQuantity;
-
-            const fullTitle = [bestCard.brand, bestCard.desc]
-              .filter(Boolean)
-              .join(' ')
-              .trim();
-
-            const ctStart = pHtml.indexOf('class="comparison-table"');
-            if (ctStart >= 0) {
-              const ctEndMarker = pHtml.indexOf('<h2>Supermarket Alternatives</h2>', ctStart);
-              const ctSlice = pHtml.slice(
-                ctStart,
-                ctEndMarker > ctStart ? ctEndMarker : ctStart + 15000
+            if (bestLidlMatch) {
+              const unit = computeUnitPrice(
+                bestLidlMatch.price,
+                bestLidlMatch.title,
+                productQuantity
               );
-              const rowMatches = ctSlice.split('<div class="_item">').slice(1);
-              for (const row of rowMatches) {
-                const storeTitleMatch =
-                  row.match(/class="store-logo[^"]*"[^>]*title="([^"]+)"/i) ||
-                  row.match(/<title>([^<]+)<\/title>/i);
-                const rawStoreName = decodeHtmlEntities(storeTitleMatch?.[1] || '');
-                const market = matchSupermarket(rawStoreName);
+              addOffer({
+                storeSlug: 'lidl',
+                storeName: 'Lidl',
+                matchedProductTitle: bestLidlMatch.title,
+                packSize: productQuantity || undefined,
+                matchTier: bestLidlMatch.exactEligible ? 'exact' : 'equivalent',
+                standardPrice: bestLidlMatch.price,
+                loyaltyPrice: null,
+                loyaltyScheme: null,
+                unitPriceValue: unit.unitPriceValue,
+                unitPriceLabel: unit.unitPriceLabel,
+                unitBase: unit.unitBase,
+                currency: '£',
+                inStock: true,
+                source: 'Lidl UK',
+                storeUrl: bestLidlMatch.url,
+              });
+            }
+          } catch {
+            // Lidl lookup failed; continue gracefully
+          }
+        })();
+
+        const trolleyPromise = (async () => {
+          try {
+            const nonStoreBrand = productBrands
+              .split(',')
+              .map((b) => b.trim())
+              .filter((b) => b && !matchSupermarket(b))
+              .join(' ');
+            const cleanNameNoBrand = nonStoreBrand
+              ? cleanNameOnly
+                  .replace(
+                    new RegExp(`\\b${nonStoreBrand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi'),
+                    ''
+                  )
+                  .replace(/\s+/g, ' ')
+                  .trim()
+              : cleanNameOnly;
+
+            const searchTerms = Array.from(
+              new Set(
+                [
+                  exclusiveMarket && (cleanNameNoBrand || cleanNameOnly)
+                    ? `${exclusiveMarket.name} ${cleanNameNoBrand || cleanNameOnly}`
+                    : '',
+                  nonStoreBrand && cleanNameNoBrand
+                    ? `${nonStoreBrand} ${cleanNameNoBrand}`
+                    : '',
+                  searchQueryLabel,
+                  cleanNameOnly,
+                ].filter((s) => s.length >= 2)
+              )
+            );
+
+            let bestCard: TrolleyCard | null = null;
+            let bestPageHtml: string | null = null;
+            let fallbackCards: TrolleyCard[] = [];
+
+            if (isTrolleyDirectUrl) {
+              try {
+                const pHtml = await fetchTrolleyHtml(directProductUrl);
+                const pageTitleRaw = decodeHtmlEntities(
+                  pHtml.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || ''
+                );
+                const titleClean = pageTitleRaw.split('|')[0]?.trim() || displayProductName;
+                const pathname = new URL(directProductUrl).pathname;
+                bestCard = {
+                  href: pathname,
+                  brand: productBrands.split(',')[0]?.trim() || '',
+                  desc: titleClean,
+                  size: productQuantity,
+                  score: 100,
+                  brandMatched: true,
+                  nameHits: 1,
+                  nameCoverage: 1,
+                  requiresStoreTableCheck: false,
+                };
+                bestPageHtml = pHtml;
+              } catch {
+                // Fall back to search if direct page fetch fails
+              }
+            }
+
+            if (!bestCard) {
+              for (const term of searchTerms) {
+                const searchHtml = await fetchTrolleyHtml(
+                  `https://www.trolley.co.uk/search/?from=search&q=${encodeURIComponent(term)}`
+                );
+                const cards = parseTrolleySearchCards(
+                  searchHtml,
+                  productBrands,
+                  displayProductName,
+                  productQuantity,
+                  isFoodQuery,
+                  exclusiveMarket?.slug || null
+                );
+                if (cards.length > 0) {
+                  fallbackCards = cards;
+                  for (const candidate of cards.slice(0, 3)) {
+                    if (!candidate.brandMatched || candidate.score < 22) continue;
+                    const minRequiredHits =
+                      tokenizeMatchWords(cleanNameOnly || displayProductName).length >= 2 ? 2 : 1;
+                    if (candidate.nameHits < minRequiredHits && candidate.nameCoverage < 0.75) {
+                      continue;
+                    }
+
+                    const candidateUrl = `https://www.trolley.co.uk${candidate.href}`;
+                    const pHtml = await fetchTrolleyHtml(candidateUrl);
+                    const pageTitleMatch = pHtml.match(/<title>([\s\S]*?)<\/title>/i);
+                    const pageTitle = decodeHtmlEntities(pageTitleMatch?.[1] || '');
+                    if (isFoodQuery && containsForbiddenNonFoodTerm(pageTitle, displayProductName)) {
+                      continue;
+                    }
+
+                    if (candidate.requiresStoreTableCheck && exclusiveMarket) {
+                      const hasExclusiveStoreInTable = pHtml
+                        .toLowerCase()
+                        .includes(`title="${exclusiveMarket.name.toLowerCase()}"`);
+                      if (!hasExclusiveStoreInTable) {
+                        continue;
+                      }
+                    }
+
+                    bestCard = candidate;
+                    bestPageHtml = pHtml;
+                    break;
+                  }
+                  if (bestCard) break;
+                }
+              }
+            }
+
+            if (bestCard && bestPageHtml) {
+              const productUrl = `https://www.trolley.co.uk${bestCard.href}`;
+              const pHtml = bestPageHtml;
+              const pagePackSizeMatch = pHtml.match(
+                /<div class="_size">[\s\S]*?<div[^>]*>([\s\S]*?)<\/div>/
+              );
+              const pagePackSize =
+                decodeHtmlEntities(pagePackSizeMatch?.[1] || '') ||
+                bestCard.size ||
+                productQuantity;
+
+              const fullTitle = [bestCard.brand, bestCard.desc]
+                .filter(Boolean)
+                .join(' ')
+                .trim();
+
+              for (const row of parseTrolleyComparisonRows(pHtml, 'Offer Price')) {
+                const market = matchSupermarket(row.rawStoreName);
                 const storeSlug =
                   market?.slug ||
-                  rawStoreName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-                const storeName = market?.name || rawStoreName;
+                  row.rawStoreName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+                const storeName = market?.name || row.rawStoreName;
                 if (!storeName) continue;
 
-                // Enforce exclusive retailer ownership: never promote rival supermarket rows as Exact for own-brand exclusives
                 const rowMatchTier: 'exact' | 'equivalent' =
                   exclusiveMarket && storeSlug !== exclusiveMarket.slug
                     ? 'equivalent'
                     : 'exact';
 
-                const priceBlockMatch =
-                  row.match(/<div class="_price">([\s\S]*?)<\/div>\s*<\/div>/i) ||
-                  row.match(/<b>([\s\S]*?)<\/b>/i);
-                const priceHtml = priceBlockMatch?.[1] || row;
-
-                const delMatch =
-                  priceHtml.match(/<del>[\s\S]*?&pound;\s*(\d+(?:\.\d{2})?)/i) ||
-                  priceHtml.match(/<del>[\s\S]*?£\s*(\d+(?:\.\d{2})?)/i);
-                const allPrices = [
-                  ...priceHtml
-                    .replace(/<del>[\s\S]*?<\/del>/gi, '')
-                    .matchAll(/(?:&pound;|£)\s*(\d+(?:\.\d{2})?)/gi),
-                ].map((pm) => parseFloat(pm[1]));
-
-                const currentPrice = allPrices[0] ?? null;
-                const oldPrice = delMatch ? parseFloat(delMatch[1]) : null;
-                const standardPrice =
-                  oldPrice && currentPrice && oldPrice > currentPrice
-                    ? Number(oldPrice.toFixed(2))
-                    : currentPrice !== null
-                      ? Number(currentPrice.toFixed(2))
-                      : null;
-                const loyaltyPrice =
-                  oldPrice && currentPrice && oldPrice > currentPrice
-                    ? Number(currentPrice.toFixed(2))
-                    : null;
-
-                let loyaltyScheme: string | null = null;
-                if (loyaltyPrice !== null) {
-                  const rowLower = row.toLowerCase();
-                  if (rowLower.includes('clubcard')) loyaltyScheme = 'Clubcard';
-                  else if (rowLower.includes('nectar')) loyaltyScheme = 'Nectar';
-                  else if (rowLower.includes('more')) loyaltyScheme = 'More Card';
-                  else if (rowLower.includes('member')) loyaltyScheme = 'Member Price';
-                  else loyaltyScheme = 'Offer Price';
-                }
-
-                const effectivePrice = loyaltyPrice ?? standardPrice;
+                const effectivePrice = row.loyaltyPrice ?? row.standardPrice;
                 const unit = computeUnitPrice(
                   effectivePrice,
                   pagePackSize,
                   productQuantity
                 );
-
-                const visitMatch = row.match(/href="(https:\/\/redirect\.trolley\.co\.uk\/[^"]+)"/i);
 
                 addOffer({
                   storeSlug,
@@ -2498,62 +2492,38 @@ async function startServer() {
                   matchedProductTitle: fullTitle || displayProductName,
                   packSize: pagePackSize || undefined,
                   matchTier: rowMatchTier,
-                  standardPrice,
-                  loyaltyPrice,
-                  loyaltyScheme,
+                  standardPrice: row.standardPrice,
+                  loyaltyPrice: row.loyaltyPrice,
+                  loyaltyScheme: row.loyaltyScheme,
                   unitPriceValue: unit.unitPriceValue,
                   unitPriceLabel: unit.unitPriceLabel,
                   unitBase: unit.unitBase,
                   currency: '£',
                   inStock: true,
                   source: 'Trolley.co.uk',
-                  storeUrl: visitMatch?.[1] || productUrl,
+                  storeUrl: row.visitUrl || productUrl,
                 });
               }
-            }
 
-            // Parse Supermarket Alternatives (Equivalent / Similar)
-            const altIdx = pHtml.indexOf('store-alternatives');
-            if (altIdx >= 0) {
-              const altSlice = pHtml.slice(altIdx, altIdx + 12000);
-              const altRegex =
-                /<a [^>]*href="(\/product\/[^"]+)"[^>]*class="size-item"[^>]*>([\s\S]*?)<\/a>/g;
-              let am: RegExpExecArray | null;
-              let altCount = 0;
-              while ((am = altRegex.exec(altSlice)) !== null && altCount < 10) {
-                const altHref = `https://www.trolley.co.uk${am[1]}`;
-                const altInner = am[2];
-                const altStoreMatch =
-                  altInner.match(/class="store-logo[^"]*"[^>]*title="([^"]+)"/i) ||
-                  altInner.match(/<title>([^<]+)<\/title>/i);
-                const rawAltStore = decodeHtmlEntities(altStoreMatch?.[1] || '');
-                const market = matchSupermarket(rawAltStore);
+              const nameTokens = tokenizeMatchWords(displayProductName);
+              for (const alt of parseTrolleyAlternativeElements(pHtml, 10)) {
+                const market = matchSupermarket(alt.rawStoreName);
                 const storeSlug =
                   market?.slug ||
-                  rawAltStore.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-                const storeName = market?.name || rawAltStore;
+                  alt.rawStoreName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+                const storeName = market?.name || alt.rawStoreName;
                 if (!storeName) continue;
 
-                const divs = [...altInner.matchAll(/<div[^>]*>([\s\S]*?)<\/div>/g)].map((d) =>
-                  decodeHtmlEntities(d[1])
-                );
-                const altTitle = divs.find((t) => t && !t.startsWith('£')) || 'Alternative';
+                const altTitle = alt.altTitle || 'Alternative';
                 if (isFoodQuery && containsForbiddenNonFoodTerm(altTitle, displayProductName)) {
                   continue;
                 }
 
-                const priceHit = altInner.match(/(?:&pound;|£)\s*(\d+(?:\.\d{2})?)/i);
-                const altPrice = priceHit ? Number(parseFloat(priceHit[1]).toFixed(2)) : null;
-
-                const altSizeMatch = altTitle.match(/(\d+(?:\.\d+)?\s*(?:kg|g|ml|cl|l))\b/i);
-                const altSize = altSizeMatch?.[1] || '';
-                const unit = computeUnitPrice(altPrice, altSize || altTitle);
-
                 const altTokens = tokenizeMatchWords(altTitle);
-                const nameTokens = tokenizeMatchWords(displayProductName);
                 const overlap = nameTokens.filter((nt) => altTokens.includes(nt)).length;
                 if (overlap === 0) continue;
 
+                const unit = computeUnitPrice(alt.altPrice, alt.altSize || altTitle);
                 const matchTier: 'equivalent' | 'similar' =
                   overlap >= Math.max(1, Math.floor(nameTokens.length / 2))
                     ? 'equivalent'
@@ -2563,9 +2533,9 @@ async function startServer() {
                   storeSlug,
                   storeName,
                   matchedProductTitle: altTitle,
-                  packSize: altSize || undefined,
+                  packSize: alt.altSize || undefined,
                   matchTier,
-                  standardPrice: altPrice,
+                  standardPrice: alt.altPrice,
                   loyaltyPrice: null,
                   loyaltyScheme: null,
                   unitPriceValue: unit.unitPriceValue,
@@ -2574,156 +2544,154 @@ async function startServer() {
                   currency: '£',
                   inStock: true,
                   source: 'Trolley.co.uk',
-                  storeUrl: altHref,
+                  storeUrl: alt.altHref,
                 });
-                altCount++;
+              }
+            } else if (fallbackCards.length > 0) {
+              for (const card of fallbackCards.slice(0, 4)) {
+                if (card.score < 16) continue;
+                const cardMarket = matchSubBrandToMarket(card.brand);
+                if (!cardMarket) continue;
+                const altUrl = `https://www.trolley.co.uk${card.href}`;
+                addOffer({
+                  storeSlug: cardMarket.slug,
+                  storeName: cardMarket.name,
+                  matchedProductTitle: `${card.brand} ${card.desc}`.trim(),
+                  packSize: card.size || undefined,
+                  matchTier: card.nameCoverage >= 0.7 ? 'equivalent' : 'similar',
+                  standardPrice: null,
+                  loyaltyPrice: null,
+                  loyaltyScheme: null,
+                  unitPriceValue: null,
+                  unitPriceLabel: null,
+                  unitBase: null,
+                  currency: '£',
+                  inStock: true,
+                  source: 'Trolley.co.uk',
+                  storeUrl: altUrl,
+                });
               }
             }
-          } else if (fallbackCards.length > 0) {
-            // Surface validated search cards strictly as Equivalent / Similar Alternatives (never Exact!)
-            for (const card of fallbackCards.slice(0, 4)) {
-              if (card.score < 16) continue;
-              const cardMarket = matchSubBrandToMarket(card.brand);
-              if (!cardMarket) continue;
-              const altUrl = `https://www.trolley.co.uk${card.href}`;
+          } catch (err) {
+            console.warn(
+              'Trolley price lookup error:',
+              err instanceof Error ? err.message : err
+            );
+          }
+        })();
+
+        const [openPricesRaw] = await Promise.all([
+          openPricesPromise,
+          trolleyPromise,
+          lidlDirectPromise,
+        ]);
+
+        if (openPricesRaw && typeof openPricesRaw === 'object') {
+          const items = (
+            openPricesRaw as {
+              items?: Array<{
+                price?: number;
+                currency?: string;
+                date?: string;
+                location?: { osm_name?: string; osm_address_country_code?: string };
+              }>;
+            }
+          ).items;
+          if (Array.isArray(items)) {
+            for (const item of items) {
+              if (item.currency !== 'GBP' || typeof item.price !== 'number' || item.price <= 0) {
+                continue;
+              }
+              const storeLabel = item.location?.osm_name || '';
+              const market = matchSupermarket(storeLabel);
+              if (!market) continue;
+              if (exclusiveMarket && market.slug !== exclusiveMarket.slug) continue;
+              const existingKey = `${market.slug}:exact`;
+              if (offersMap.has(existingKey)) continue;
+
+              const unit = computeUnitPrice(item.price, productQuantity, productQuantity);
               addOffer({
-                storeSlug: cardMarket.slug,
-                storeName: cardMarket.name,
-                matchedProductTitle: `${card.brand} ${card.desc}`.trim(),
-                packSize: card.size || undefined,
-                matchTier: card.nameCoverage >= 0.7 ? 'equivalent' : 'similar',
-                standardPrice: null,
+                storeSlug: market.slug,
+                storeName: market.name,
+                matchedProductTitle: displayProductName,
+                packSize: productQuantity || undefined,
+                matchTier: 'exact',
+                standardPrice: Number(item.price.toFixed(2)),
                 loyaltyPrice: null,
                 loyaltyScheme: null,
-                unitPriceValue: null,
-                unitPriceLabel: null,
-                unitBase: null,
+                unitPriceValue: unit.unitPriceValue,
+                unitPriceLabel: unit.unitPriceLabel,
+                unitBase: unit.unitBase,
                 currency: '£',
                 inStock: true,
-                source: 'Trolley.co.uk',
-                storeUrl: altUrl,
+                source: 'Open Prices',
+                checkedDate: item.date || undefined,
+                storeUrl: market.searchUrl(searchQueryLabel),
               });
             }
           }
-        } catch (err) {
-          console.warn(
-            'Trolley price lookup error:',
-            err instanceof Error ? err.message : err
-          );
         }
-      })();
 
-      const [openPricesRaw] = await Promise.all([
-        openPricesPromise,
-        trolleyPromise,
-        lidlDirectPromise,
-      ]);
-
-      // Process Open Prices GBP items (strict barcode match => exact tier)
-      if (openPricesRaw && typeof openPricesRaw === 'object') {
-        const items = (
-          openPricesRaw as {
-            items?: Array<{
-              price?: number;
-              currency?: string;
-              date?: string;
-              location?: { osm_name?: string; osm_address_country_code?: string };
-            }>;
-          }
-        ).items;
-        if (Array.isArray(items)) {
-          for (const item of items) {
-            if (item.currency !== 'GBP' || typeof item.price !== 'number' || item.price <= 0) {
-              continue;
-            }
-            const storeLabel = item.location?.osm_name || '';
-            const market = matchSupermarket(storeLabel);
-            if (!market) continue;
-            if (exclusiveMarket && market.slug !== exclusiveMarket.slug) continue;
-            const existingKey = `${market.slug}:exact`;
-            if (offersMap.has(existingKey)) continue;
-
-            const unit = computeUnitPrice(item.price, productQuantity, productQuantity);
-            addOffer({
-              storeSlug: market.slug,
-              storeName: market.name,
-              matchedProductTitle: displayProductName,
-              packSize: productQuantity || undefined,
-              matchTier: 'exact',
-              standardPrice: Number(item.price.toFixed(2)),
-              loyaltyPrice: null,
-              loyaltyScheme: null,
-              unitPriceValue: unit.unitPriceValue,
-              unitPriceLabel: unit.unitPriceLabel,
-              unitBase: unit.unitBase,
-              currency: '£',
-              inStock: true,
-              source: 'Open Prices',
-              checkedDate: item.date || undefined,
-              storeUrl: market.searchUrl(searchQueryLabel),
-            });
-          }
+        for (const market of knownRetailerHints) {
+          if (offersMap.has(`${market.slug}:exact`)) continue;
+          addOffer({
+            storeSlug: market.slug,
+            storeName: market.name,
+            matchedProductTitle: displayProductName,
+            packSize: productQuantity || undefined,
+            matchTier: 'exact',
+            standardPrice: null,
+            loyaltyPrice: null,
+            loyaltyScheme: null,
+            unitPriceValue: null,
+            unitPriceLabel: null,
+            unitBase: null,
+            currency: '£',
+            inStock: true,
+            source: 'Open Food Facts',
+            storeUrl: market.searchUrl(searchQueryLabel),
+          });
         }
-      }
 
-      // Guarantee verified UK retailer / own-brand stockist rows (e.g. Aldi / Lidl exclusives) appear as Stocked + search link when no online price is listed
-      for (const market of knownRetailerHints) {
-        if (offersMap.has(`${market.slug}:exact`)) continue;
-        addOffer({
-          storeSlug: market.slug,
-          storeName: market.name,
-          matchedProductTitle: displayProductName,
-          packSize: productQuantity || undefined,
-          matchTier: 'exact',
-          standardPrice: null,
-          loyaltyPrice: null,
-          loyaltyScheme: null,
-          unitPriceValue: null,
-          unitPriceLabel: null,
-          unitBase: null,
-          currency: '£',
-          inStock: true,
-          source: 'Open Food Facts',
-          storeUrl: market.searchUrl(searchQueryLabel),
+        const tierRank: Record<'exact' | 'equivalent' | 'similar', number> = {
+          exact: 0,
+          equivalent: 1,
+          similar: 2,
+        };
+
+        const offers = Array.from(offersMap.values()).sort((a, b) => {
+          if (tierRank[a.matchTier] !== tierRank[b.matchTier]) {
+            return tierRank[a.matchTier] - tierRank[b.matchTier];
+          }
+          const aPriced = a.standardPrice !== null || (a.loyaltyPrice ?? null) !== null;
+          const bPriced = b.standardPrice !== null || (b.loyaltyPrice ?? null) !== null;
+          if (aPriced !== bPriced) return aPriced ? -1 : 1;
+
+          const aUnit = a.unitPriceValue ?? Number.POSITIVE_INFINITY;
+          const bUnit = b.unitPriceValue ?? Number.POSITIVE_INFINITY;
+          if (a.unitBase && a.unitBase === b.unitBase && aUnit !== bUnit) {
+            return aUnit - bUnit;
+          }
+          const aEff = (a.loyaltyPrice ?? a.standardPrice) ?? Number.POSITIVE_INFINITY;
+          const bEff = (b.loyaltyPrice ?? b.standardPrice) ?? Number.POSITIVE_INFINITY;
+          return aEff - bEff;
         });
-      }
 
-      const tierRank: Record<'exact' | 'equivalent' | 'similar', number> = {
-        exact: 0,
-        equivalent: 1,
-        similar: 2,
-      };
+        const payload = {
+          barcode,
+          productName: displayProductName,
+          brand: productBrands || undefined,
+          quantity: productQuantity || undefined,
+          checkedAt: new Date().toISOString(),
+          offers,
+        };
 
-      const offers = Array.from(offersMap.values()).sort((a, b) => {
-        if (tierRank[a.matchTier] !== tierRank[b.matchTier]) {
-          return tierRank[a.matchTier] - tierRank[b.matchTier];
-        }
-        const aPriced = a.standardPrice !== null || (a.loyaltyPrice ?? null) !== null;
-        const bPriced = b.standardPrice !== null || (b.loyaltyPrice ?? null) !== null;
-        if (aPriced !== bPriced) return aPriced ? -1 : 1;
+        setBoundedCache(productPriceCache, cacheKey, {
+          expiresAt: Date.now() + PRICE_CACHE_TTL_MS,
+          data: payload,
+        });
 
-        const aUnit = a.unitPriceValue ?? Number.POSITIVE_INFINITY;
-        const bUnit = b.unitPriceValue ?? Number.POSITIVE_INFINITY;
-        if (a.unitBase && a.unitBase === b.unitBase && aUnit !== bUnit) {
-          return aUnit - bUnit;
-        }
-        const aEff = (a.loyaltyPrice ?? a.standardPrice) ?? Number.POSITIVE_INFINITY;
-        const bEff = (b.loyaltyPrice ?? b.standardPrice) ?? Number.POSITIVE_INFINITY;
-        return aEff - bEff;
-      });
-
-      const responsePayload = {
-        barcode,
-        productName: displayProductName,
-        brand: productBrands || undefined,
-        quantity: productQuantity || undefined,
-        checkedAt: new Date().toISOString(),
-        offers,
-      };
-
-      setBoundedCache(priceComparisonCache, cacheKey, {
-        expiresAt: Date.now() + PRICE_CACHE_TTL_MS,
-        data: responsePayload,
+        return payload;
       });
 
       res.json(responsePayload);
@@ -2808,6 +2776,20 @@ STRICT RULES:
   // GEMINI AI: ALLERGY-SAFE UK RECIPE FINDER WITH SIDE-BY-SIDE VEG/VEGAN SWAPS
   // ============================================================================
   app.post('/api/recipes/find', async (req, res) => {
+    const rawDishQuery =
+      typeof req.body?.dishQuery === 'string' ? req.body.dishQuery.trim().slice(0, 120) : '';
+    const isNonFoodDish =
+      rawDishQuery.length > 0 &&
+      !/\b(coffee|espresso|nespresso|tassimo|dolce\s?gusto)\b/i.test(rawDishQuery) &&
+      NON_FOOD_RECIPE_BLOCK_PATTERN.test(rawDishQuery);
+
+    if (isNonFoodDish) {
+      res.status(400).json({
+        error: 'Recipes can only be generated for food and drink dishes.',
+      });
+      return;
+    }
+
     const rawIngredients: unknown[] = Array.isArray(req.body?.ingredients) ? req.body.ingredients : [];
     const cleanedInputs: string[] = rawIngredients
       .filter((item: unknown): item is string => typeof item === 'string')
@@ -2820,12 +2802,12 @@ STRICT RULES:
       return !NON_FOOD_RECIPE_BLOCK_PATTERN.test(item);
     });
 
-    if (ingredients.length === 0) {
+    if (rawDishQuery.length < 2 && ingredients.length === 0) {
       res.status(400).json({
         error:
           cleanedInputs.length > 0
             ? 'Recipes can only be generated from food and drink ingredients.'
-            : 'Please add or pick at least one ingredient first.',
+            : 'Enter what you want to cook or pick at least one ingredient.',
       });
       return;
     }
@@ -2895,10 +2877,24 @@ STRICT RULES:
         ? 'The user profile preference is VEGETARIAN / meat-free, so make the primary recipes completely meat-free and vegetarian.'
         : 'The user profile allows standard recipes, and MUST provide a clear Vegetarian alternative only for meat, poultry, fish, seafood, gelatine, or animal-stock ingredients.';
 
+    const dishPromptSection = rawDishQuery
+      ? `TARGET DISH REQUEST:\nThe user specifically wants to cook: "${rawDishQuery}".\nReturn 3 to 4 distinct, practical UK variations of "${rawDishQuery}" (for example: classic traditional, quick midweek/air-fryer or flavour twist) that strictly avoid all excluded allergens below.${
+          ingredients.length > 0
+            ? ' Incorporate the user ingredients listed below where helpful.'
+            : ' Provide complete ingredient lists and clear step-by-step timings.'
+        }`
+      : 'Use the selected ingredients below (plus basic storecupboard staples like oil, salt, pepper, garlic, onion, water) to create 3 to 4 distinct UK recipes.';
+
+    const ingredientsPromptSection =
+      ingredients.length > 0
+        ? `SELECTED INGREDIENTS / SAFE PANTRY FOODS:\n${ingredients.map((ing: string) => `- ${ing}`).join('\n')}`
+        : 'SELECTED INGREDIENTS / SAFE PANTRY FOODS:\n- None specified (choose standard UK supermarket ingredients safe for the exclusions below).';
+
     const prompt = `You are a UK home-cooking chef creating safe, practical recipes for someone with food allergies/intolerances.
 
-SELECTED INGREDIENTS / SAFE PANTRY FOODS:
-${ingredients.map((ing: string) => `- ${ing}`).join('\n')}
+${dishPromptSection}
+
+${ingredientsPromptSection}
 
 STRICT ALLERGEN & INTOLERANCE EXCLUSIONS (NEVER USE THESE IN RECIPES OR IN VEGETARIAN SWAPS):
 ${exclusionSummary}
@@ -2910,9 +2906,9 @@ MEAL FOCUS:
 ${focusInstruction}
 
 RULES:
-1. Return 3 to 4 distinct UK recipes that make strong use of the selected ingredients above (plus basic storecupboard staples like oil, salt, pepper, garlic, onion, water).
-2. Use UK English and metric UK measurements (g, kg, ml, tbsp, tsp; e.g. courgette, aubergine, coriander, spring onions).
-3. CRITICAL SAFETY RULE: NEVER include any excluded allergen/intolerance or hidden-risk spice blend/derivative anywhere in the recipe title, ingredients, steps, OR vegetarianSwap / veganSwap fields. For example, if Cinnamon is excluded, never use cinnamon, cassia, mixed spice, five spice, garam masala, or chai. If Dairy/Milk is excluded, use dairy-free alternatives everywhere. If Nuts or Soya are excluded, NEVER suggest nut milks or tofu/soy in swaps.
+1. Return 3 to 4 distinct UK recipes${rawDishQuery ? ` matching "${rawDishQuery}"` : ' that make strong use of the selected ingredients above (plus basic storecupboard staples)'}.
+2. Use UK English and metric UK measurements (g, kg, ml, tbsp, tsp; e.g. courgette, aubergine, coriander, spring onions, plain flour, Celsius/Gas Mark oven temperatures) and include explicit cooking minutes/durations in steps so the user can start kitchen timers directly.
+3. CRITICAL SAFETY RULE: NEVER include any excluded allergen/intolerance or hidden-risk spice blend/derivative anywhere in the recipe title, ingredients, steps, OR vegetarianSwap / veganSwap fields. For example, if Cinnamon is excluded, never use cinnamon, cassia, mixed spice, five spice, garam masala, or chai. If Dairy/Milk is excluded, use dairy-free alternatives everywhere (e.g. unsweetened oat/soya milk or dairy-free spread if safe). If Nuts or Soya are excluded, NEVER suggest nut milks or tofu/soy in swaps.
 4. For EVERY ingredient in each recipe (refer to all meat-free options as Vegetarian):
    - Set isPlantBased = true if the original ingredient is already vegetarian or vegan (e.g. vegetables, herbs, pasta, olive oil, tinned tomatoes, chickpeas, oat milk, dairy cheese, milk, butter, eggs).
    - Set isPlantBased = false ONLY if it contains meat, poultry, fish, seafood, gelatine (including marshmallows unless explicitly vegetarian/vegan/gelatine-free), lard, suet, or animal stock/Worcestershire sauce.
@@ -2973,24 +2969,16 @@ RULES:
       required: ['recipes'],
     };
 
-    const runRecipeSuggest = (model: string, thinkingLevel: ThinkingLevel) =>
-      ai.models.generateContent({
-        model,
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
         contents: prompt,
         config: {
-          thinkingConfig: { thinkingLevel },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: recipeSchema,
         },
       });
-
-    try {
-      let response;
-      try {
-        response = await runRecipeSuggest('gemini-3.1-flash-lite', ThinkingLevel.LOW);
-      } catch {
-        response = await runRecipeSuggest('gemini-4-hydrogen', ThinkingLevel.LOW);
-      }
 
       const parsed = JSON.parse(response.text || '{}') as { recipes?: unknown };
       const rawList = Array.isArray(parsed.recipes) ? parsed.recipes : [];
@@ -3230,7 +3218,7 @@ RULES:
         },
       });
 
-    try {
+    const generateCopycatResult = async () => {
       let response;
       try {
         response = await runCopycat('gemini-3.1-flash-lite', ThinkingLevel.MINIMAL);
@@ -3252,8 +3240,7 @@ RULES:
           expiresAt: Date.now() + COPYCAT_CACHE_TTL_MS,
           data: unfeasiblePayload,
         });
-        res.json(unfeasiblePayload);
-        return;
+        return { status: 200, body: unfeasiblePayload };
       }
 
       const rawIngs = Array.isArray(parsed.ingredients) ? parsed.ingredients : [];
@@ -3277,10 +3264,12 @@ RULES:
         .slice(0, 20);
 
       if (cleanedIngs.length === 0 || cleanedSteps.length === 0) {
-        res.status(502).json({
-          error: 'Could not generate a complete copycat recipe for this product.',
-        });
-        return;
+        return {
+          status: 502,
+          body: {
+            error: 'Could not generate a complete copycat recipe for this product.',
+          },
+        };
       }
 
       const prep = Number(parsed.prepTimeMinutes);
@@ -3317,7 +3306,14 @@ RULES:
         data: successPayload,
       });
 
-      res.json(successPayload);
+      return { status: 200, body: successPayload };
+    };
+
+    try {
+      const outcome = forceRefresh
+        ? await generateCopycatResult()
+        : await withInFlightDedup(`copycat:${cacheKey}`, generateCopycatResult);
+      res.status(outcome.status).json(outcome.body);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to create copycat recipe';
       res.status(502).json({
@@ -4172,7 +4168,42 @@ ${triggerText}
     );
   }
 
-  function extractTextFromDocxBuffer(buf: Buffer): string {
+  function inflateRawBounded(
+    compressed: Buffer,
+    maxBytes = MAX_DOCX_XML_BYTES
+  ): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+      const inflater = zlib.createInflateRaw();
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let settled = false;
+
+      const finish = (err?: Error | null) => {
+        if (settled) return;
+        settled = true;
+        if (err) {
+          inflater.destroy();
+          reject(err);
+        } else {
+          resolve(Buffer.concat(chunks, total));
+        }
+      };
+
+      inflater.on('data', (chunk: Buffer) => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          finish(new Error('Word document exceeds maximum extracted XML size.'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      inflater.on('end', () => finish(null));
+      inflater.on('error', (err) => finish(err));
+      inflater.end(compressed);
+    });
+  }
+
+  async function extractTextFromDocxBuffer(buf: Buffer): Promise<string> {
     const decodeWordXml = (xmlBuf: Buffer): string => {
       const xml = xmlBuf.toString('utf8');
       return decodeHtmlEntities(
@@ -4185,6 +4216,23 @@ ${triggerText}
         .replace(/[ \t]+/g, ' ')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
+    };
+
+    const extractEntryText = async (
+      compression: number,
+      compressed: Buffer
+    ): Promise<string> => {
+      if (compression === 8) {
+        const xmlBuf = await inflateRawBounded(compressed);
+        return decodeWordXml(xmlBuf);
+      }
+      if (compression === 0) {
+        if (compressed.length > MAX_DOCX_XML_BYTES) {
+          throw new Error('Word document exceeds maximum extracted XML size.');
+        }
+        return decodeWordXml(compressed);
+      }
+      return '';
     };
 
     // 1. Central Directory lookup (handles data-descriptor .docx files from Google Docs / macOS)
@@ -4208,16 +4256,8 @@ ${triggerText}
           const lhExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
           const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
           const compressed = buf.subarray(dataStart, Math.min(buf.length, dataStart + compSize));
-          const xmlBuf =
-            compression === 8
-              ? zlib.inflateRawSync(compressed)
-              : compression === 0
-                ? compressed
-                : null;
-          if (xmlBuf) {
-            const text = decodeWordXml(xmlBuf);
-            if (text) return text;
-          }
+          const text = await extractEntryText(compression, compressed);
+          if (text) return text;
         }
         cdPos += 46 + nameLen + extraLen + commentLen;
       }
@@ -4241,16 +4281,8 @@ ${triggerText}
 
       if (fileName === 'word/document.xml') {
         const compressed = buf.subarray(dataStart, compEnd);
-        const xmlBuf =
-          compression === 8
-            ? zlib.inflateRawSync(compressed)
-            : compression === 0
-              ? compressed
-              : null;
-        if (xmlBuf) {
-          const text = decodeWordXml(xmlBuf);
-          if (text) return text;
-        }
+        const text = await extractEntryText(compression, compressed);
+        if (text) return text;
         break;
       }
 
@@ -4516,7 +4548,7 @@ ${buildUkConversionInstruction(triggers)}`;
           f.lowerName.endsWith('.rtf');
 
         if (isDocx && f.base64Data) {
-          const docText = extractTextFromDocxBuffer(Buffer.from(f.base64Data, 'base64'));
+          const docText = await extractTextFromDocxBuffer(Buffer.from(f.base64Data, 'base64'));
           if (docText.length < 15) {
             if (normalizedFiles.length === 1) {
               res.status(422).json({
@@ -4947,12 +4979,7 @@ ${buildUkConversionInstruction(triggers)}`;
               )
             ? 'openproductsfacts'
             : 'openfoodfacts';
-    const submitHost =
-      targetDb === 'openbeautyfacts'
-        ? 'world.openbeautyfacts.org'
-        : targetDb === 'openproductsfacts'
-          ? 'world.openproductsfacts.org'
-          : 'world.openfoodfacts.org';
+    const submitHost = getOpenFactsHost(targetDb, { writeHost: true });
     const dbDisplayName =
       targetDb === 'openbeautyfacts'
         ? 'Open Beauty Facts'
@@ -5172,13 +5199,14 @@ ${buildUkConversionInstruction(triggers)}`;
     }
 
     try {
-      // Geocode postcode / town via OpenStreetMap Nominatim when coordinates are not provided
+      // Geocode postcode / town via OpenStreetMap Nominatim with postcodes.io fallback
       if ((!Number.isFinite(latitude) || !Number.isFinite(longitude)) && locationQuery.length >= 2) {
+        let nomErrorStatus: number | null = null;
         const nomUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
           locationQuery
         )}&format=jsonv2&limit=1&addressdetails=1`;
         const nomController = new AbortController();
-        const nomTimer = setTimeout(() => nomController.abort(), 6000);
+        const nomTimer = setTimeout(() => nomController.abort(), 5500);
         try {
           const nomRes = await fetch(nomUrl, {
             headers: {
@@ -5188,33 +5216,115 @@ ${buildUkConversionInstruction(triggers)}`;
             },
             signal: nomController.signal,
           });
-          if (!nomRes.ok) {
-            res.status(502).json({ error: 'Could not look up that postcode or area right now.' });
-            return;
+          if (nomRes.ok) {
+            const nomResults = (await nomRes.json()) as Array<{
+              lat?: string;
+              lon?: string;
+              display_name?: string;
+              name?: string;
+            }>;
+            const first = Array.isArray(nomResults) ? nomResults[0] : undefined;
+            const parsedLat = first?.lat ? Number(first.lat) : NaN;
+            const parsedLon = first?.lon ? Number(first.lon) : NaN;
+            if (first && Number.isFinite(parsedLat) && Number.isFinite(parsedLon)) {
+              latitude = parsedLat;
+              longitude = parsedLon;
+              centerLabel =
+                first.name ||
+                first.display_name?.split(',').slice(0, 2).join(', ').trim() ||
+                locationQuery;
+            }
+          } else {
+            nomErrorStatus = nomRes.status;
           }
-          const nomResults = (await nomRes.json()) as Array<{
-            lat?: string;
-            lon?: string;
-            display_name?: string;
-            name?: string;
-          }>;
-          const first = Array.isArray(nomResults) ? nomResults[0] : undefined;
-          const parsedLat = first?.lat ? Number(first.lat) : NaN;
-          const parsedLon = first?.lon ? Number(first.lon) : NaN;
-          if (!first || !Number.isFinite(parsedLat) || !Number.isFinite(parsedLon)) {
+        } catch {
+          nomErrorStatus = 504;
+        } finally {
+          clearTimeout(nomTimer);
+        }
+
+        // UK postcode / place fallback via api.postcodes.io if Nominatim returned nothing or failed
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+          const compactUkPostcode = locationQuery.replace(/\s+/g, '').toUpperCase();
+          const looksLikePostcode = /^[A-Z]{1,2}\d[A-Z\d]?\d[A-Z]{2}$/.test(compactUkPostcode);
+          const pcCtrl = new AbortController();
+          const pcTimer = setTimeout(() => pcCtrl.abort(), 4500);
+          try {
+            if (looksLikePostcode) {
+              const pcRes = await fetch(
+                `https://api.postcodes.io/postcodes/${encodeURIComponent(compactUkPostcode)}`,
+                { signal: pcCtrl.signal }
+              );
+              if (pcRes.ok) {
+                const pcJson = (await pcRes.json()) as {
+                  result?: { latitude?: number; longitude?: number; admin_district?: string; postcode?: string };
+                };
+                if (
+                  typeof pcJson.result?.latitude === 'number' &&
+                  typeof pcJson.result?.longitude === 'number'
+                ) {
+                  latitude = pcJson.result.latitude;
+                  longitude = pcJson.result.longitude;
+                  centerLabel = pcJson.result.admin_district
+                    ? `${pcJson.result.postcode || locationQuery}, ${pcJson.result.admin_district}`
+                    : pcJson.result.postcode || locationQuery;
+                }
+              }
+            } else {
+              const placeRes = await fetch(
+                `https://api.postcodes.io/places?q=${encodeURIComponent(locationQuery)}&limit=10`,
+                { signal: pcCtrl.signal }
+              );
+              if (placeRes.ok) {
+                const placeJson = (await placeRes.json()) as {
+                  result?: Array<{
+                    name_1?: string;
+                    local_type?: string;
+                    county_unitary?: string;
+                    latitude?: number;
+                    longitude?: number;
+                  }>;
+                };
+                const places = Array.isArray(placeJson.result) ? placeJson.result : [];
+                const preferred =
+                  places.find(
+                    (p) =>
+                      typeof p.latitude === 'number' &&
+                      typeof p.longitude === 'number' &&
+                      ['City', 'Town', 'Suburban Area'].includes(p.local_type || '')
+                  ) ||
+                  places.find(
+                    (p) => typeof p.latitude === 'number' && typeof p.longitude === 'number'
+                  );
+                if (
+                  preferred &&
+                  typeof preferred.latitude === 'number' &&
+                  typeof preferred.longitude === 'number'
+                ) {
+                  latitude = preferred.latitude;
+                  longitude = preferred.longitude;
+                  centerLabel = preferred.county_unitary
+                    ? `${preferred.name_1 || locationQuery}, ${preferred.county_unitary}`
+                    : preferred.name_1 || locationQuery;
+                }
+              }
+            }
+          } catch {
+            // Fall through to status checks below
+          } finally {
+            clearTimeout(pcTimer);
+          }
+
+          if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+            if (nomErrorStatus) {
+              res.status(502).json({ error: 'Could not look up that postcode or area right now.' });
+              return;
+            }
             res.status(404).json({
               error: `Could not locate "${locationQuery}". Try a town name or postcode.`,
             });
             return;
           }
-          latitude = parsedLat;
-          longitude = parsedLon;
-          centerLabel =
-            first.name ||
-            first.display_name?.split(',').slice(0, 2).join(', ').trim() ||
-            locationQuery;
-        } finally {
-          clearTimeout(nomTimer);
         }
       }
 
@@ -5226,7 +5336,11 @@ ${buildUkConversionInstruction(triggers)}`;
       }
 
       const overpassQuery = `[out:json][timeout:6];(node["shop"~"^(supermarket|convenience|greengrocer|bakery|health_food|deli|farm|general|wholesale|department_store)$"](around:${radiusMeters},${latitude},${longitude});way["shop"~"^(supermarket|convenience|greengrocer|bakery|health_food|deli|farm|general|wholesale|department_store)$"](around:${radiusMeters},${latitude},${longitude}););out center qt 35;`;
-      const overpassEndpoints = ['https://overpass-api.de/api/interpreter'];
+      const overpassEndpoints = [
+        'https://overpass.kumi.systems/api/interpreter',
+        'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+        'https://overpass-api.de/api/interpreter',
+      ];
 
       interface OsmElement {
         type?: string;
@@ -5237,78 +5351,89 @@ ${buildUkConversionInstruction(triggers)}`;
         tags?: Record<string, string>;
       }
 
-      let elements: OsmElement[] | null = null;
-      let lastOverpassError = '';
-
-      for (const endpoint of overpassEndpoints) {
+      const fetchOverpassMirror = async (endpoint: string): Promise<OsmElement[]> => {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 4500);
+        const timer = setTimeout(() => controller.abort(), 5000);
         try {
           const ovRes = await fetch(endpoint, {
             method: 'POST',
             headers: {
               'User-Agent': USER_AGENT,
               'Content-Type': 'application/x-www-form-urlencoded',
-              Accept: '*/*',
+              Accept: 'application/json, */*',
             },
             body: `data=${encodeURIComponent(overpassQuery)}`,
             signal: controller.signal,
           });
           if (!ovRes.ok) {
-            lastOverpassError = `Overpass HTTP ${ovRes.status}`;
-            continue;
+            throw new Error(`Overpass HTTP ${ovRes.status}`);
           }
           const data = (await ovRes.json()) as { elements?: OsmElement[] };
-          elements = Array.isArray(data.elements) ? data.elements : [];
-          break;
-        } catch (err) {
-          lastOverpassError = err instanceof Error ? err.message : 'Overpass timeout';
+          return Array.isArray(data.elements) ? data.elements : [];
         } finally {
           clearTimeout(timer);
         }
+      };
+
+      let elements: OsmElement[] | null = null;
+      let lastOverpassError = '';
+
+      try {
+        // Race the primary healthy mirrors in parallel, then fall back to main server if needed
+        elements = await Promise.any(overpassEndpoints.slice(0, 2).map(fetchOverpassMirror));
+      } catch (primaryErr) {
+        lastOverpassError =
+          primaryErr instanceof AggregateError && primaryErr.errors.length > 0
+            ? String((primaryErr.errors[0] as Error)?.message || 'Overpass mirrors unavailable')
+            : primaryErr instanceof Error
+              ? primaryErr.message
+              : 'Overpass timeout';
+        try {
+          elements = await fetchOverpassMirror(overpassEndpoints[2]);
+        } catch (fallbackErr) {
+          lastOverpassError =
+            fallbackErr instanceof Error ? fallbackErr.message : lastOverpassError;
+        }
       }
 
-      // Fallback to OpenStreetMap Nominatim bounded viewbox search if Overpass is busy
+      // Single-request OpenStreetMap Nominatim bounded viewbox fallback if all Overpass mirrors fail
       if (elements === null) {
         const latDelta = radiusMeters / 111320;
         const cosLat = Math.max(0.2, Math.cos((latitude * Math.PI) / 180));
         const lonDelta = radiusMeters / (111320 * cosLat);
         const viewbox = `${(longitude - lonDelta).toFixed(5)},${(latitude + latDelta).toFixed(5)},${(longitude + lonDelta).toFixed(5)},${(latitude - latDelta).toFixed(5)}`;
 
-        const nomQueries = ['supermarket', 'convenience store', 'grocery'];
         const nomFallbackElements: OsmElement[] = [];
         let nomSucceeded = false;
 
-        await Promise.all(
-          nomQueries.map(async (q) => {
-            const nomSearchUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
-              q
-            )}&format=jsonv2&limit=20&addressdetails=1&viewbox=${viewbox}&bounded=1`;
-            const nomCtrl = new AbortController();
-            const nomTmr = setTimeout(() => nomCtrl.abort(), 5000);
-            try {
-              const r = await fetch(nomSearchUrl, {
-                headers: {
-                  'User-Agent': USER_AGENT,
-                  'Accept-Language': 'en-GB,en;q=0.9',
-                  Accept: 'application/json',
-                },
-                signal: nomCtrl.signal,
-              });
-              if (!r.ok) return;
-              nomSucceeded = true;
-              const rows = (await r.json()) as Array<{
-                osm_type?: string;
-                osm_id?: number;
-                lat?: string;
-                lon?: string;
-                category?: string;
-                type?: string;
-                name?: string;
-                display_name?: string;
-                address?: Record<string, string>;
-              }>;
-              if (!Array.isArray(rows)) return;
+        const nomSearchUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
+          'supermarket'
+        )}&format=jsonv2&limit=25&addressdetails=1&viewbox=${viewbox}&bounded=1`;
+        const nomCtrl = new AbortController();
+        const nomTmr = setTimeout(() => nomCtrl.abort(), 5000);
+        try {
+          const r = await fetch(nomSearchUrl, {
+            headers: {
+              'User-Agent': USER_AGENT,
+              'Accept-Language': 'en-GB,en;q=0.9',
+              Accept: 'application/json',
+            },
+            signal: nomCtrl.signal,
+          });
+          if (r.ok) {
+            nomSucceeded = true;
+            const rows = (await r.json()) as Array<{
+              osm_type?: string;
+              osm_id?: number;
+              lat?: string;
+              lon?: string;
+              category?: string;
+              type?: string;
+              name?: string;
+              display_name?: string;
+              address?: Record<string, string>;
+            }>;
+            if (Array.isArray(rows)) {
               for (const row of rows) {
                 if (row.category && row.category !== 'shop') continue;
                 const pLat = row.lat ? Number(row.lat) : NaN;
@@ -5331,13 +5456,13 @@ ${buildUkConversionInstruction(triggers)}`;
                   },
                 });
               }
-            } catch {
-              // Ignore individual query error
-            } finally {
-              clearTimeout(nomTmr);
             }
-          })
-        );
+          }
+        } catch {
+          // Ignore fallback timeout
+        } finally {
+          clearTimeout(nomTmr);
+        }
 
         if (nomSucceeded) {
           elements = nomFallbackElements;

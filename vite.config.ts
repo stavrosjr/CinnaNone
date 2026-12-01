@@ -46,18 +46,22 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          cleanupOutdatedCaches: true,
+          clientsClaim: true,
+          skipWaiting: true,
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globPatterns: ['**/*.{js,css,html,ico,png,woff,woff2}'],
+          globIgnores: ['**/assets/aistudio/**', 'icon.svg'],
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {
-              urlPattern: /^\/api\/.*/i,
+              urlPattern: /^\/api\/product\/.*/i,
               handler: 'NetworkFirst',
               options: {
-                cacheName: 'api-food-cache',
-                networkTimeoutSeconds: 8,
+                cacheName: 'api-product-cache',
+                networkTimeoutSeconds: 4,
                 expiration: {
-                  maxEntries: 80,
+                  maxEntries: 60,
                   maxAgeSeconds: 60 * 60 * 24 * 7,
                 },
                 cacheableResponse: {

@@ -4,7 +4,7 @@ export interface PreparedOcrImage {
 }
 
 const MAX_RAW_FALLBACK_BYTES = 3_500_000;
-const MAX_CANVAS_PIXELS = 2_600_000; // Safe ceiling for mobile WebKit GPU canvas memory
+const MAX_CANVAS_PIXELS = 1_600_000; // Safe ceiling for Android/iOS GPU canvas memory
 const IMAGE_DECODE_TIMEOUT_MS = 15_000;
 
 function releaseCanvas(canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D | null): void {
@@ -461,12 +461,67 @@ export async function prepareBarcodeImageUrl(
 }
 
 /**
- * Instantly captures a resized JPEG frame directly from an active <video> element.
+ * Captures a resized JPEG frame from an active <video> element asynchronously via Blob,
+ * invoking optional onFrameDrawn immediately after drawImage so camera hardware tracks
+ * can be stopped before JPEG encoding & upload (minimising peak mobile RAM).
+ */
+export async function captureVideoFrameSafe(
+  video: HTMLVideoElement,
+  maxEdge = 960,
+  quality = 0.78,
+  onFrameDrawn?: () => void
+): Promise<PreparedOcrImage> {
+  const width = video.videoWidth || 1280;
+  const height = video.videoHeight || 720;
+  const { targetW, targetH } = computeBoundedDimensions(width, height, maxEdge);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    releaseCanvas(canvas, null);
+    throw new Error('Could not prepare camera capture canvas.');
+  }
+
+  try {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(video, 0, 0, targetW, targetH);
+  } catch (err) {
+    releaseCanvas(canvas, ctx);
+    throw err;
+  }
+
+  // Stop live camera stream immediately once the frame is in canvas
+  onFrameDrawn?.();
+
+  let blob: Blob | null = null;
+  try {
+    blob = await canvasToBlob(canvas, quality);
+  } finally {
+    releaseCanvas(canvas, ctx);
+  }
+
+  if (!blob) {
+    throw new Error('Could not capture frame from camera.');
+  }
+
+  const imageBase64 = await blobToDataUrl(blob);
+  return {
+    imageBase64,
+    mimeType: 'image/jpeg',
+  };
+}
+
+/**
+ * Synchronous frame capture helper kept for callers needing immediate DataURL.
  */
 export function captureVideoFrameForOcr(
   video: HTMLVideoElement,
-  maxEdge = 1080,
-  quality = 0.8
+  maxEdge = 960,
+  quality = 0.78
 ): PreparedOcrImage {
   const width = video.videoWidth || 1280;
   const height = video.videoHeight || 720;

@@ -10,10 +10,14 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerifiedOwner(userId) {
+    function isVerifiedSignedIn() {
       return isSignedIn()
-        && request.auth.uid == userId
         && request.auth.token.email_verified == true;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedSignedIn()
+        && request.auth.uid == userId;
     }
 
     function isValidId(id) {
@@ -681,6 +685,198 @@ service cloud.firestore {
         && data.sharedAt is timestamp;
     }
 
+    function isValidFamilyColorKey(val) {
+      return val in ['forest', 'terracotta', 'plum', 'ocean', 'amber', 'slate', 'rose', 'teal', 'indigo', 'berry', 'crimson', 'lime']
+        || (val is string && val.size() == 7 && val.matches('^#[0-9a-fA-F]{6}$'));
+    }
+
+    function isValidFamilyList(data, listId) {
+      return data.keys().hasAll(['listId', 'ownerUid', 'title', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['listId', 'ownerUid', 'title', 'createdAt', 'updatedAt'])
+        && isValidId(data.listId)
+        && data.listId == listId
+        && isValidId(data.ownerUid)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidFamilyInvite(data, listId, inviteCode) {
+      return data.keys().hasAll([
+          'inviteCode',
+          'listId',
+          'ownerUid',
+          'listTitle',
+          'suggestedName',
+          'suggestedColor',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'inviteCode',
+          'listId',
+          'ownerUid',
+          'listTitle',
+          'suggestedName',
+          'suggestedColor',
+          'createdAt'
+        ])
+        && isValidId(data.inviteCode)
+        && data.inviteCode == inviteCode
+        && data.inviteCode.size() >= 8 && data.inviteCode.size() <= 64
+        && isValidId(data.listId)
+        && data.listId == listId
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.listTitle is string && data.listTitle.size() >= 1 && data.listTitle.size() <= 80
+        && data.suggestedName is string && data.suggestedName.size() <= 40
+        && isValidFamilyColorKey(data.suggestedColor)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFamilyMember(data, listId, memberUid) {
+      return data.keys().hasAll([
+          'listId',
+          'userId',
+          'ownerUid',
+          'displayName',
+          'colorKey',
+          'role',
+          'inviteCode',
+          'joinedAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'listId',
+          'userId',
+          'ownerUid',
+          'displayName',
+          'colorKey',
+          'role',
+          'inviteCode',
+          'joinedAt',
+          'updatedAt'
+        ])
+        && isValidId(data.listId)
+        && data.listId == listId
+        && isValidId(data.userId)
+        && data.userId == memberUid
+        && isValidId(data.ownerUid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40
+        && isValidFamilyColorKey(data.colorKey)
+        && data.role in ['owner', 'member']
+        && data.inviteCode is string
+        && (
+          (data.role == 'owner' && data.inviteCode == '') ||
+          (data.role == 'member' && isValidId(data.inviteCode) && data.inviteCode.size() >= 8 && data.inviteCode.size() <= 64)
+        )
+        && data.joinedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidFamilyListItem(data, listId, itemId) {
+      return data.keys().hasAll([
+          'listId',
+          'itemId',
+          'ownerUid',
+          'addedByUid',
+          'addedByName',
+          'addedByColor',
+          'name',
+          'amount',
+          'note',
+          'recipeTitle',
+          'checked',
+          'checkedByName',
+          'priceQuotes',
+          'priceCheckedAt',
+          'matchedProductTitle',
+          'matchedPackSize',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'listId',
+          'itemId',
+          'ownerUid',
+          'addedByUid',
+          'addedByName',
+          'addedByColor',
+          'name',
+          'amount',
+          'quantityCount',
+          'note',
+          'recipeTitle',
+          'checked',
+          'checkedByName',
+          'priceQuotes',
+          'priceCheckedAt',
+          'matchedProductTitle',
+          'matchedPackSize',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.listId)
+        && data.listId == listId
+        && isValidId(data.itemId)
+        && data.itemId == itemId
+        && isValidId(data.ownerUid)
+        && isValidId(data.addedByUid)
+        && data.addedByName is string && data.addedByName.size() >= 1 && data.addedByName.size() <= 40
+        && isValidFamilyColorKey(data.addedByColor)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
+        && data.amount is string && data.amount.size() <= 60
+        && (!('quantityCount' in data) || (data.quantityCount is int && data.quantityCount >= 1 && data.quantityCount <= 99))
+        && data.note is string && data.note.size() <= 200
+        && data.recipeTitle is string && data.recipeTitle.size() <= 120
+        && data.checked is bool
+        && data.checkedByName is string && data.checkedByName.size() <= 40
+        && isValidRestockStoreQuotesList(data.priceQuotes)
+        && data.priceCheckedAt is string && data.priceCheckedAt.size() <= 40
+        && data.matchedProductTitle is string && data.matchedProductTitle.size() <= 200
+        && data.matchedPackSize is string && data.matchedPackSize.size() <= 60
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidJoinedFamilyList(data, userId, listId) {
+      return data.keys().hasAll([
+          'userId',
+          'listId',
+          'ownerUid',
+          'title',
+          'inviteCode',
+          'displayName',
+          'colorKey',
+          'role',
+          'joinedAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'listId',
+          'ownerUid',
+          'title',
+          'inviteCode',
+          'displayName',
+          'colorKey',
+          'role',
+          'joinedAt',
+          'updatedAt'
+        ])
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.listId)
+        && data.listId == listId
+        && isValidId(data.ownerUid)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
+        && data.inviteCode is string && data.inviteCode.size() <= 64
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40
+        && isValidFamilyColorKey(data.colorKey)
+        && data.role in ['owner', 'member']
+        && data.joinedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
     match /users/{userId} {
       allow get: if isVerifiedOwner(userId) && isValidId(userId);
       allow list: if false;
@@ -748,7 +944,7 @@ service cloud.firestore {
         allow create: if isVerifiedOwner(userId)
           && isValidId(scanId)
           && isValidScannedProduct(incoming(), userId, scanId)
-          && incoming().scannedAt == request.time;
+          && incoming().scannedAt <= request.time;
         allow update: if isVerifiedOwner(userId)
           && isValidId(scanId)
           && isValidScannedProduct(incoming(), userId, scanId)
@@ -784,6 +980,37 @@ service cloud.firestore {
                 'matchedTriggerNames',
                 'nutrition',
                 'scannedAt',
+                'updatedAt'
+              ])
+            ) ||
+            // Action: Edit product metadata while preserving original scan date
+            (
+              incoming().scannedAt == existing().scannedAt
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'productName',
+                'brand',
+                'quantity',
+                'thumbnailUrl',
+                'imageUrl',
+                'productType',
+                'customProductType',
+                'isUserUpdated',
+                'isNonFood',
+                'openFactsDatabase',
+                'ingredientsText',
+                'allergensText',
+                'allergensTags',
+                'tracesText',
+                'tracesTags',
+                'ingredientsAnalysisTags',
+                'categories',
+                'stores',
+                'openFoodFactsUrl',
+                'verdict',
+                'veganStatus',
+                'vegetarianStatus',
+                'matchedTriggerNames',
+                'nutrition',
                 'updatedAt'
               ])
             ) ||
@@ -924,6 +1151,29 @@ service cloud.firestore {
           ]);
         allow delete: if isVerifiedOwner(userId) && isValidId(recipeId);
       }
+
+      match /joinedFamilyLists/{listId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(listId);
+        allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(listId)
+          && isValidJoinedFamilyList(incoming(), userId, listId)
+          && incoming().joinedAt == request.time;
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(listId)
+          && isValidJoinedFamilyList(incoming(), userId, listId)
+          && incoming().userId == existing().userId
+          && incoming().listId == existing().listId
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'inviteCode',
+            'displayName',
+            'colorKey',
+            'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(listId);
+      }
     }
 
     match /sharedRecipes/{shareId} {
@@ -955,6 +1205,189 @@ service cloud.firestore {
           'notes'
         ]);
       allow delete: if isVerifiedOwner(existing().ownerUid) && isValidId(shareId);
+    }
+
+    match /familyLists/{listId} {
+      allow get: if isVerifiedSignedIn()
+        && isValidId(listId)
+        && (
+          (resource != null && existing().ownerUid == request.auth.uid) ||
+          exists(/databases/$(database)/documents/familyLists/$(listId)/members/$(request.auth.uid))
+        );
+      allow list: if isVerifiedSignedIn() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isVerifiedSignedIn()
+        && isValidId(listId)
+        && isValidFamilyList(incoming(), listId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isVerifiedSignedIn()
+        && isValidId(listId)
+        && isValidFamilyList(incoming(), listId)
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().listId == existing().listId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt']);
+      allow delete: if isVerifiedSignedIn()
+        && isValidId(listId)
+        && resource != null
+        && existing().ownerUid == request.auth.uid;
+
+      match /invites/{inviteCode} {
+        allow get: if isVerifiedSignedIn() && isValidId(inviteCode);
+        allow list: if isVerifiedSignedIn() && resource.data.ownerUid == request.auth.uid;
+        allow create: if isVerifiedSignedIn()
+          && isValidId(listId)
+          && isValidId(inviteCode)
+          && isValidFamilyInvite(incoming(), listId, inviteCode)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/familyLists/$(listId))
+          && get(/databases/$(database)/documents/familyLists/$(listId)).data.ownerUid == request.auth.uid;
+        allow update: if false;
+        allow delete: if isVerifiedSignedIn()
+          && isValidId(inviteCode)
+          && resource != null
+          && existing().ownerUid == request.auth.uid;
+      }
+
+      match /members/{memberUid} {
+        allow get: if isVerifiedSignedIn()
+          && isValidId(listId)
+          && isValidId(memberUid)
+          && (
+            memberUid == request.auth.uid ||
+            (resource != null && existing().ownerUid == request.auth.uid)
+          );
+        allow list: if isVerifiedSignedIn() && resource.data.ownerUid == request.auth.uid;
+        allow create: if isVerifiedSignedIn()
+          && isValidId(listId)
+          && isValidId(memberUid)
+          && memberUid == request.auth.uid
+          && isValidFamilyMember(incoming(), listId, memberUid)
+          && incoming().joinedAt == request.time
+          && exists(/databases/$(database)/documents/familyLists/$(listId))
+          && (
+            (
+              incoming().role == 'owner'
+              && incoming().ownerUid == request.auth.uid
+              && get(/databases/$(database)/documents/familyLists/$(listId)).data.ownerUid == request.auth.uid
+            ) ||
+            (
+              incoming().role == 'member'
+              && exists(/databases/$(database)/documents/familyLists/$(listId)/invites/$(incoming().inviteCode))
+              && get(/databases/$(database)/documents/familyLists/$(listId)/invites/$(incoming().inviteCode)).data.ownerUid == incoming().ownerUid
+              && get(/databases/$(database)/documents/familyLists/$(listId)).data.ownerUid == incoming().ownerUid
+            )
+          );
+        allow update: if isVerifiedSignedIn()
+          && isValidId(listId)
+          && isValidId(memberUid)
+          && isValidFamilyMember(incoming(), listId, memberUid)
+          && incoming().listId == existing().listId
+          && incoming().userId == existing().userId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().role == existing().role
+          && incoming().inviteCode == existing().inviteCode
+          && incoming().joinedAt == existing().joinedAt
+          && (memberUid == request.auth.uid || existing().ownerUid == request.auth.uid)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'colorKey', 'updatedAt']);
+        allow delete: if isVerifiedSignedIn()
+          && isValidId(memberUid)
+          && resource != null
+          && (memberUid == request.auth.uid || existing().ownerUid == request.auth.uid);
+      }
+
+      match /items/{itemId} {
+        allow get: if isVerifiedSignedIn()
+          && isValidId(listId)
+          && isValidId(itemId)
+          && (
+            (
+              resource == null
+              && exists(/databases/$(database)/documents/familyLists/$(listId)/members/$(request.auth.uid))
+            ) ||
+            (
+              resource != null
+              && (
+                existing().ownerUid == request.auth.uid ||
+                existing().addedByUid == request.auth.uid
+              )
+            )
+          );
+        allow list: if isVerifiedSignedIn()
+          && (resource.data.ownerUid == request.auth.uid || resource.data.addedByUid == request.auth.uid);
+        allow create: if isVerifiedSignedIn()
+          && isValidId(listId)
+          && isValidId(itemId)
+          && isValidFamilyListItem(incoming(), listId, itemId)
+          && incoming().addedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/familyLists/$(listId)/members/$(request.auth.uid))
+          && get(/databases/$(database)/documents/familyLists/$(listId)).data.ownerUid == incoming().ownerUid;
+        allow update: if isVerifiedSignedIn()
+          && isValidId(listId)
+          && isValidId(itemId)
+          && isValidFamilyListItem(incoming(), listId, itemId)
+          && incoming().listId == existing().listId
+          && incoming().itemId == existing().itemId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().addedByUid == existing().addedByUid
+          && incoming().createdAt == existing().createdAt
+          && (
+            existing().ownerUid == request.auth.uid ||
+            exists(/databases/$(database)/documents/familyLists/$(listId)/members/$(request.auth.uid))
+          )
+          && (
+            // Action: Central list owner updates item details, checked state, or supermarket prices
+            (
+              existing().ownerUid == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'name',
+                'amount',
+                'quantityCount',
+                'note',
+                'checked',
+                'checkedByName',
+                'addedByName',
+                'addedByColor',
+                'priceQuotes',
+                'priceCheckedAt',
+                'matchedProductTitle',
+                'matchedPackSize',
+                'updatedAt'
+              ])
+            ) ||
+            // Action: Contributor updates their own item
+            (
+              existing().addedByUid == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'name',
+                'amount',
+                'quantityCount',
+                'note',
+                'checked',
+                'checkedByName',
+                'addedByName',
+                'addedByColor',
+                'priceQuotes',
+                'priceCheckedAt',
+                'matchedProductTitle',
+                'matchedPackSize',
+                'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isVerifiedSignedIn()
+          && isValidId(itemId)
+          && resource != null
+          && (
+            existing().ownerUid == request.auth.uid ||
+            (
+              existing().addedByUid == request.auth.uid
+              && exists(/databases/$(database)/documents/familyLists/$(listId)/members/$(request.auth.uid))
+            )
+          );
+      }
     }
   }
 }

@@ -16,7 +16,7 @@ const OPTIONS: ReadonlyArray<{
 }> = [
   {
     id: 'none',
-    label: 'Standard',
+    label: 'None',
     description: 'Only flags your allergen and intolerance triggers (Vegetarian & Vegan status still shown for info).',
   },
   {

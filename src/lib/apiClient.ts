@@ -81,7 +81,7 @@ export async function fetchApiJson<T>(
     const contentType = res.headers.get('content-type');
     const html = isHtmlBody(rawText, contentType);
 
-    if (html || res.status === 502 || res.status === 503 || res.status === 504) {
+    if (html || !rawText.trim()) {
       if (attempt + 1 < maxAttempts && !init.signal?.aborted) {
         await sleepWithSignal(1800, init.signal);
         continue;
@@ -89,17 +89,17 @@ export async function fetchApiJson<T>(
       throw new Error(formatNonJsonError(res.status, rawText, fallbackError));
     }
 
-    if (!rawText.trim()) {
-      if (!res.ok) {
-        throw new Error(`${fallbackError} (HTTP ${res.status}).`);
-      }
-      return { res, data: {} as T };
-    }
-
     try {
       const data = JSON.parse(rawText) as T;
       return { res, data };
     } catch {
+      if (res.status === 502 || res.status === 503 || res.status === 504 || isWarmupOrGatewayResponse(res.status, rawText)) {
+        if (attempt + 1 < maxAttempts && !init.signal?.aborted) {
+          await sleepWithSignal(1800, init.signal);
+          continue;
+        }
+        throw new Error(formatNonJsonError(res.status, rawText, fallbackError));
+      }
       if (attempt + 1 < maxAttempts && !init.signal?.aborted && !res.ok) {
         await sleepWithSignal(1500, init.signal);
         continue;

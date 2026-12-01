@@ -7,9 +7,10 @@ import {
   Tag,
   TrendingDown,
 } from 'lucide-react';
+import { fetchSupermarketPricesCached } from '../lib/clientPriceCache';
+import { formatPriceGBP } from '../lib/restockPrices';
 import type {
   PriceMatchTier,
-  SupermarketComparisonResponse,
   SupermarketPriceOffer,
 } from '../types/allergen';
 
@@ -97,9 +98,9 @@ export function extractBestPriceSnapshot(
       const wasStr =
         typeof bestPromo.standardPrice === 'number' &&
         bestPromo.standardPrice > dealPrice
-          ? ` (was £${bestPromo.standardPrice.toFixed(2)})`
+          ? ` (was ${formatPriceGBP(bestPromo.standardPrice)})`
           : '';
-      offerSummary = `${bestPromo.storeName} ${scheme} £${dealPrice.toFixed(2)}${wasStr}`;
+      offerSummary = `${bestPromo.storeName} ${scheme} ${formatPriceGBP(dealPrice)}${wasStr}`;
     }
   }
 
@@ -183,24 +184,18 @@ export const SupermarketPriceComparator: React.FC<SupermarketPriceComparatorProp
       setIsLoading(true);
       setError(null);
       try {
-        const params = new URLSearchParams();
-        if (barcode) params.set('barcode', barcode);
-        if (productName) params.set('q', productName);
-        if (brand) params.set('brand', brand);
-        if (quantity) params.set('quantity', quantity);
-        if (stores) params.set('stores', stores);
-        if (categories) params.set('categories', categories);
-        if (directProductUrl) params.set('directProductUrl', directProductUrl);
-
-        const res = await fetch(`/api/supermarket-prices?${params.toString()}`, {
-          signal: controller.signal,
-        });
-        const data = (await res.json()) as Partial<SupermarketComparisonResponse> & {
-          error?: string;
-        };
-        if (!res.ok) {
-          throw new Error(data.error || 'Failed to check online prices.');
-        }
+        const data = await fetchSupermarketPricesCached(
+          {
+            barcode,
+            productName,
+            brand,
+            quantity,
+            stores,
+            categories,
+            directProductUrl,
+          },
+          { signal: controller.signal }
+        );
         const incoming = Array.isArray(data.offers) ? data.offers : [];
         const fetchedAt = data.checkedAt || new Date().toISOString();
         if (isMounted && !controller.signal.aborted) {
@@ -532,15 +527,17 @@ export const SupermarketPriceComparator: React.FC<SupermarketPriceComparatorProp
                     {displayPrice !== null ? (
                       <>
                         <div className="text-sm font-extrabold text-[#1E2421] tabular-nums leading-tight">
-                          {offer.currency}
-                          {displayPrice.toFixed(2)}
+                          {offer.currency === '£'
+                            ? formatPriceGBP(displayPrice)
+                            : `${offer.currency}${displayPrice.toFixed(2)}`}
                         </div>
                         {usingLoyalty &&
                           offer.standardPrice !== null &&
                           offer.standardPrice > displayPrice && (
                             <div className="text-[11px] text-[#646E68] line-through tabular-nums">
-                              {offer.currency}
-                              {offer.standardPrice.toFixed(2)}
+                              {offer.currency === '£'
+                                ? formatPriceGBP(offer.standardPrice)
+                                : `${offer.currency}${offer.standardPrice.toFixed(2)}`}
                             </div>
                           )}
                         {offer.unitPriceLabel && (

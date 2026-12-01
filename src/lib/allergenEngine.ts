@@ -1344,6 +1344,62 @@ export function isNonFoodTermOrTitle(text: string): boolean {
   );
 }
 
+export function resolveOpenFactsDatabase(
+  product?: Partial<
+    Pick<
+      ProductData,
+      'customProductType' | 'categories' | 'categoriesTags' | 'name' | 'openFactsDatabase' | 'isNonFood'
+    >
+  > | null
+): OpenFactsDatabase {
+  if (
+    product?.openFactsDatabase === 'openbeautyfacts' ||
+    product?.openFactsDatabase === 'openproductsfacts'
+  ) {
+    return product.openFactsDatabase;
+  }
+  const type = classifyProductType({
+    categories: product?.categories || '',
+    categoriesTags: product?.categoriesTags || [],
+    name: product?.name || '',
+    customProductType: product?.customProductType,
+    openFactsDatabase: product?.openFactsDatabase,
+  });
+  if (type === 'Toiletries & Skincare' || type === 'Oral Care & Lip Balm') {
+    return 'openbeautyfacts';
+  }
+  if (type === 'Medicines & Supplements') {
+    return 'openproductsfacts';
+  }
+  return 'openfoodfacts';
+}
+
+export function getOpenFactsDatabaseInfo(
+  database: OpenFactsDatabase,
+  barcode?: string
+): { label: string; host: string; productUrl?: string } {
+  const host =
+    database === 'openbeautyfacts'
+      ? 'world.openbeautyfacts.org'
+      : database === 'openproductsfacts'
+        ? 'world.openproductsfacts.org'
+        : 'uk.openfoodfacts.org';
+  const label =
+    database === 'openbeautyfacts'
+      ? 'Open Beauty Facts'
+      : database === 'openproductsfacts'
+        ? 'Open Products Facts'
+        : 'Open Food Facts';
+  const cleanBarcode = barcode ? barcode.trim() : '';
+  return {
+    label,
+    host,
+    productUrl: cleanBarcode
+      ? `https://${host}/product/${encodeURIComponent(cleanBarcode)}`
+      : undefined,
+  };
+}
+
 export function createDefaultProfile(name = 'My Dietary Profile'): UserProfile {
   return {
     id: 'default-profile',
@@ -1938,7 +1994,7 @@ export function createCustomTrigger(
   };
 }
 
-export function cleanIngredientsDisplay(raw: string): string {
+function cleanIngredientsDisplay(raw: string): string {
   return raw
     .replace(/\*\*/g, '')
     .replace(/__/g, '')
@@ -2037,6 +2093,33 @@ function hasExplicitIngredientBreakdown(innerText: string | null): boolean {
   return true;
 }
 
+const MAX_COMPILED_REGEX_CACHE = 2500;
+const compiledBoundaryRegexCache = new Map<string, RegExp>();
+const sortedKeywordsCache = new WeakMap<readonly string[], string[]>();
+
+function getCompiledBoundaryRegex(termLower: string): RegExp {
+  let re = compiledBoundaryRegexCache.get(termLower);
+  if (!re) {
+    if (compiledBoundaryRegexCache.size >= MAX_COMPILED_REGEX_CACHE) {
+      compiledBoundaryRegexCache.clear();
+    }
+    re = new RegExp(`(?<![a-z0-9])${escapeRegExp(termLower)}(?![a-z0-9])`, 'gi');
+    compiledBoundaryRegexCache.set(termLower, re);
+  }
+  re.lastIndex = 0;
+  return re;
+}
+
+function getSortedNormalizedKeywords(keywords: string[]): string[] {
+  const cached = sortedKeywordsCache.get(keywords);
+  if (cached) return cached;
+  const sorted = [...new Set(keywords.map((k) => k.trim().toLowerCase()).filter(Boolean))].sort(
+    (a, b) => b.length - a.length
+  );
+  sortedKeywordsCache.set(keywords, sorted);
+  return sorted;
+}
+
 function findKeywordMatches(
   text: string,
   keywords: string[],
@@ -2052,7 +2135,7 @@ function findKeywordMatches(
   for (const ex of exclusions) {
     const cleanEx = ex.trim().toLowerCase();
     if (!cleanEx) continue;
-    const exRegex = new RegExp(`(?<![a-z0-9])${escapeRegExp(cleanEx)}(?![a-z0-9])`, 'gi');
+    const exRegex = getCompiledBoundaryRegex(cleanEx);
     let m: RegExpExecArray | null;
     while ((m = exRegex.exec(lower)) !== null) {
       excludedRanges.push({ start: m.index, end: m.index + m[0].length });
@@ -2060,12 +2143,10 @@ function findKeywordMatches(
   }
 
   const spans: RawSpan[] = [];
-  const sorted = [...new Set(keywords.map((k) => k.trim().toLowerCase()).filter(Boolean))].sort(
-    (a, b) => b.length - a.length
-  );
+  const sorted = getSortedNormalizedKeywords(keywords);
 
   for (const kw of sorted) {
-    const kwRegex = new RegExp(`(?<![a-z0-9])${escapeRegExp(kw)}(?![a-z0-9])`, 'gi');
+    const kwRegex = getCompiledBoundaryRegex(kw);
     let m: RegExpExecArray | null;
     while ((m = kwRegex.exec(lower)) !== null) {
       const start = m.index;
@@ -2103,7 +2184,7 @@ function findKeywordMatches(
   return spans;
 }
 
-export function analyzeDietarySuitability(
+function analyzeDietarySuitability(
   product: ProductData,
   options?: AnalyzeDietaryOptions
 ): DietarySuitability {

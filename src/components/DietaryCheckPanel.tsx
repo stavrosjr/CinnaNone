@@ -62,7 +62,7 @@ function formatFindingBadge(status: AiDietaryFindingStatus): {
   }
 }
 
-export const DietaryReasonsList: React.FC<{
+const DietaryReasonsList: React.FC<{
   suitability: DietarySuitability;
 }> = ({ suitability }) => {
   const definiteReasons = suitability.definiteReasons || [];

@@ -200,7 +200,9 @@ export async function cacheSingleProductOffline(product: ProductData): Promise<v
   }
 }
 
-export async function getOfflineProduct(barcode: string): Promise<ProductData | null> {
+export async function getOfflineProductWithMeta(
+  barcode: string
+): Promise<{ product: ProductData; cachedAt: number } | null> {
   const trimmed = barcode.trim();
   const key = /^[a-zA-Z0-9_-]{7,32}$/.test(trimmed)
     ? trimmed
@@ -218,10 +220,63 @@ export async function getOfflineProduct(barcode: string): Promise<ProductData | 
       req.onerror = () => reject(req.error);
     });
     if (!record) return null;
-    const { cachedAt: _cachedAt, ...product } = record;
-    return product;
+    const { cachedAt, ...product } = record;
+    return { product, cachedAt: typeof cachedAt === 'number' ? cachedAt : 0 };
   } catch {
     return null;
+  } finally {
+    db?.close();
+  }
+}
+
+export async function getOfflineProduct(barcode: string): Promise<ProductData | null> {
+  const entry = await getOfflineProductWithMeta(barcode);
+  return entry ? entry.product : null;
+}
+
+export async function getOfflineProductsByBarcodes(
+  barcodes: string[]
+): Promise<Record<string, ProductData>> {
+  const uniqueKeys = Array.from(
+    new Set(
+      barcodes
+        .map((raw) => {
+          const trimmed = (raw || '').trim();
+          return /^[a-zA-Z0-9_-]{7,32}$/.test(trimmed)
+            ? trimmed
+            : trimmed.replace(/[^0-9]/g, '');
+        })
+        .filter(Boolean)
+    )
+  );
+  if (uniqueKeys.length === 0) return {};
+
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openOfflineDb();
+    const activeDb = db;
+    return await new Promise<Record<string, ProductData>>((resolve, reject) => {
+      const result: Record<string, ProductData> = {};
+      const tx = activeDb.transaction([PRODUCTS_STORE], 'readonly');
+      const store = tx.objectStore(PRODUCTS_STORE);
+
+      for (const key of uniqueKeys) {
+        const req = store.get(key);
+        req.onsuccess = () => {
+          const record = req.result as CachedProductRecord | undefined;
+          if (record) {
+            const { cachedAt: _cachedAt, ...product } = record;
+            result[key] = product;
+          }
+        };
+      }
+
+      tx.oncomplete = () => resolve(result);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => resolve(result);
+    });
+  } catch {
+    return {};
   } finally {
     db?.close();
   }

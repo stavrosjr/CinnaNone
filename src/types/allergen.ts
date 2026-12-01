@@ -398,6 +398,7 @@ export interface RecipeChecklistItem {
   id: string;
   name: string;
   amount: string;
+  quantityCount?: number;
   recipeTitle: string;
   dietaryMode: RecipeDietarySwapMode;
   checked: boolean;
@@ -409,23 +410,124 @@ export interface RecipeChecklistItem {
   matchedPackSize?: string;
 }
 
-export interface SharedRecipeSnapshot {
-  shareId: string;
+export interface RestockItem {
+  id: string;
+  name: string;
+  brand: string;
+  packSize: string;
+  barcode: string;
+  imageUrl: string | null;
+  directProductUrl?: string;
+  quantityCount: number;
+  note: string;
+  bought: boolean;
+  bestStoreName: string;
+  bestPrice: number | null;
+  bestUnitPriceLabel?: string;
+  loyaltyScheme?: string;
+  loyaltyPrice?: number | null;
+  matchedProductTitle?: string;
+  storeQuotes?: RecipeItemStorePrice[];
+  priceCheckedAt: string;
+  priceStatus?: 'idle' | 'loading' | 'loaded' | 'unavailable';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type FamilyMemberPresetColorKey =
+  | 'forest'
+  | 'terracotta'
+  | 'plum'
+  | 'ocean'
+  | 'amber'
+  | 'slate'
+  | 'rose'
+  | 'teal'
+  | 'indigo'
+  | 'berry'
+  | 'crimson'
+  | 'lime';
+
+export type FamilyMemberColorKey = FamilyMemberPresetColorKey | (string & {});
+
+export interface FamilyList {
+  listId: string;
   ownerUid: string;
   title: string;
-  summary: string;
-  category: RecipeCategory;
-  prepTimeMinutes: number;
-  cookTimeMinutes: number;
-  servings: number;
-  ingredients: RecipeIngredientItem[];
-  steps: string[];
-  stepVariations?: RecipeVariationOption[];
-  originalSteps?: string[];
-  hasNonUkOrigin?: boolean;
-  originalTemperatureNote?: string;
-  notes?: string;
-  sharedAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FamilyMember {
+  listId: string;
+  userId: string;
+  ownerUid: string;
+  displayName: string;
+  colorKey: FamilyMemberColorKey;
+  role: 'owner' | 'member';
+  inviteCode: string;
+  joinedAt: string;
+  updatedAt: string;
+}
+
+export interface FamilyInvite {
+  inviteCode: string;
+  listId: string;
+  ownerUid: string;
+  listTitle: string;
+  suggestedName: string;
+  suggestedColor: FamilyMemberColorKey;
+  createdAt: string;
+}
+
+export interface FamilyListItem {
+  listId: string;
+  itemId: string;
+  ownerUid: string;
+  addedByUid: string;
+  addedByName: string;
+  addedByColor: FamilyMemberColorKey;
+  name: string;
+  amount: string;
+  quantityCount?: number;
+  note: string;
+  recipeTitle: string;
+  checked: boolean;
+  checkedByName: string;
+  priceQuotes?: RecipeItemStorePrice[];
+  priceCheckedAt?: string;
+  priceStatus?: 'idle' | 'loading' | 'loaded' | 'unavailable';
+  matchedProductTitle?: string;
+  matchedPackSize?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface JoinedFamilyListRef {
+  userId: string;
+  listId: string;
+  ownerUid: string;
+  title: string;
+  inviteCode: string;
+  displayName: string;
+  colorKey: FamilyMemberColorKey;
+  role: 'owner' | 'member';
+  joinedAt: string;
+  updatedAt: string;
+}
+
+export type CookingTimerStatus = 'running' | 'paused' | 'finished';
+
+export interface CookingTimer {
+  id: string;
+  name: string;
+  totalSeconds: number;
+  remainingSeconds: number;
+  endAtMs: number | null;
+  status: CookingTimerStatus;
+  recipeTitle?: string;
+  stepKey?: string;
+  createdAtMs: number;
 }
 
 

@@ -21,9 +21,16 @@ import {
 } from './allergenEngine';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { classifyRecipeCategory, normalizeRecipeCategory } from './recipeUtils';
+import { sortHistoryNewestFirst } from './storage';
 import type {
   AllergenTrigger,
   DietaryPreference,
+  FamilyInvite,
+  FamilyList,
+  FamilyListItem,
+  FamilyMember,
+  FamilyMemberColorKey,
+  JoinedFamilyListRef,
   MeasurementUnitDefault,
   NutritionMetrics,
   OpenFactsDatabase,
@@ -31,7 +38,10 @@ import type {
   ProductNutrition,
   ProductType,
   RecipeBookStatus,
+  RecipeChecklistItem,
   RecipeIngredientItem,
+  RecipeItemStorePrice,
+  RestockItem,
   SavedRecipe,
   SavedRecipeSource,
   ScanHistoryItem,
@@ -84,12 +94,47 @@ function truncateList(arr: string[] | undefined, maxItems: number, maxItemLen = 
     .slice(0, maxItems);
 }
 
-function timestampToIso(val: unknown): string {
+function timestampToIso(val: unknown, fallbackIso?: string): string {
   if (val instanceof Timestamp) {
     return val.toDate().toISOString();
   }
-  if (typeof val === 'string') return val;
-  return new Date().toISOString();
+  if (
+    val &&
+    typeof val === 'object' &&
+    typeof (val as { toDate?: unknown }).toDate === 'function'
+  ) {
+    try {
+      return (val as { toDate: () => Date }).toDate().toISOString();
+    } catch {
+      // Fall through
+    }
+  }
+  if (
+    val &&
+    typeof val === 'object' &&
+    typeof (val as { seconds?: unknown }).seconds === 'number'
+  ) {
+    const sec = (val as { seconds: number }).seconds;
+    const ns =
+      typeof (val as { nanoseconds?: unknown }).nanoseconds === 'number'
+        ? (val as { nanoseconds: number }).nanoseconds
+        : 0;
+    return new Date(sec * 1000 + Math.floor(ns / 1_000_000)).toISOString();
+  }
+  if (typeof val === 'string' && val.trim()) return val;
+  return fallbackIso || new Date().toISOString();
+}
+
+function toCloudCreateScannedAt(iso: string | undefined) {
+  if (!iso || typeof iso !== 'string') return serverTimestamp();
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return serverTimestamp();
+  const minValidMs = Date.UTC(2020, 0, 1);
+  // Preserve historical timestamps (> 5 mins ago) safely without failing request.time clock skew checks
+  if (ms >= minValidMs && ms < Date.now() - 5 * 60 * 1000) {
+    return Timestamp.fromMillis(ms);
+  }
+  return serverTimestamp();
 }
 
 function sanitizeNutrientValue(val: unknown): number | null {
@@ -238,7 +283,7 @@ export async function upsertProfileToCloud(uid: string, profile: UserProfile): P
   }
 }
 
-export async function upsertCustomTriggerToCloud(
+async function upsertCustomTriggerToCloud(
   uid: string,
   profileId: string,
   trigger: AllergenTrigger
@@ -308,13 +353,17 @@ export async function deleteProfileFromCloud(uid: string, profileId: string): Pr
 
 export async function upsertScanToCloud(
   uid: string,
-  item: ScanHistoryItem
+  item: ScanHistoryItem,
+  options?: { skipIfExists?: boolean; preserveScannedAt?: boolean }
 ): Promise<void> {
   const scanId = sanitizeScanId(item.barcode);
   const path = `users/${uid}/scans/${scanId}`;
   try {
     const ref = doc(db, 'users', uid, 'scans', scanId);
     const snap = await getDoc(ref);
+    if (options?.skipIfExists && snap.exists()) {
+      return;
+    }
 
     const safeVerdict: ScanVerdict = VALID_VERDICTS.has(item.verdict) ? item.verdict : 'unknown';
     const safeVeganStatus: VeganStatus = VALID_VEGAN_STATUSES.has(item.veganStatus)
@@ -388,11 +437,18 @@ export async function upsertScanToCloud(
     };
 
     if (snap.exists()) {
-      await updateDoc(ref, {
-        ...payloadBase,
-        scannedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      if (options?.preserveScannedAt) {
+        await updateDoc(ref, {
+          ...payloadBase,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(ref, {
+          ...payloadBase,
+          scannedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
     } else {
       await setDoc(ref, {
         userId: uid,
@@ -400,7 +456,7 @@ export async function upsertScanToCloud(
         ...payloadBase,
         pantryMark: safePantryMark,
         note: truncate(item.note, 300),
-        scannedAt: serverTimestamp(),
+        scannedAt: toCloudCreateScannedAt(item.scannedAt),
         updatedAt: serverTimestamp(),
       });
     }
@@ -542,13 +598,17 @@ export function subscribeToCloudScans(
               : [],
             pantryMark: data.pantryMark || 'none',
             note: String(data.note || ''),
-            scannedAt: timestampToIso(data.scannedAt),
+            scannedAt: timestampToIso(
+              data.scannedAt || data.updatedAt,
+              d.metadata.hasPendingWrites
+                ? new Date().toISOString()
+                : '1970-01-01T00:00:00.000Z'
+            ),
             product,
           };
-        })
-        .sort((a, b) => b.scannedAt.localeCompare(a.scannedAt));
+        });
 
-      onScans(items);
+      onScans(sortHistoryNewestFirst(items));
     },
     (error) => {
       console.error(`Firestore LIST error at ${path}:`, error);
@@ -1275,4 +1335,1056 @@ export async function deleteSharedRecipeFromCloud(shareId: string): Promise<void
   }
 }
 
+export async function upsertRestockItemToCloud(
+  uid: string,
+  item: RestockItem
+): Promise<void> {
+  const cleanItemId = sanitizeId(item.id);
+  const path = `users/${uid}/restockList/${cleanItemId}`;
+  try {
+    const ref = doc(db, 'users', uid, 'restockList', cleanItemId);
+    const snap = await getDoc(ref);
+
+    const safeBarcode = (item.barcode || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+    const safeBestPrice =
+      typeof item.bestPrice === 'number' && Number.isFinite(item.bestPrice) && item.bestPrice >= 0
+        ? Math.min(10000, Number(item.bestPrice.toFixed(2)))
+        : null;
+    const safeLoyaltyPrice =
+      typeof item.loyaltyPrice === 'number' &&
+      Number.isFinite(item.loyaltyPrice) &&
+      item.loyaltyPrice >= 0
+        ? Math.min(10000, Number(item.loyaltyPrice.toFixed(2)))
+        : null;
+    const safeQuantity =
+      typeof item.quantityCount === 'number' && Number.isFinite(item.quantityCount)
+        ? Math.min(99, Math.max(1, Math.round(item.quantityCount)))
+        : 1;
+
+    const safeQuotes = Array.isArray(item.storeQuotes)
+      ? item.storeQuotes
+          .filter(
+            (q) =>
+              q &&
+              typeof q.storeSlug === 'string' &&
+              q.storeSlug.trim().length > 0 &&
+              typeof q.storeName === 'string' &&
+              q.storeName.trim().length > 0 &&
+              typeof q.price === 'number' &&
+              Number.isFinite(q.price) &&
+              q.price >= 0
+          )
+          .slice(0, 10)
+          .map((q) => ({
+            storeSlug: truncate(q.storeSlug, 40) || 'store',
+            storeName: truncate(q.storeName, 60) || 'Store',
+            price: Math.min(10000, Number(q.price.toFixed(2))),
+            loyaltyPrice:
+              typeof q.loyaltyPrice === 'number' &&
+              Number.isFinite(q.loyaltyPrice) &&
+              q.loyaltyPrice >= 0
+                ? Math.min(10000, Number(q.loyaltyPrice.toFixed(2)))
+                : null,
+            loyaltyScheme: truncate(q.loyaltyScheme, 80),
+            unitPriceLabel: truncate(q.unitPriceLabel, 60),
+            matchedTitle: truncate(q.matchedTitle, 200),
+            packSize: truncate(q.packSize, 60),
+            storeUrl: truncate(q.storeUrl, 500),
+          }))
+      : [];
+
+    const payloadBase = {
+      name: truncate(item.name, 200) || 'Item',
+      brand: truncate(item.brand, 150),
+      packSize: truncate(item.packSize, 60),
+      barcode: safeBarcode,
+      imageUrl: truncate(item.imageUrl, 500),
+      directProductUrl: truncate(item.directProductUrl, 500),
+      quantityCount: safeQuantity,
+      note: truncate(item.note, 200),
+      bought: Boolean(item.bought),
+      bestStoreName: truncate(item.bestStoreName, 80),
+      bestPrice: safeBestPrice,
+      bestUnitPriceLabel: truncate(item.bestUnitPriceLabel, 60),
+      loyaltyScheme: truncate(item.loyaltyScheme, 80),
+      loyaltyPrice: safeLoyaltyPrice,
+      matchedProductTitle: truncate(item.matchedProductTitle, 200),
+      storeQuotes: safeQuotes,
+      priceCheckedAt: truncate(item.priceCheckedAt, 40),
+    };
+
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        ...payloadBase,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        userId: uid,
+        itemId: cleanItemId,
+        ...payloadBase,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteRestockItemFromCloud(
+  uid: string,
+  itemId: string
+): Promise<void> {
+  const cleanItemId = sanitizeId(itemId);
+  const path = `users/${uid}/restockList/${cleanItemId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'restockList', cleanItemId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export function subscribeToRestockList(
+  uid: string,
+  onItems: (items: RestockItem[]) => void,
+  onError?: (error: unknown) => void
+): () => void {
+  const path = `users/${uid}/restockList`;
+  const q = query(
+    collection(db, 'users', uid, 'restockList'),
+    where('userId', '==', uid)
+  );
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: RestockItem[] = snapshot.docs
+        .map((d) => {
+          const data = d.data();
+          const rawQuotes = Array.isArray(data.storeQuotes) ? data.storeQuotes : [];
+          const storeQuotes: RecipeItemStorePrice[] = rawQuotes
+            .filter(
+              (pt: Record<string, unknown>) =>
+                pt &&
+                typeof pt.storeSlug === 'string' &&
+                typeof pt.storeName === 'string' &&
+                typeof pt.price === 'number' &&
+                Number.isFinite(pt.price)
+            )
+            .slice(0, 10)
+            .map((pt: Record<string, unknown>) => ({
+              storeSlug: String(pt.storeSlug),
+              storeName: String(pt.storeName),
+              price: Number(pt.price),
+              loyaltyPrice: typeof pt.loyaltyPrice === 'number' ? Number(pt.loyaltyPrice) : null,
+              loyaltyScheme: pt.loyaltyScheme ? String(pt.loyaltyScheme) : null,
+              unitPriceLabel: pt.unitPriceLabel ? String(pt.unitPriceLabel) : null,
+              matchedTitle: pt.matchedTitle ? String(pt.matchedTitle) : undefined,
+              packSize: pt.packSize ? String(pt.packSize) : undefined,
+              storeUrl: pt.storeUrl ? String(pt.storeUrl) : undefined,
+            }));
+
+          const bestPrice = typeof data.bestPrice === 'number' ? data.bestPrice : null;
+          const loyaltyPrice = typeof data.loyaltyPrice === 'number' ? data.loyaltyPrice : null;
+          const priceStatus: RestockItem['priceStatus'] =
+            storeQuotes.length > 0 || (bestPrice !== null && bestPrice > 0)
+              ? 'loaded'
+              : data.priceCheckedAt
+                ? 'unavailable'
+                : 'idle';
+
+          return {
+            id: String(data.itemId || d.id),
+            name: String(data.name || 'Item'),
+            brand: String(data.brand || ''),
+            packSize: String(data.packSize || ''),
+            barcode: String(data.barcode || ''),
+            imageUrl: data.imageUrl ? String(data.imageUrl) : null,
+            directProductUrl: data.directProductUrl ? String(data.directProductUrl) : undefined,
+            quantityCount:
+              typeof data.quantityCount === 'number' && data.quantityCount >= 1
+                ? Math.min(99, Math.round(data.quantityCount))
+                : 1,
+            note: String(data.note || ''),
+            bought: Boolean(data.bought),
+            bestStoreName: String(data.bestStoreName || ''),
+            bestPrice,
+            bestUnitPriceLabel: data.bestUnitPriceLabel ? String(data.bestUnitPriceLabel) : undefined,
+            loyaltyScheme: data.loyaltyScheme ? String(data.loyaltyScheme) : undefined,
+            loyaltyPrice,
+            matchedProductTitle: data.matchedProductTitle
+              ? String(data.matchedProductTitle)
+              : undefined,
+            storeQuotes: storeQuotes.length > 0 ? storeQuotes : undefined,
+            priceCheckedAt: String(data.priceCheckedAt || ''),
+            priceStatus,
+            createdAt: timestampToIso(data.createdAt),
+            updatedAt: timestampToIso(data.updatedAt),
+          };
+        })
+        .sort((a, b) => {
+          if (a.bought !== b.bought) return a.bought ? 1 : -1;
+          return b.createdAt.localeCompare(a.createdAt);
+        });
+
+      onItems(items);
+    },
+    (error) => {
+      console.error(`Firestore LIST error at ${path}:`, error);
+      if (onError) {
+        onError(error);
+      } else {
+        handleFirestoreError(error, OperationType.LIST, path);
+      }
+    }
+  );
+}
+
+// --- Family Shared Shopping Lists ---
+
+const VALID_FAMILY_COLORS = new Set<string>([
+  'forest',
+  'terracotta',
+  'plum',
+  'ocean',
+  'amber',
+  'slate',
+  'rose',
+  'teal',
+  'indigo',
+  'berry',
+  'crimson',
+  'lime',
+]);
+
+const VALID_HEX_COLOR_REGEX = /^#[0-9a-fA-F]{6}$/;
+
+function normalizeFamilyColor(val: unknown): FamilyMemberColorKey {
+  if (typeof val !== 'string') return 'forest';
+  const trimmed = val.trim();
+  if (VALID_FAMILY_COLORS.has(trimmed)) return trimmed as FamilyMemberColorKey;
+  if (VALID_HEX_COLOR_REGEX.test(trimmed)) return trimmed.toUpperCase() as FamilyMemberColorKey;
+  return 'forest';
+}
+
+function sanitizePriceQuotesForFamily(raw: unknown) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (q): q is RecipeItemStorePrice =>
+        Boolean(q) &&
+        typeof q === 'object' &&
+        typeof (q as RecipeItemStorePrice).storeSlug === 'string' &&
+        (q as RecipeItemStorePrice).storeSlug.trim().length > 0 &&
+        typeof (q as RecipeItemStorePrice).storeName === 'string' &&
+        (q as RecipeItemStorePrice).storeName.trim().length > 0 &&
+        typeof (q as RecipeItemStorePrice).price === 'number' &&
+        Number.isFinite((q as RecipeItemStorePrice).price) &&
+        (q as RecipeItemStorePrice).price >= 0
+    )
+    .slice(0, 10)
+    .map((q) => ({
+      storeSlug: truncate(q.storeSlug, 40) || 'store',
+      storeName: truncate(q.storeName, 60) || 'Store',
+      price: Math.min(10000, Number(q.price.toFixed(2))),
+      loyaltyPrice:
+        typeof q.loyaltyPrice === 'number' &&
+        Number.isFinite(q.loyaltyPrice) &&
+        q.loyaltyPrice >= 0
+          ? Math.min(10000, Number(q.loyaltyPrice.toFixed(2)))
+          : null,
+      loyaltyScheme: truncate(q.loyaltyScheme, 80),
+      unitPriceLabel: truncate(q.unitPriceLabel, 60),
+      matchedTitle: truncate(q.matchedTitle, 200),
+      packSize: truncate(q.packSize, 60),
+      storeUrl: truncate(q.storeUrl, 500),
+    }));
+}
+
+function mapPriceQuotesFromDoc(raw: unknown): RecipeItemStorePrice[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (pt: Record<string, unknown>) =>
+        pt &&
+        typeof pt.storeSlug === 'string' &&
+        typeof pt.storeName === 'string' &&
+        typeof pt.price === 'number' &&
+        Number.isFinite(pt.price)
+    )
+    .slice(0, 10)
+    .map((pt: Record<string, unknown>) => ({
+      storeSlug: String(pt.storeSlug),
+      storeName: String(pt.storeName),
+      price: Number(pt.price),
+      loyaltyPrice: typeof pt.loyaltyPrice === 'number' ? Number(pt.loyaltyPrice) : null,
+      loyaltyScheme: pt.loyaltyScheme ? String(pt.loyaltyScheme) : null,
+      unitPriceLabel: pt.unitPriceLabel ? String(pt.unitPriceLabel) : null,
+      matchedTitle: pt.matchedTitle ? String(pt.matchedTitle) : undefined,
+      packSize: pt.packSize ? String(pt.packSize) : undefined,
+      storeUrl: pt.storeUrl ? String(pt.storeUrl) : undefined,
+    }));
+}
+
+export async function createFamilyListInCloud(params: {
+  uid: string;
+  title: string;
+  ownerDisplayName: string;
+  ownerColor: FamilyMemberColorKey;
+}): Promise<JoinedFamilyListRef> {
+  const { uid, title, ownerDisplayName, ownerColor } = params;
+  const listId = sanitizeId(
+    `fl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+  );
+  const cleanTitle = truncate(title, 80) || 'Family Shopping List';
+  const cleanName = truncate(ownerDisplayName, 40) || 'Organiser';
+  const safeColor = normalizeFamilyColor(ownerColor);
+  const listPath = `familyLists/${listId}`;
+
+  try {
+    // 1. Create the root FamilyList doc first so security rules `exists(...)` passes for member doc
+    await setDoc(doc(db, 'familyLists', listId), {
+      listId,
+      ownerUid: uid,
+      title: cleanTitle,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    // 2. Register the owner in members subcollection
+    await setDoc(doc(db, 'familyLists', listId, 'members', uid), {
+      listId,
+      userId: uid,
+      ownerUid: uid,
+      displayName: cleanName,
+      colorKey: safeColor,
+      role: 'owner',
+      inviteCode: '',
+      joinedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    // 3. Index in user's joinedFamilyLists for instant discovery across devices
+    await setDoc(doc(db, 'users', uid, 'joinedFamilyLists', listId), {
+      userId: uid,
+      listId,
+      ownerUid: uid,
+      title: cleanTitle,
+      inviteCode: '',
+      displayName: cleanName,
+      colorKey: safeColor,
+      role: 'owner',
+      joinedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    const nowIso = new Date().toISOString();
+    return {
+      userId: uid,
+      listId,
+      ownerUid: uid,
+      title: cleanTitle,
+      inviteCode: '',
+      displayName: cleanName,
+      colorKey: safeColor,
+      role: 'owner',
+      joinedAt: nowIso,
+      updatedAt: nowIso,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, listPath);
+  }
+}
+
+export async function updateFamilyListTitleInCloud(
+  uid: string,
+  listId: string,
+  title: string
+): Promise<void> {
+  const cleanListId = sanitizeId(listId);
+  const cleanTitle = truncate(title, 80) || 'Family Shopping List';
+  const path = `familyLists/${cleanListId}`;
+  try {
+    await updateDoc(doc(db, 'familyLists', cleanListId), {
+      title: cleanTitle,
+      updatedAt: serverTimestamp(),
+    });
+    const refDoc = doc(db, 'users', uid, 'joinedFamilyLists', cleanListId);
+    const snap = await getDoc(refDoc);
+    if (snap.exists()) {
+      await updateDoc(refDoc, {
+        title: cleanTitle,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function createFamilyInviteInCloud(params: {
+  uid: string;
+  listId: string;
+  listTitle: string;
+  suggestedName?: string;
+  suggestedColor?: FamilyMemberColorKey;
+}): Promise<FamilyInvite> {
+  const cleanListId = sanitizeId(params.listId);
+  const inviteCode = sanitizeId(
+    `inv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`
+  ).slice(0, 64);
+  const path = `familyLists/${cleanListId}/invites/${inviteCode}`;
+  const cleanTitle = truncate(params.listTitle, 80) || 'Family Shopping List';
+  const cleanSuggested = truncate(params.suggestedName, 40);
+  const safeColor = normalizeFamilyColor(params.suggestedColor);
+
+  try {
+    await setDoc(doc(db, 'familyLists', cleanListId, 'invites', inviteCode), {
+      inviteCode,
+      listId: cleanListId,
+      ownerUid: params.uid,
+      listTitle: cleanTitle,
+      suggestedName: cleanSuggested,
+      suggestedColor: safeColor,
+      createdAt: serverTimestamp(),
+    });
+    return {
+      inviteCode,
+      listId: cleanListId,
+      ownerUid: params.uid,
+      listTitle: cleanTitle,
+      suggestedName: cleanSuggested,
+      suggestedColor: safeColor,
+      createdAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteFamilyInviteFromCloud(
+  listId: string,
+  inviteCode: string
+): Promise<void> {
+  const cleanListId = sanitizeId(listId);
+  const cleanCode = sanitizeId(inviteCode).slice(0, 64);
+  const path = `familyLists/${cleanListId}/invites/${cleanCode}`;
+  try {
+    await deleteDoc(doc(db, 'familyLists', cleanListId, 'invites', cleanCode));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function fetchFamilyInviteFromCloud(
+  listId: string,
+  inviteCode: string
+): Promise<FamilyInvite | null> {
+  const cleanListId = sanitizeId(listId);
+  const cleanCode = sanitizeId(inviteCode).slice(0, 64);
+  if (cleanCode.length < 8) return null;
+  const path = `familyLists/${cleanListId}/invites/${cleanCode}`;
+  try {
+    const snap = await getDoc(doc(db, 'familyLists', cleanListId, 'invites', cleanCode));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    return {
+      inviteCode: String(data.inviteCode || cleanCode),
+      listId: String(data.listId || cleanListId),
+      ownerUid: String(data.ownerUid || ''),
+      listTitle: String(data.listTitle || 'Family Shopping List'),
+      suggestedName: String(data.suggestedName || ''),
+      suggestedColor: normalizeFamilyColor(data.suggestedColor),
+      createdAt: timestampToIso(data.createdAt),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+export async function joinFamilyListWithInviteInCloud(params: {
+  uid: string;
+  invite: FamilyInvite;
+  displayName: string;
+  colorKey: FamilyMemberColorKey;
+}): Promise<JoinedFamilyListRef> {
+  const { uid, invite, displayName, colorKey } = params;
+  const cleanListId = sanitizeId(invite.listId);
+  const cleanCode = sanitizeId(invite.inviteCode).slice(0, 64);
+  const cleanName = truncate(displayName, 40) || 'Family Member';
+  const safeColor = normalizeFamilyColor(colorKey);
+  const cleanTitle = truncate(invite.listTitle, 80) || 'Family Shopping List';
+  const isSelfOwner = uid === invite.ownerUid;
+  const memberPath = `familyLists/${cleanListId}/members/${uid}`;
+
+  try {
+    const memberRef = doc(db, 'familyLists', cleanListId, 'members', uid);
+    const existingMember = await getDoc(memberRef);
+
+    if (existingMember.exists()) {
+      await updateDoc(memberRef, {
+        displayName: cleanName,
+        colorKey: safeColor,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(memberRef, {
+        listId: cleanListId,
+        userId: uid,
+        ownerUid: invite.ownerUid,
+        displayName: cleanName,
+        colorKey: safeColor,
+        role: isSelfOwner ? 'owner' : 'member',
+        inviteCode: isSelfOwner ? '' : cleanCode,
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const joinedRef = doc(db, 'users', uid, 'joinedFamilyLists', cleanListId);
+    const existingJoined = await getDoc(joinedRef);
+    if (existingJoined.exists()) {
+      await updateDoc(joinedRef, {
+        title: cleanTitle,
+        inviteCode: isSelfOwner ? '' : cleanCode,
+        displayName: cleanName,
+        colorKey: safeColor,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(joinedRef, {
+        userId: uid,
+        listId: cleanListId,
+        ownerUid: invite.ownerUid,
+        title: cleanTitle,
+        inviteCode: isSelfOwner ? '' : cleanCode,
+        displayName: cleanName,
+        colorKey: safeColor,
+        role: isSelfOwner ? 'owner' : 'member',
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    return {
+      userId: uid,
+      listId: cleanListId,
+      ownerUid: invite.ownerUid,
+      title: cleanTitle,
+      inviteCode: isSelfOwner ? '' : cleanCode,
+      displayName: cleanName,
+      colorKey: safeColor,
+      role: isSelfOwner ? 'owner' : 'member',
+      joinedAt: nowIso,
+      updatedAt: nowIso,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, memberPath);
+  }
+}
+
+export async function updateFamilyMemberProfileInCloud(params: {
+  uid: string;
+  listId: string;
+  memberUid: string;
+  displayName: string;
+  colorKey: FamilyMemberColorKey;
+}): Promise<void> {
+  const cleanListId = sanitizeId(params.listId);
+  const cleanMemberUid = sanitizeId(params.memberUid);
+  const cleanName = truncate(params.displayName, 40) || 'Family Member';
+  const safeColor = normalizeFamilyColor(params.colorKey);
+  const path = `familyLists/${cleanListId}/members/${cleanMemberUid}`;
+
+  try {
+    await updateDoc(doc(db, 'familyLists', cleanListId, 'members', cleanMemberUid), {
+      displayName: cleanName,
+      colorKey: safeColor,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (params.uid === cleanMemberUid) {
+      const joinedRef = doc(db, 'users', params.uid, 'joinedFamilyLists', cleanListId);
+      const joinedSnap = await getDoc(joinedRef);
+      if (joinedSnap.exists()) {
+        await updateDoc(joinedRef, {
+          displayName: cleanName,
+          colorKey: safeColor,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      // Sync existing items added by this member so their highlight colour updates immediately
+      try {
+        const myItemsSnap = await getDocs(
+          query(
+            collection(db, 'familyLists', cleanListId, 'items'),
+            where('addedByUid', '==', cleanMemberUid)
+          )
+        );
+        for (const itemDoc of myItemsSnap.docs) {
+          const d = itemDoc.data();
+          if (d.addedByName !== cleanName || d.addedByColor !== safeColor) {
+            await updateDoc(itemDoc.ref, {
+              addedByName: cleanName,
+              addedByColor: safeColor,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+      } catch {
+        // Live member map lookup in UI still reflects updated colour
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function removeFamilyMemberFromCloud(
+  listId: string,
+  memberUid: string
+): Promise<void> {
+  const cleanListId = sanitizeId(listId);
+  const cleanMemberUid = sanitizeId(memberUid);
+  const path = `familyLists/${cleanListId}/members/${cleanMemberUid}`;
+  try {
+    await deleteDoc(doc(db, 'familyLists', cleanListId, 'members', cleanMemberUid));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function leaveFamilyListInCloud(
+  uid: string,
+  listId: string
+): Promise<void> {
+  const cleanListId = sanitizeId(listId);
+  const path = `users/${uid}/joinedFamilyLists/${cleanListId}`;
+  try {
+    try {
+      await deleteDoc(doc(db, 'familyLists', cleanListId, 'members', uid));
+    } catch {
+      // Member doc may already have been removed by owner
+    }
+    await deleteDoc(doc(db, 'users', uid, 'joinedFamilyLists', cleanListId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function deleteFamilyListFromCloud(
+  uid: string,
+  listId: string
+): Promise<void> {
+  const cleanListId = sanitizeId(listId);
+  const path = `familyLists/${cleanListId}`;
+  try {
+    const [itemsSnap, invitesSnap, membersSnap] = await Promise.all([
+      getDocs(
+        query(collection(db, 'familyLists', cleanListId, 'items'), where('ownerUid', '==', uid))
+      ),
+      getDocs(
+        query(collection(db, 'familyLists', cleanListId, 'invites'), where('ownerUid', '==', uid))
+      ),
+      getDocs(
+        query(collection(db, 'familyLists', cleanListId, 'members'), where('ownerUid', '==', uid))
+      ),
+    ]);
+
+    for (const d of itemsSnap.docs) {
+      await deleteDoc(d.ref);
+    }
+    for (const d of invitesSnap.docs) {
+      await deleteDoc(d.ref);
+    }
+    for (const d of membersSnap.docs) {
+      await deleteDoc(d.ref);
+    }
+
+    try {
+      await deleteDoc(doc(db, 'familyLists', cleanListId));
+    } catch {
+      // List doc may already be removed
+    }
+
+    await deleteDoc(doc(db, 'users', uid, 'joinedFamilyLists', cleanListId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function upsertFamilyListItemToCloud(
+  listId: string,
+  item: FamilyListItem
+): Promise<void> {
+  const cleanListId = sanitizeId(listId);
+  const cleanItemId = sanitizeId(item.itemId);
+  const path = `familyLists/${cleanListId}/items/${cleanItemId}`;
+
+  const safeQuotes = sanitizePriceQuotesForFamily(item.priceQuotes);
+  const safeQty =
+    typeof item.quantityCount === 'number' && Number.isFinite(item.quantityCount)
+      ? Math.min(99, Math.max(1, Math.round(item.quantityCount)))
+      : 1;
+  const commonMutable = {
+    name: truncate(item.name, 200) || 'Item',
+    amount: truncate(item.amount, 60),
+    quantityCount: safeQty,
+    note: truncate(item.note, 200),
+    addedByName: truncate(item.addedByName, 40) || 'Family Member',
+    addedByColor: normalizeFamilyColor(item.addedByColor),
+    checked: Boolean(item.checked),
+    checkedByName: truncate(item.checkedByName, 40),
+    priceQuotes: safeQuotes,
+    priceCheckedAt: truncate(item.priceCheckedAt, 40),
+    matchedProductTitle: truncate(item.matchedProductTitle, 200),
+    matchedPackSize: truncate(item.matchedPackSize, 60),
+    updatedAt: serverTimestamp(),
+  };
+
+  const ref = doc(db, 'familyLists', cleanListId, 'items', cleanItemId);
+  let exists = false;
+  try {
+    const snap = await getDoc(ref);
+    exists = snap.exists();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+
+  try {
+    if (exists) {
+      await updateDoc(ref, commonMutable);
+    } else {
+      await setDoc(ref, {
+        listId: cleanListId,
+        itemId: cleanItemId,
+        ownerUid: sanitizeId(item.ownerUid),
+        addedByUid: sanitizeId(item.addedByUid),
+        recipeTitle: truncate(item.recipeTitle, 120),
+        ...commonMutable,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, exists ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
+}
+
+export async function deleteFamilyListItemFromCloud(
+  listId: string,
+  itemId: string
+): Promise<void> {
+  const cleanListId = sanitizeId(listId);
+  const cleanItemId = sanitizeId(itemId);
+  const path = `familyLists/${cleanListId}/items/${cleanItemId}`;
+  try {
+    await deleteDoc(doc(db, 'familyLists', cleanListId, 'items', cleanItemId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function importRecipeChecklistToFamilyList(params: {
+  uid: string;
+  listRef: JoinedFamilyListRef;
+  checklist: RecipeChecklistItem[];
+  restockItems?: RestockItem[];
+  existingItems: FamilyListItem[];
+}): Promise<number> {
+  const { uid, listRef, checklist, restockItems = [], existingItems } = params;
+  const uidPrefix = sanitizeId(uid).slice(0, 8);
+  const batchStamp = Date.now().toString(36);
+  const existingKeys = new Set(
+    existingItems
+      .filter((i) => i.addedByUid === uid)
+      .map((i) => i.name.trim().toLowerCase().replace(/\s+/g, ' '))
+  );
+
+  let imported = 0;
+  for (const r of restockItems) {
+    const norm = r.name.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!norm || existingKeys.has(norm)) continue;
+    existingKeys.add(norm);
+    const itemId = sanitizeId(`fam_rst_${uidPrefix}_${r.id.slice(0, 60)}_${batchStamp}_${imported}`);
+    await upsertFamilyListItemToCloud(listRef.listId, {
+      listId: listRef.listId,
+      itemId,
+      ownerUid: listRef.ownerUid,
+      addedByUid: uid,
+      addedByName: listRef.displayName,
+      addedByColor: listRef.colorKey,
+      name: r.name,
+      amount: r.packSize || '',
+      quantityCount: Math.min(99, Math.max(1, Math.round(r.quantityCount || 1))),
+      note: r.note || '',
+      recipeTitle: r.brand ? `${r.brand} · Shopping List` : 'Shopping List',
+      checked: Boolean(r.bought),
+      checkedByName: r.bought ? listRef.displayName : '',
+      priceQuotes: r.storeQuotes,
+      priceCheckedAt: r.priceCheckedAt || '',
+      matchedProductTitle: r.matchedProductTitle || '',
+      matchedPackSize: r.packSize || '',
+      createdAt: r.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    imported += 1;
+  }
+
+  for (const c of checklist) {
+    const norm = c.name.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!norm || existingKeys.has(norm)) continue;
+    existingKeys.add(norm);
+    const itemId = sanitizeId(
+      c.id.startsWith('chk_')
+        ? `fam_${uidPrefix}_${c.id.slice(0, 70)}_${batchStamp}_${imported}`
+        : `fam_${uidPrefix}_${batchStamp}_${imported}`
+    );
+    await upsertFamilyListItemToCloud(listRef.listId, {
+      listId: listRef.listId,
+      itemId,
+      ownerUid: listRef.ownerUid,
+      addedByUid: uid,
+      addedByName: listRef.displayName,
+      addedByColor: listRef.colorKey,
+      name: c.name,
+      amount: c.amount || '',
+      quantityCount: Math.min(99, Math.max(1, Math.round(c.quantityCount || 1))),
+      note: '',
+      recipeTitle: c.recipeTitle || 'Shopping List',
+      checked: Boolean(c.checked),
+      checkedByName: c.checked ? listRef.displayName : '',
+      priceQuotes: c.priceQuotes,
+      priceCheckedAt: c.priceCheckedAt || '',
+      matchedProductTitle: c.matchedProductTitle || '',
+      matchedPackSize: c.matchedPackSize || '',
+      createdAt: c.addedAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    imported += 1;
+  }
+  return imported;
+}
+
+export function subscribeToJoinedFamilyLists(
+  uid: string,
+  onLists: (lists: JoinedFamilyListRef[]) => void,
+  onError?: (error: unknown) => void
+): () => void {
+  const path = `users/${uid}/joinedFamilyLists`;
+  const q = query(
+    collection(db, 'users', uid, 'joinedFamilyLists'),
+    where('userId', '==', uid)
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const lists: JoinedFamilyListRef[] = snapshot.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            userId: String(data.userId || uid),
+            listId: String(data.listId || d.id),
+            ownerUid: String(data.ownerUid || ''),
+            title: String(data.title || 'Family Shopping List'),
+            inviteCode: String(data.inviteCode || ''),
+            displayName: String(data.displayName || 'Me'),
+            colorKey: normalizeFamilyColor(data.colorKey),
+            role: (data.role === 'owner' ? 'owner' : 'member') as 'owner' | 'member',
+            joinedAt: timestampToIso(data.joinedAt),
+            updatedAt: timestampToIso(data.updatedAt),
+          };
+        })
+        .sort((a, b) => {
+          if (a.role !== b.role) return a.role === 'owner' ? -1 : 1;
+          return b.joinedAt.localeCompare(a.joinedAt);
+        });
+      onLists(lists);
+    },
+    (error) => {
+      console.error(`Firestore LIST error at ${path}:`, error);
+      if (onError) onError(error);
+      else handleFirestoreError(error, OperationType.LIST, path);
+    }
+  );
+}
+
+export function subscribeToFamilyMembers(
+  listId: string,
+  ownerUid: string,
+  onMembers: (members: FamilyMember[]) => void,
+  onError?: (error: unknown) => void
+): () => void {
+  const cleanListId = sanitizeId(listId);
+  const path = `familyLists/${cleanListId}/members`;
+  const q = query(
+    collection(db, 'familyLists', cleanListId, 'members'),
+    where('ownerUid', '==', ownerUid)
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const members: FamilyMember[] = snapshot.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            listId: String(data.listId || cleanListId),
+            userId: String(data.userId || d.id),
+            ownerUid: String(data.ownerUid || ownerUid),
+            displayName: String(data.displayName || 'Family Member'),
+            colorKey: normalizeFamilyColor(data.colorKey),
+            role: (data.role === 'owner' ? 'owner' : 'member') as 'owner' | 'member',
+            inviteCode: String(data.inviteCode || ''),
+            joinedAt: timestampToIso(data.joinedAt),
+            updatedAt: timestampToIso(data.updatedAt),
+          };
+        })
+        .sort((a, b) => {
+          if (a.role !== b.role) return a.role === 'owner' ? -1 : 1;
+          return a.joinedAt.localeCompare(b.joinedAt);
+        });
+      onMembers(members);
+    },
+    (error) => {
+      console.error(`Firestore LIST error at ${path}:`, error);
+      if (onError) onError(error);
+      else handleFirestoreError(error, OperationType.LIST, path);
+    }
+  );
+}
+
+export function subscribeToFamilyInvites(
+  listId: string,
+  ownerUid: string,
+  onInvites: (invites: FamilyInvite[]) => void,
+  onError?: (error: unknown) => void
+): () => void {
+  const cleanListId = sanitizeId(listId);
+  const path = `familyLists/${cleanListId}/invites`;
+  const q = query(
+    collection(db, 'familyLists', cleanListId, 'invites'),
+    where('ownerUid', '==', ownerUid)
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const invites: FamilyInvite[] = snapshot.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            inviteCode: String(data.inviteCode || d.id),
+            listId: String(data.listId || cleanListId),
+            ownerUid: String(data.ownerUid || ownerUid),
+            listTitle: String(data.listTitle || 'Family Shopping List'),
+            suggestedName: String(data.suggestedName || ''),
+            suggestedColor: normalizeFamilyColor(data.suggestedColor),
+            createdAt: timestampToIso(data.createdAt),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onInvites(invites);
+    },
+    (error) => {
+      console.error(`Firestore LIST error at ${path}:`, error);
+      if (onError) onError(error);
+      else handleFirestoreError(error, OperationType.LIST, path);
+    }
+  );
+}
+
+export function subscribeToFamilyListItems(
+  listId: string,
+  uid: string,
+  isOwner: boolean,
+  onItems: (items: FamilyListItem[]) => void,
+  onError?: (error: unknown) => void
+): () => void {
+  const cleanListId = sanitizeId(listId);
+  const path = `familyLists/${cleanListId}/items`;
+  const q = query(
+    collection(db, 'familyLists', cleanListId, 'items'),
+    where(isOwner ? 'ownerUid' : 'addedByUid', '==', uid)
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: FamilyListItem[] = snapshot.docs
+        .map((d) => {
+          const data = d.data();
+          const quotes = mapPriceQuotesFromDoc(data.priceQuotes);
+          const priceStatus: FamilyListItem['priceStatus'] =
+            quotes.length > 0
+              ? 'loaded'
+              : data.priceCheckedAt
+                ? 'unavailable'
+                : 'idle';
+          const rawAmountStr = String(data.amount || '');
+          const legacyMultMatch = rawAmountStr.match(/^×(\d{1,2})$/);
+          const qtyCount =
+            typeof data.quantityCount === 'number' && data.quantityCount >= 1
+              ? Math.min(99, Math.round(data.quantityCount))
+              : legacyMultMatch
+                ? Math.min(99, Math.max(1, parseInt(legacyMultMatch[1], 10)))
+                : 1;
+          return {
+            listId: String(data.listId || cleanListId),
+            itemId: String(data.itemId || d.id),
+            ownerUid: String(data.ownerUid || ''),
+            addedByUid: String(data.addedByUid || ''),
+            addedByName: String(data.addedByName || 'Family Member'),
+            addedByColor: normalizeFamilyColor(data.addedByColor),
+            name: String(data.name || 'Item'),
+            amount: legacyMultMatch ? String(data.matchedPackSize || '') : rawAmountStr,
+            quantityCount: qtyCount,
+            note: String(data.note || ''),
+            recipeTitle: String(data.recipeTitle || ''),
+            checked: Boolean(data.checked),
+            checkedByName: String(data.checkedByName || ''),
+            priceQuotes: quotes.length > 0 ? quotes : undefined,
+            priceCheckedAt: String(data.priceCheckedAt || ''),
+            priceStatus,
+            matchedProductTitle: data.matchedProductTitle
+              ? String(data.matchedProductTitle)
+              : undefined,
+            matchedPackSize: data.matchedPackSize ? String(data.matchedPackSize) : undefined,
+            createdAt: timestampToIso(data.createdAt),
+            updatedAt: timestampToIso(data.updatedAt),
+          };
+        })
+        .sort((a, b) => {
+          if (a.checked !== b.checked) return a.checked ? 1 : -1;
+          return b.createdAt.localeCompare(a.createdAt);
+        });
+      onItems(items);
+    },
+    (error) => {
+      console.error(`Firestore LIST error at ${path}:`, error);
+      if (onError) onError(error);
+      else handleFirestoreError(error, OperationType.LIST, path);
+    }
+  );
+}
+
+export async function fetchFamilyListMetaFromCloud(
+  listId: string
+): Promise<FamilyList | null> {
+  const cleanListId = sanitizeId(listId);
+  const path = `familyLists/${cleanListId}`;
+  try {
+    const snap = await getDoc(doc(db, 'familyLists', cleanListId));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    return {
+      listId: String(data.listId || cleanListId),
+      ownerUid: String(data.ownerUid || ''),
+      title: String(data.title || 'Family Shopping List'),
+      createdAt: timestampToIso(data.createdAt),
+      updatedAt: timestampToIso(data.updatedAt),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
 

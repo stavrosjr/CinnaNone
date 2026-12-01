@@ -166,7 +166,7 @@ function formatWeightedContainer(
  * decimals, ranges like "2-3", metric units, weighted containers like "400g tin" -> "1600g (4 tins)",
  * and weightless packs like "1 pack" -> "2 packs") for any target portion size.
  */
-export function scaleIngredientAmount(
+function scaleIngredientAmount(
   amount: string,
   baseServings: number,
   targetServings: number

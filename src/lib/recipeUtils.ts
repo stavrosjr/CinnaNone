@@ -133,7 +133,7 @@ export function isGenericPlaceholderSwap(swap: string): boolean {
 const VEGETARIAN_SUBSTITUTE_PHRASE =
   /\b(?:meat-?free|vegetarian|vegan|plant-?based|veggie|gelatine?-?free|gelatin\s+free|gelatine\s+free|quorn|soy|soya|tofu|jackfruit|seitan|mushroom|lentil)\s+(?:mince|beef|chicken|pork|lamb|bacon|lardons|rashers|sausages?|burgers?|ham|duck|turkey|fish|prawns?|marshmallows?|pieces|fillets?|chunks?|stock)\b/gi;
 
-export function isAmbiguousMeatOrVegIngredient(rawText: string): boolean {
+function isAmbiguousMeatOrVegIngredient(rawText: string): boolean {
   const text = (rawText || '').trim();
   if (!text) return false;
   return (
@@ -721,4 +721,15 @@ export function isCopycatFeasible(product: ProductData): {
   return { feasible: true };
 }
 
+export function isCopycatRecipe(recipe: {
+  source?: string;
+  category?: string;
+  title?: string;
+}): boolean {
+  return (
+    recipe.source === 'copycat' ||
+    recipe.category === 'Copycat Recipes' ||
+    /\bcopycat\b/i.test(recipe.title || '')
+  );
+}
 

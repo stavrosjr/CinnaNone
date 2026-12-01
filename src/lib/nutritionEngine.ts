@@ -128,7 +128,7 @@ function formatAmountLabel(amount: number, unit: 'g' | 'ml'): string {
 /**
  * Parses product net weight or volume from `product.quantity` (e.g. "45g", "1.5kg", "500ml", "1L", "4 x 125g").
  */
-export function parseQuantityForNutrition(raw?: string | null): ParsedPackQuantity | null {
+function parseQuantityForNutrition(raw?: string | null): ParsedPackQuantity | null {
   if (!raw || typeof raw !== 'string') return null;
   const normalized = raw.replace(/\s+/g, ' ').trim();
   if (!normalized) return null;
@@ -180,7 +180,7 @@ export function parseQuantityForNutrition(raw?: string | null): ParsedPackQuanti
   return null;
 }
 
-export function parseServingSizeGramsOrMl(
+function parseServingSizeGramsOrMl(
   servingSize?: string | null
 ): { amount: number; basis: NutritionBasis } | null {
   if (!servingSize || typeof servingSize !== 'string') return null;
@@ -334,7 +334,7 @@ function scaleForPack(valuePer100: number | null, totalAmount: number | null, de
   return roundNutrient((valuePer100 * totalAmount) / 100, decimals);
 }
 
-export function hasAnyNutritionMetric(metrics?: NutritionMetrics | null): boolean {
+function hasAnyNutritionMetric(metrics?: NutritionMetrics | null): boolean {
   if (!metrics) return false;
   return (
     toFiniteNumber(metrics.energyKcal) !== null ||

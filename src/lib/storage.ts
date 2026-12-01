@@ -8,6 +8,7 @@ import type {
   RecipeChecklistItem,
   RecipeIngredientItem,
   RecipeItemStorePrice,
+  RestockItem,
   SavedRecipe,
   ScanHistoryItem,
   ShoppingListItem,
@@ -27,6 +28,8 @@ const RECIPE_VIEW_MODE_KEY = 'cinnanone_recipe_view_mode_v1';
 const HISTORY_VIEW_MODE_KEY = 'cinnanone_history_view_mode_v1';
 const SHARED_RECIPE_IDS_KEY = 'cinnanone_shared_recipe_ids_v1';
 const RECIPE_DIETARY_FLAG_KEY = 'cinnanone_recipe_dietary_flag_v1';
+const RESTOCK_LIST_KEY = 'cinnanone_restock_list_v1';
+const RESTOCK_SUPERMARKETS_KEY = 'cinnanone_restock_supermarkets_v1';
 
 export const MAIN_UK_SUPERMARKETS: Array<{ slug: string; name: string }> = [
   { slug: 'tesco', name: 'Tesco' },
@@ -292,7 +295,7 @@ export function buildShoppingListItemId(params: {
   return `item_${combined || Date.now()}`;
 }
 
-export function hydrateProfile(raw: Partial<UserProfile> & { triggers?: UserProfile['triggers'] }): UserProfile {
+function hydrateProfile(raw: Partial<UserProfile> & { triggers?: UserProfile['triggers'] }): UserProfile {
   const existingMap = new Map((raw.triggers || []).map((t) => [t.id, t]));
   const mergedPresets = ALLERGEN_PRESETS.map((preset) => {
     const saved = existingMap.get(preset.id);
@@ -372,6 +375,23 @@ export function saveActiveProfileId(id: string): void {
   }
 }
 
+export function sortHistoryNewestFirst(items: ScanHistoryItem[]): ScanHistoryItem[] {
+  return items
+    .map((item, idx) => {
+      const ms = item.scannedAt ? Date.parse(item.scannedAt) : NaN;
+      return {
+        item,
+        idx,
+        ms: Number.isFinite(ms) ? ms : 0,
+      };
+    })
+    .sort((a, b) => {
+      if (b.ms !== a.ms) return b.ms - a.ms;
+      return a.idx - b.idx;
+    })
+    .map((entry) => entry.item);
+}
+
 export function loadHistory(): ScanHistoryItem[] {
   try {
     const raw =
@@ -380,12 +400,19 @@ export function loadHistory(): ScanHistoryItem[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.map((item) => ({
+    const normalized: ScanHistoryItem[] = parsed.map((item) => ({
       ...item,
-      productType: item.productType || classifyProductType(item.product || { categories: '', name: item.productName || '' }),
+      scannedAt:
+        typeof item.scannedAt === 'string' && item.scannedAt.trim()
+          ? item.scannedAt
+          : '1970-01-01T00:00:00.000Z',
+      productType:
+        item.productType ||
+        classifyProductType(item.product || { categories: '', name: item.productName || '' }),
       veganStatus: item.veganStatus || 'unknown',
       vegetarianStatus: item.vegetarianStatus || 'unknown',
     }));
+    return sortHistoryNewestFirst(normalized);
   } catch {
     return [];
   }
@@ -395,7 +422,31 @@ export function saveHistory(items: ScanHistoryItem[]): void {
   try {
     localStorage.setItem(HISTORY_KEY, JSON.stringify(items));
   } catch {
-    // Ignore storage quota errors
+    try {
+      const compacted = items.map((item, idx) => ({
+        ...item,
+        product: {
+          ...item.product,
+          ingredientsText: (item.product?.ingredientsText || '').slice(0, 2000),
+          nutrition: idx < 40 ? item.product?.nutrition : null,
+        },
+      }));
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(compacted));
+    } catch {
+      try {
+        const trimmed = items.slice(0, 150).map((item) => ({
+          ...item,
+          product: {
+            ...item.product,
+            ingredientsText: (item.product?.ingredientsText || '').slice(0, 1000),
+            nutrition: null,
+          },
+        }));
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(trimmed));
+      } catch {
+        // Ignore unrecoverable storage errors
+      }
+    }
   }
 }
 
@@ -724,4 +775,518 @@ export function saveRecipeDietaryFlag(flag: DietaryPreference): void {
   }
 }
 
+export function buildRestockItemId(params: {
+  id?: string;
+  barcode?: string;
+  directProductUrl?: string;
+  brand?: string;
+  name: string;
+}): string {
+  const cleanBarcode = (params.barcode || '').replace(/[^0-9]/g, '');
+  if (cleanBarcode.length >= 7 && cleanBarcode.length <= 14) {
+    return `restock_ean_${cleanBarcode}`;
+  }
+  if (params.directProductUrl) {
+    const slug = params.directProductUrl
+      .replace(/^https?:\/\/(www\.)?/i, '')
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 100);
+    if (slug.length >= 3) return `restock_url_${slug}`.slice(0, 120);
+  }
+  if (params.id && params.id.startsWith('restock_')) {
+    const cleanId = params.id.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 120);
+    if (cleanId.length >= 4) return cleanId;
+  }
+  const combined = `${params.brand || ''} ${params.name}`
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 100);
+  return `restock_${combined || Date.now()}`;
+}
+
+export function buildInitialRestockItem(
+  draft: Partial<RestockItem> & { name: string }
+): RestockItem {
+  const now = new Date().toISOString();
+  const id =
+    draft.id ||
+    buildRestockItemId({
+      barcode: draft.barcode,
+      directProductUrl: draft.directProductUrl,
+      brand: draft.brand,
+      name: draft.name,
+    });
+  const quotes = Array.isArray(draft.storeQuotes) ? draft.storeQuotes.slice(0, 10) : [];
+  const bestPrice =
+    typeof draft.bestPrice === 'number' && Number.isFinite(draft.bestPrice) && draft.bestPrice >= 0
+      ? Number(draft.bestPrice.toFixed(2))
+      : null;
+  const loyaltyPrice =
+    typeof draft.loyaltyPrice === 'number' &&
+    Number.isFinite(draft.loyaltyPrice) &&
+    draft.loyaltyPrice >= 0
+      ? Number(draft.loyaltyPrice.toFixed(2))
+      : null;
+  const priceStatus: RestockItem['priceStatus'] =
+    draft.priceStatus === 'loaded' ||
+    draft.priceStatus === 'unavailable' ||
+    draft.priceStatus === 'loading'
+      ? draft.priceStatus
+      : quotes.length > 0 || (bestPrice !== null && bestPrice > 0)
+        ? 'loaded'
+        : 'idle';
+
+  return {
+    id,
+    name: draft.name.trim().slice(0, 200) || 'Item',
+    brand: (draft.brand || '').trim().slice(0, 150),
+    packSize: (draft.packSize || '').trim().slice(0, 60),
+    barcode: (draft.barcode || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32),
+    imageUrl: draft.imageUrl || null,
+    directProductUrl: draft.directProductUrl ? draft.directProductUrl.slice(0, 500) : undefined,
+    quantityCount:
+      typeof draft.quantityCount === 'number' && Number.isFinite(draft.quantityCount)
+        ? Math.min(99, Math.max(1, Math.round(draft.quantityCount)))
+        : 1,
+    note: (draft.note || '').trim().slice(0, 200),
+    bought: Boolean(draft.bought),
+    bestStoreName: (draft.bestStoreName || '').trim().slice(0, 80),
+    bestPrice,
+    bestUnitPriceLabel: draft.bestUnitPriceLabel
+      ? draft.bestUnitPriceLabel.trim().slice(0, 60)
+      : undefined,
+    loyaltyScheme: draft.loyaltyScheme ? draft.loyaltyScheme.trim().slice(0, 80) : undefined,
+    loyaltyPrice,
+    matchedProductTitle: draft.matchedProductTitle
+      ? draft.matchedProductTitle.trim().slice(0, 200)
+      : undefined,
+    storeQuotes: quotes.length > 0 ? quotes : undefined,
+    priceCheckedAt: draft.priceCheckedAt || '',
+    priceStatus,
+    createdAt: draft.createdAt || now,
+    updatedAt: draft.updatedAt || now,
+  };
+}
+
+export function loadRestockList(): RestockItem[] {
+  try {
+    const raw = localStorage.getItem(RESTOCK_LIST_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is RestockItem =>
+          Boolean(item) &&
+          typeof item.id === 'string' &&
+          typeof item.name === 'string' &&
+          item.name.trim().length > 0
+      )
+      .map((item) => {
+        const rawQuotes = Array.isArray(item.storeQuotes) ? item.storeQuotes : [];
+        const storeQuotes: RecipeItemStorePrice[] = rawQuotes
+          .filter(
+            (q): q is RecipeItemStorePrice =>
+              Boolean(q) &&
+              typeof q.storeSlug === 'string' &&
+              typeof q.storeName === 'string' &&
+              typeof q.price === 'number' &&
+              q.price >= 0
+          )
+          .slice(0, 10)
+          .map((q) => ({
+            storeSlug: q.storeSlug,
+            storeName: q.storeName,
+            price: Number(q.price.toFixed(2)),
+            loyaltyPrice:
+              typeof q.loyaltyPrice === 'number' && q.loyaltyPrice > 0
+                ? Number(q.loyaltyPrice.toFixed(2))
+                : null,
+            loyaltyScheme: typeof q.loyaltyScheme === 'string' ? q.loyaltyScheme : null,
+            unitPriceLabel: typeof q.unitPriceLabel === 'string' ? q.unitPriceLabel : null,
+            matchedTitle: typeof q.matchedTitle === 'string' ? q.matchedTitle : undefined,
+            packSize: typeof q.packSize === 'string' ? q.packSize : undefined,
+            storeUrl: typeof q.storeUrl === 'string' ? q.storeUrl : undefined,
+          }));
+        return buildInitialRestockItem({
+          ...item,
+          storeQuotes,
+          priceStatus:
+            item.priceStatus === 'loaded' || item.priceStatus === 'unavailable'
+              ? item.priceStatus
+              : storeQuotes.length > 0 || (typeof item.bestPrice === 'number' && item.bestPrice > 0)
+                ? 'loaded'
+                : 'idle',
+        });
+      });
+  } catch {
+    return [];
+  }
+}
+
+export function saveRestockList(items: RestockItem[]): void {
+  try {
+    localStorage.setItem(RESTOCK_LIST_KEY, JSON.stringify(items));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadRestockSupermarkets(): string[] {
+  try {
+    const raw = localStorage.getItem(RESTOCK_SUPERMARKETS_KEY);
+    if (raw === null) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const valid = parsed.filter(
+      (slug): slug is string => typeof slug === 'string' && MAIN_SUPERMARKET_SLUG_SET.has(slug)
+    );
+    return Array.from(new Set(valid));
+  } catch {
+    return [];
+  }
+}
+
+export function saveRestockSupermarkets(slugs: string[]): void {
+  try {
+    const valid = Array.from(
+      new Set(slugs.filter((slug) => MAIN_SUPERMARKET_SLUG_SET.has(slug)))
+    );
+    localStorage.setItem(RESTOCK_SUPERMARKETS_KEY, JSON.stringify(valid));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadShopSupermarkets(): string[] {
+  try {
+    const restockRaw = localStorage.getItem(RESTOCK_SUPERMARKETS_KEY);
+    if (restockRaw !== null) {
+      return loadRestockSupermarkets();
+    }
+    const recipeRaw = localStorage.getItem(RECIPE_SUPERMARKETS_KEY);
+    if (recipeRaw !== null) {
+      return loadSelectedRecipeSupermarkets();
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveShopSupermarkets(slugs: string[]): void {
+  saveRestockSupermarkets(slugs);
+  saveSelectedRecipeSupermarkets(slugs);
+}
+
+export interface FamilyMemberColorOption {
+  key: string;
+  label: string;
+  badgeBgClass: string;
+  tintBgClass: string;
+  textClass: string;
+  borderClass: string;
+  swatchHex: string;
+  textHex: string;
+  badgeTextHex: string;
+  tintRgba: string;
+  softBadgeRgba: string;
+}
+
+const VIBRANT_HEX_REGEX = /^#[0-9a-fA-F]{6}$/;
+
+function hexToRgb(hex: string): { r: number; g: number; b: number } {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return { r: 5, g: 150, b: 105 };
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  if ([r, g, b].some((n) => Number.isNaN(n))) return { r: 5, g: 150, b: 105 };
+  return { r, g, b };
+}
+
+function getRelativeLuminance(r: number, g: number, b: number): number {
+  const toLinear = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+function darkenHexForWhiteBg(hex: string): string {
+  const { r, g, b } = hexToRgb(hex);
+  const lum = getRelativeLuminance(r, g, b);
+  if (lum <= 0.26) return hex;
+  const factor = lum > 0.55 ? 0.56 : 0.72;
+  const dr = Math.max(0, Math.min(255, Math.round(r * factor)));
+  const dg = Math.max(0, Math.min(255, Math.round(g * factor)));
+  const db = Math.max(0, Math.min(255, Math.round(b * factor)));
+  return `#${dr.toString(16).padStart(2, '0')}${dg.toString(16).padStart(2, '0')}${db.toString(16).padStart(2, '0')}`.toUpperCase();
+}
+
+export const FAMILY_MEMBER_COLOR_OPTIONS: FamilyMemberColorOption[] = [
+  {
+    key: 'forest',
+    label: 'Emerald',
+    badgeBgClass: 'bg-[#059669]',
+    tintBgClass: 'bg-[#059669]/[0.10]',
+    textClass: 'text-[#047857]',
+    borderClass: 'border-[#059669]/40',
+    swatchHex: '#059669',
+    textHex: '#047857',
+    badgeTextHex: '#FFFFFF',
+    tintRgba: 'rgba(5, 150, 105, 0.10)',
+    softBadgeRgba: 'rgba(5, 150, 105, 0.16)',
+  },
+  {
+    key: 'terracotta',
+    label: 'Coral',
+    badgeBgClass: 'bg-[#EA580C]',
+    tintBgClass: 'bg-[#EA580C]/[0.11]',
+    textClass: 'text-[#C2410C]',
+    borderClass: 'border-[#EA580C]/40',
+    swatchHex: '#EA580C',
+    textHex: '#C2410C',
+    badgeTextHex: '#FFFFFF',
+    tintRgba: 'rgba(234, 88, 12, 0.11)',
+    softBadgeRgba: 'rgba(234, 88, 12, 0.16)',
+  },
+  {
+    key: 'ocean',
+    label: 'Cobalt',
+    badgeBgClass: 'bg-[#2563EB]',
+    tintBgClass: 'bg-[#2563EB]/[0.10]',
+    textClass: 'text-[#1D4ED8]',
+    borderClass: 'border-[#2563EB]/40',
+    swatchHex: '#2563EB',
+    textHex: '#1D4ED8',
+    badgeTextHex: '#FFFFFF',
+    tintRgba: 'rgba(37, 99, 235, 0.10)',
+    softBadgeRgba: 'rgba(37, 99, 235, 0.15)',
+  },
+  {
+    key: 'plum',
+    label: 'Violet',
+    badgeBgClass: 'bg-[#9333EA]',
+    tintBgClass: 'bg-[#9333EA]/[0.10]',
+    textClass: 'text-[#7E22CE]',
+    borderClass: 'border-[#9333EA]/40',
+    swatchHex: '#9333EA',
+    textHex: '#7E22CE',
+    badgeTextHex: '#FFFFFF',
+    tintRgba: 'rgba(147, 51, 234, 0.10)',
+    softBadgeRgba: 'rgba(147, 51, 234, 0.15)',
+  },
+  {
+    key: 'rose',
+    label: 'Rose',
+    badgeBgClass: 'bg-[#E11D48]',
+    tintBgClass: 'bg-[#E11D48]/[0.10]',
+    textClass: 'text-[#BE123C]',
+    borderClass: 'border-[#E11D48]/40',
+    swatchHex: '#E11D48',
+    textHex: '#BE123C',
+    badgeTextHex: '#FFFFFF',
+    tintRgba: 'rgba(225, 29, 72, 0.10)',
+    softBadgeRgba: 'rgba(225, 29, 72, 0.15)',
+  },
+  {
+    key: 'teal',
+    label: 'Teal',
+    badgeBgClass: 'bg-[#0D9488]',
+    tintBgClass: 'bg-[#0D9488]/[0.10]',
+    textClass: 'text-[#0F766E]',
+    borderClass: 'border-[#0D9488]/40',
+    swatchHex: '#0D9488',
+    textHex: '#0F766E',
+    badgeTextHex: '#FFFFFF',
+    tintRgba: 'rgba(13, 148, 136, 0.10)',
+    softBadgeRgba: 'rgba(13, 148, 136, 0.15)',
+  },
+  {
+    key: 'amber',
+    label: 'Marigold',
+    badgeBgClass: 'bg-[#D97706]',
+    tintBgClass: 'bg-[#D97706]/[0.11]',
+    textClass: 'text-[#B45309]',
+    borderClass: 'border-[#D97706]/40',
+    swatchHex: '#D97706',
+    textHex: '#B45309',
+    badgeTextHex: '#FFFFFF',
+    tintRgba: 'rgba(217, 119, 6, 0.11)',
+    softBadgeRgba: 'rgba(217, 119, 6, 0.17)',
+  },
+  {
+    key: 'indigo',
+    label: 'Indigo',
+    badgeBgClass: 'bg-[#4F46E5]',
+    tintBgClass: 'bg-[#4F46E5]/[0.10]',
+    textClass: 'text-[#4338CA]',
+    borderClass: 'border-[#4F46E5]/40',
+    swatchHex: '#4F46E5',
+    textHex: '#4338CA',
+    badgeTextHex: '#FFFFFF',
+    tintRgba: 'rgba(79, 70, 229, 0.10)',
+    softBadgeRgba: 'rgba(79, 70, 229, 0.15)',
+  },
+  {
+    key: 'berry',
+    label: 'Magenta',
+    badgeBgClass: 'bg-[#C026D3]',
+    tintBgClass: 'bg-[#C026D3]/[0.10]',
+    textClass: 'text-[#A21CAF]',
+    borderClass: 'border-[#C026D3]/40',
+    swatchHex: '#C026D3',
+    textHex: '#A21CAF',
+    badgeTextHex: '#FFFFFF',
+    tintRgba: 'rgba(192, 38, 211, 0.10)',
+    softBadgeRgba: 'rgba(192, 38, 211, 0.15)',
+  },
+  {
+    key: 'crimson',
+    label: 'Ruby',
+    badgeBgClass: 'bg-[#DC2626]',
+    tintBgClass: 'bg-[#DC2626]/[0.10]',
+    textClass: 'text-[#B91C1C]',
+    borderClass: 'border-[#DC2626]/40',
+    swatchHex: '#DC2626',
+    textHex: '#B91C1C',
+    badgeTextHex: '#FFFFFF',
+    tintRgba: 'rgba(220, 38, 38, 0.10)',
+    softBadgeRgba: 'rgba(220, 38, 38, 0.15)',
+  },
+];
+
+const EXTRA_FAMILY_COLOR_FALLBACKS: FamilyMemberColorOption[] = [
+  {
+    key: 'lime',
+    label: 'Kiwi',
+    badgeBgClass: 'bg-[#65A30D]',
+    tintBgClass: 'bg-[#65A30D]/[0.11]',
+    textClass: 'text-[#4D7C0F]',
+    borderClass: 'border-[#65A30D]/40',
+    swatchHex: '#65A30D',
+    textHex: '#4D7C0F',
+    badgeTextHex: '#FFFFFF',
+    tintRgba: 'rgba(101, 163, 13, 0.11)',
+    softBadgeRgba: 'rgba(101, 163, 13, 0.16)',
+  },
+  {
+    key: 'slate',
+    label: 'Slate',
+    badgeBgClass: 'bg-[#334155]',
+    tintBgClass: 'bg-[#334155]/[0.09]',
+    textClass: 'text-[#334155]',
+    borderClass: 'border-[#334155]/35',
+    swatchHex: '#334155',
+    textHex: '#334155',
+    badgeTextHex: '#FFFFFF',
+    tintRgba: 'rgba(51, 65, 85, 0.09)',
+    softBadgeRgba: 'rgba(51, 65, 85, 0.14)',
+  },
+];
+
+export function isCustomHexFamilyColor(colorKey: string | undefined): boolean {
+  return Boolean(colorKey && VIBRANT_HEX_REGEX.test(colorKey.trim()));
+}
+
+export function getFamilyMemberColorStyle(colorKey: string | undefined): FamilyMemberColorOption {
+  const trimmed = (colorKey || '').trim();
+  const preset =
+    FAMILY_MEMBER_COLOR_OPTIONS.find((opt) => opt.key === trimmed) ||
+    EXTRA_FAMILY_COLOR_FALLBACKS.find((opt) => opt.key === trimmed);
+  if (preset) return preset;
+
+  if (VIBRANT_HEX_REGEX.test(trimmed)) {
+    const normalizedHex = trimmed.toUpperCase();
+    const { r, g, b } = hexToRgb(normalizedHex);
+    const lum = getRelativeLuminance(r, g, b);
+    return {
+      key: normalizedHex,
+      label: 'Custom',
+      badgeBgClass: '',
+      tintBgClass: '',
+      textClass: '',
+      borderClass: '',
+      swatchHex: normalizedHex,
+      textHex: darkenHexForWhiteBg(normalizedHex),
+      badgeTextHex: lum > 0.52 ? '#1E2421' : '#FFFFFF',
+      tintRgba: `rgba(${r}, ${g}, ${b}, 0.11)`,
+      softBadgeRgba: `rgba(${r}, ${g}, ${b}, 0.16)`,
+    };
+  }
+
+  return FAMILY_MEMBER_COLOR_OPTIONS[0];
+}
+
+const FREQUENT_SHOP_ITEMS_KEY = 'cinnanone_frequent_shop_items_v1';
+const MAX_STORED_FREQUENT_ITEMS = 40;
+
+export interface FrequentShopItem {
+  key: string;
+  name: string;
+  brand?: string;
+  packSize?: string;
+  barcode?: string;
+  imageUrl?: string | null;
+  directProductUrl?: string;
+  addCount: number;
+  boughtCount: number;
+  lastUsedAt: string;
+}
+
+export function normalizeFrequentShopKey(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function loadFrequentShopItems(): FrequentShopItem[] {
+  try {
+    const raw = localStorage.getItem(FREQUENT_SHOP_ITEMS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is FrequentShopItem =>
+          Boolean(item) &&
+          typeof item.key === 'string' &&
+          typeof item.name === 'string' &&
+          item.name.trim().length > 0
+      )
+      .map((item) => ({
+        key: item.key,
+        name: item.name.trim(),
+        brand: typeof item.brand === 'string' ? item.brand : '',
+        packSize: typeof item.packSize === 'string' ? item.packSize : '',
+        barcode: typeof item.barcode === 'string' ? item.barcode : '',
+        imageUrl: typeof item.imageUrl === 'string' ? item.imageUrl : null,
+        directProductUrl:
+          typeof item.directProductUrl === 'string' ? item.directProductUrl : undefined,
+        addCount: typeof item.addCount === 'number' && item.addCount >= 0 ? item.addCount : 1,
+        boughtCount:
+          typeof item.boughtCount === 'number' && item.boughtCount >= 0 ? item.boughtCount : 0,
+        lastUsedAt:
+          typeof item.lastUsedAt === 'string' ? item.lastUsedAt : new Date().toISOString(),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export function saveFrequentShopItems(items: FrequentShopItem[]): void {
+  try {
+    const sorted = [...items]
+      .sort((a, b) => {
+        const scoreDiff = b.boughtCount * 2 + b.addCount - (a.boughtCount * 2 + a.addCount);
+        if (scoreDiff !== 0) return scoreDiff;
+        return b.lastUsedAt.localeCompare(a.lastUsedAt);
+      })
+      .slice(0, MAX_STORED_FREQUENT_ITEMS);
+    localStorage.setItem(FREQUENT_SHOP_ITEMS_KEY, JSON.stringify(sorted));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 

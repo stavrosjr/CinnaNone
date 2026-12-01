@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { BrowserMultiFormatReader } from '@zxing/browser';
-import { BarcodeFormat, DecodeHintType } from '@zxing/library';
+import { buildBarcodeReader } from '../lib/barcodeUtils';
 import {
   AlertCircle,
   AlertTriangle,
@@ -26,6 +25,7 @@ import {
   Package,
   RefreshCw,
   ScanLine,
+  ShoppingBag,
   Trash2,
   Upload,
   UserCheck,
@@ -36,18 +36,24 @@ import {
   analyzeProduct,
   classifyProductType,
   FOOD_PRODUCT_TYPES,
+  getOpenFactsDatabaseInfo,
   isNonFoodProduct,
   NON_FOOD_PRODUCT_TYPES,
   PRODUCT_TYPES,
+  resolveOpenFactsDatabase,
 } from '../lib/allergenEngine';
 import { fetchApiJson } from '../lib/apiClient';
-import { prepareBarcodeImageUrl, prepareImageForOcr } from '../lib/imageUtils';
+import {
+  prepareImageForOcr,
+  type PreparedOcrImage,
+} from '../lib/imageUtils';
+import { InAppCameraModal } from './InAppCameraModal';
 import {
   loadOffCredentials,
   subscribeOffCredentials,
   type OffCredentials,
 } from '../lib/offAuth';
-import { classifyRecipeCategory, isCopycatFeasible } from '../lib/recipeUtils';
+import { isCopycatFeasible, isCopycatRecipe } from '../lib/recipeUtils';
 import type {
   AnalysisResult,
   DietaryPreference,
@@ -90,6 +96,8 @@ interface ScanResultModalProps {
   pantryMark?: PantryMark;
   isLiked?: boolean;
   onToggleLike?: (product: ProductData, snapshot: PriceSnapshotSummary) => void;
+  isInRestock?: boolean;
+  onToggleRestock?: (product: ProductData, snapshot: PriceSnapshotSummary) => void;
   onPriceSnapshotLoaded?: (product: ProductData, snapshot: PriceSnapshotSummary) => void;
   onSavePantryMark: (
     product: ProductData,
@@ -133,19 +141,6 @@ const EMPTY_NUTRITION_DRAFT: NutritionDraftStrings = {
 };
 
 type PacketPhotoSlot = 'front' | 'ingredients' | 'nutrition';
-
-function buildBarcodeDecodeReader() {
-  const hints = new Map();
-  hints.set(DecodeHintType.POSSIBLE_FORMATS, [
-    BarcodeFormat.EAN_13,
-    BarcodeFormat.EAN_8,
-    BarcodeFormat.UPC_A,
-    BarcodeFormat.UPC_E,
-    BarcodeFormat.CODE_128,
-  ]);
-  hints.set(DecodeHintType.TRY_HARDER, true);
-  return new BrowserMultiFormatReader(hints);
-}
 
 function matchCategoryToProductType(rawCategory: string): ProductType | '' {
   const trimmed = rawCategory.trim();
@@ -232,6 +227,8 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
   pantryMark,
   isLiked = false,
   onToggleLike,
+  isInRestock = false,
+  onToggleRestock,
   onPriceSnapshotLoaded,
   onSavePantryMark,
   onRemovePantryMark,
@@ -264,9 +261,16 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
   const [ocrError, setOcrError] = useState<string | null>(null);
   const [ocrSuccessMsg, setOcrSuccessMsg] = useState<string | null>(null);
   const [recipeSavedMsg, setRecipeSavedMsg] = useState<string | null>(null);
-  const updateOcrCameraRef = useRef<HTMLInputElement | null>(null);
   const updateOcrUploadRef = useRef<HTMLInputElement | null>(null);
   const ingredientsCardRef = useRef<HTMLDivElement | null>(null);
+  const modalBodyRef = useRef<HTMLDivElement | null>(null);
+
+  type ModalCameraTarget =
+    | { kind: 'existing-ocr' }
+    | { kind: 'missing-ocr' }
+    | { kind: 'barcode-photo' }
+    | { kind: 'packet-photo'; slot: PacketPhotoSlot };
+  const [cameraTarget, setCameraTarget] = useState<ModalCameraTarget | null>(null);
 
   // 3-Step Add Missing Product Wizard State
   const [addStep, setAddStep] = useState<1 | 2 | 3>(1);
@@ -287,14 +291,7 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
   const [addOcrBusy, setAddOcrBusy] = useState(false);
   const [addOcrError, setAddOcrError] = useState<string | null>(null);
   const [addOcrSuccessMsg, setAddOcrSuccessMsg] = useState<string | null>(null);
-  const addOcrCameraRef = useRef<HTMLInputElement | null>(null);
   const addOcrUploadRef = useRef<HTMLInputElement | null>(null);
-  const addBarcodePhotoRef = useRef<HTMLInputElement | null>(null);
-  const packetPhotoCameraRefs = useRef<Record<PacketPhotoSlot, HTMLInputElement | null>>({
-    front: null,
-    ingredients: null,
-    nutrition: null,
-  });
   const packetPhotoUploadRefs = useRef<Record<PacketPhotoSlot, HTMLInputElement | null>>({
     front: null,
     ingredients: null,
@@ -342,6 +339,7 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) {
+      setCameraTarget(null);
       ocrAbortRef.current?.abort();
       ocrAbortRef.current = null;
       offAbortRef.current?.abort();
@@ -350,8 +348,10 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
       copycatAbortRef.current = null;
       setCopycatBusy(false);
       setCopycatError(null);
+    } else if (modalBodyRef.current) {
+      modalBodyRef.current.scrollTop = 0;
     }
-  }, [isOpen]);
+  }, [isOpen, product?.barcode, notFoundBarcode, addStep]);
 
   useEffect(() => {
     return subscribeOffCredentials(setOffCreds);
@@ -589,58 +589,63 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
     const expectedTitle = `copycat of ${cleanTarget}`;
     return (
       recipeBook.find((r) => {
-        const isCopycat =
-          r.source === 'copycat' || classifyRecipeCategory(r) === 'Copycat Recipes';
-        if (!isCopycat) return false;
+        if (!isCopycatRecipe(r)) return false;
         const rTitle = r.title.trim().toLowerCase();
         return rTitle === expectedTitle || (cleanTarget.length >= 3 && rTitle.includes(cleanTarget));
       }) || null
     );
   }, [product, recipeBook]);
 
-  if (!isOpen) return null;
+  const { isWizardNonFood, wizardDb, wizardDbName } = useMemo(() => {
+    const nonFood = Boolean(
+      (newCategory && NON_FOOD_PRODUCT_TYPES.includes(newCategory)) ||
+        (!newCategory &&
+          newName.trim() &&
+          isNonFoodProduct({
+            name: newName.trim(),
+            categories: '',
+          }))
+    );
+    const db = resolveOpenFactsDatabase({
+      name: newName,
+      customProductType: newCategory || undefined,
+    });
+    return {
+      isWizardNonFood: nonFood,
+      wizardDb: db,
+      wizardDbName: getOpenFactsDatabaseInfo(db).label,
+    };
+  }, [newCategory, newName]);
 
-  const isWizardNonFood = Boolean(
-    (newCategory && NON_FOOD_PRODUCT_TYPES.includes(newCategory)) ||
-      (!newCategory &&
-        newName.trim() &&
-        isNonFoodProduct({
-          name: newName.trim(),
-          categories: '',
-        }))
+  const { modalDb, modalDbName } = useMemo(() => {
+    const db: OpenFactsDatabase =
+      product?.openFactsDatabase ||
+      (analysis?.isNonFood
+        ? analysis.productType === 'Medicines & Supplements'
+          ? 'openproductsfacts'
+          : 'openbeautyfacts'
+        : 'openfoodfacts');
+    return {
+      modalDb: db,
+      modalDbName: getOpenFactsDatabaseInfo(db).label,
+    };
+  }, [product?.openFactsDatabase, analysis?.isNonFood, analysis?.productType]);
+
+  const wizardStep3Nutrition = useMemo(
+    () => buildProductNutritionFromDraft(newNutrBasis, newServingSize, newNutr),
+    [newNutrBasis, newServingSize, newNutr]
   );
 
-  const wizardDb: OpenFactsDatabase = isWizardNonFood
-    ? newCategory === 'Medicines & Supplements' ||
-      (!newCategory &&
-        /\b(vitamin|supplement|tablet|capsule|paracetamol|ibuprofen|syrup|lozenge|antacid|probiotic)\b/i.test(
-          newName
-        ))
-      ? 'openproductsfacts'
-      : 'openbeautyfacts'
-    : 'openfoodfacts';
+  const autoDetectedEditorType = useMemo(() => {
+    if (!product) return 'Other';
+    return classifyProductType({
+      ...product,
+      name: editedName.trim() || product.name,
+      customProductType: undefined,
+    });
+  }, [product, editedName]);
 
-  const wizardDbName =
-    wizardDb === 'openbeautyfacts'
-      ? 'Open Beauty Facts'
-      : wizardDb === 'openproductsfacts'
-        ? 'Open Products Facts'
-        : 'Open Food Facts';
-
-  const modalDb: OpenFactsDatabase =
-    product?.openFactsDatabase ||
-    (analysis?.isNonFood
-      ? analysis.productType === 'Medicines & Supplements'
-        ? 'openproductsfacts'
-        : 'openbeautyfacts'
-      : 'openfoodfacts');
-
-  const modalDbName =
-    modalDb === 'openbeautyfacts'
-      ? 'Open Beauty Facts'
-      : modalDb === 'openproductsfacts'
-        ? 'Open Products Facts'
-        : 'Open Food Facts';
+  if (!isOpen) return null;
 
   const handleCreateCopycat = async (forceRefresh = false) => {
     if (!product || !onCreateCopycatRecipe || copycatBusy) return;
@@ -773,18 +778,19 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
     const controller = new AbortController();
     offAbortRef.current = controller;
 
-    const targetName =
-      payload.database === 'openbeautyfacts'
-        ? 'Open Beauty Facts'
-        : payload.database === 'openproductsfacts'
-          ? 'Open Products Facts'
-          : 'Open Food Facts';
+    const targetName = getOpenFactsDatabaseInfo(payload.database || 'openfoodfacts').label;
 
     setOffBusy(true);
     setOffMessage(null);
     const activeCreds = loadOffCredentials();
     try {
-      const res = await fetch('/api/openfoodfacts/submit', {
+      const { res, data } = await fetchApiJson<{
+        ok?: boolean;
+        error?: string;
+        message?: string;
+        requiresAccount?: boolean;
+        openFoodFactsUrl?: string;
+      }>('/api/openfoodfacts/submit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -793,14 +799,8 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
           offPassword: activeCreds?.password || undefined,
         }),
         signal: controller.signal,
+        fallbackError: `Could not submit to ${targetName}.`,
       });
-      const data = (await res.json()) as {
-        ok?: boolean;
-        error?: string;
-        message?: string;
-        requiresAccount?: boolean;
-        openFoodFactsUrl?: string;
-      };
       if (!isMountedRef.current || controller.signal.aborted) return false;
       if (!res.ok || !data.ok) {
         setOffMessage({
@@ -839,10 +839,7 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
     }
   };
 
-  const handleUploadOcrForExisting = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const runExistingOcrFromPrepared = async (prepared: PreparedOcrImage) => {
     ocrAbortRef.current?.abort();
     const controller = new AbortController();
     ocrAbortRef.current = controller;
@@ -858,8 +855,6 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
       controller.abort();
     }, 28_000);
     try {
-      const prepared = await prepareImageForOcr(file, 1080, 0.78, controller.signal);
-      if (!isMountedRef.current || controller.signal.aborted) return;
       const { res, data } = await fetchApiJson<{
         error?: string;
         ingredientsText?: string;
@@ -904,6 +899,29 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
         ocrAbortRef.current = null;
       }
       if (isMountedRef.current) {
+        setOcrBusy(false);
+      }
+    }
+  };
+
+  const handleUploadOcrForExisting = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setOcrError(null);
+    setOcrSuccessMsg(null);
+    setRecipeSavedMsg(null);
+    setOcrBusy(true);
+    setShowIngredientEditor(true);
+    try {
+      const prepared = await prepareImageForOcr(file, 960, 0.78);
+      if (!isMountedRef.current) return;
+      await runExistingOcrFromPrepared(prepared);
+    } catch (err) {
+      if (isMountedRef.current) {
+        setOcrError(
+          err instanceof Error ? err.message : 'Could not prepare that label image.'
+        );
         setOcrBusy(false);
       }
     }
@@ -958,18 +976,12 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
     }
   };
 
-  const handleDecodeBarcodePhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const decodeBarcodeFromImageUrl = async (url: string, cleanup?: () => void) => {
     setBarcodePhotoBusy(true);
     setBarcodePhotoMsg(null);
-    let cleanup: (() => void) | null = null;
     try {
-      const prepared = await prepareBarcodeImageUrl(file, 1500);
-      cleanup = prepared.cleanup;
-      const reader = buildBarcodeDecodeReader();
-      const result = await reader.decodeFromImageUrl(prepared.url);
+      const reader = buildBarcodeReader();
+      const result = await reader.decodeFromImageUrl(url);
       const digits = result.getText().replace(/[^0-9]/g, '');
       if (digits.length >= 7 && digits.length <= 14) {
         setNewBarcode(digits);
@@ -1006,10 +1018,7 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
     }
   };
 
-  const handleUploadOcrForMissing = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const runMissingOcrFromPrepared = async (prepared: PreparedOcrImage) => {
     ocrAbortRef.current?.abort();
     const controller = new AbortController();
     ocrAbortRef.current = controller;
@@ -1023,8 +1032,6 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
       controller.abort();
     }, 28_000);
     try {
-      const prepared = await prepareImageForOcr(file, 960, 0.75, controller.signal);
-      if (!isMountedRef.current || controller.signal.aborted) return;
       const { res, data } = await fetchApiJson<{
         error?: string;
         barcode?: string;
@@ -1125,6 +1132,27 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
     }
   };
 
+  const handleUploadOcrForMissing = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setAddOcrError(null);
+    setAddOcrSuccessMsg(null);
+    setAddOcrBusy(true);
+    try {
+      const prepared = await prepareImageForOcr(file, 960, 0.75);
+      if (!isMountedRef.current) return;
+      await runMissingOcrFromPrepared(prepared);
+    } catch (err) {
+      if (isMountedRef.current) {
+        setAddOcrError(
+          err instanceof Error ? err.message : 'Could not prepare that packaging image.'
+        );
+        setAddOcrBusy(false);
+      }
+    }
+  };
+
   const handleSaveMissingProduct = () => {
     if (!notFoundBarcode) return;
     const cleanBarcode = newBarcode.replace(/[^0-9]/g, '');
@@ -1132,13 +1160,8 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
       cleanBarcode || (notFoundBarcode !== 'manual' ? notFoundBarcode : `manual_${Date.now()}`);
     const builtNutrition = isWizardNonFood
       ? null
-      : buildProductNutritionFromDraft(newNutrBasis, newServingSize, newNutr);
-    const wizardHost =
-      wizardDb === 'openbeautyfacts'
-        ? 'world.openbeautyfacts.org'
-        : wizardDb === 'openproductsfacts'
-          ? 'world.openproductsfacts.org'
-          : 'uk.openfoodfacts.org';
+      : wizardStep3Nutrition;
+    const wizardHost = getOpenFactsDatabaseInfo(wizardDb).host;
     const created: ProductData = {
       barcode: targetBarcode,
       name: newName.trim() || `Product ${targetBarcode}`,
@@ -1186,6 +1209,7 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
   const staleWarning = product ? isOlderThanSixMonths(product.lastModifiedAt) : false;
 
   return (
+    <>
     <div
       role="dialog"
       aria-modal="true"
@@ -1194,7 +1218,7 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md bg-[#FAF7F2] rounded-t-[32px] sm:rounded-[32px] max-h-[90vh] flex flex-col overflow-hidden shadow-2xl border border-[#E4DFD5]"
+        className="w-full max-w-md sm:max-w-2xl lg:max-w-3xl bg-[#FAF7F2] rounded-t-[32px] sm:rounded-[32px] max-h-[90vh] flex flex-col overflow-hidden shadow-2xl border border-[#E4DFD5]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Top Bar */}
@@ -1225,7 +1249,7 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
         </div>
 
         {/* Scrollable Body */}
-        <div className="p-4 sm:p-5 overflow-y-auto space-y-3.5 flex-1">
+        <div ref={modalBodyRef} className="p-4 sm:p-5 overflow-y-auto space-y-3.5 flex-1">
           {isLoading && (
             <div className="space-y-3 animate-pulse">
               <div className="h-20 rounded-2xl bg-[#EFEAE1]" />
@@ -1299,16 +1323,7 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
                 </div>
               </div>
 
-              {/* Hidden shared OCR inputs for Steps 1 & 2 */}
-              <input
-                ref={addOcrCameraRef}
-                type="file"
-                accept="image/*"
-                capture="environment"
-                onChange={handleUploadOcrForMissing}
-                className="hidden"
-                aria-label="Take camera photo to auto-fill product details"
-              />
+              {/* Hidden file upload fallback for Steps 1 & 2 */}
               <input
                 ref={addOcrUploadRef}
                 type="file"
@@ -1316,15 +1331,6 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
                 onChange={handleUploadOcrForMissing}
                 className="hidden"
                 aria-label="Upload packaging photo to auto-fill product details"
-              />
-              <input
-                ref={addBarcodePhotoRef}
-                type="file"
-                accept="image/*"
-                capture="environment"
-                onChange={handleDecodeBarcodePhoto}
-                className="hidden"
-                aria-label="Scan barcode from photo"
               />
 
               {/* Step Progress Bar */}
@@ -1364,7 +1370,7 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
                       <button
                         type="button"
                         disabled={addOcrBusy}
-                        onClick={() => addOcrCameraRef.current?.click()}
+                        onClick={() => setCameraTarget({ kind: 'missing-ocr' })}
                         className="px-2.5 py-1 rounded-lg bg-[#E7F2EC] hover:bg-[#D5E9DE] text-[#146C43] text-[11px] font-bold inline-flex items-center gap-1 disabled:opacity-60"
                       >
                         {addOcrBusy ? (
@@ -1425,9 +1431,9 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
                       <button
                         type="button"
                         disabled={barcodePhotoBusy}
-                        onClick={() => addBarcodePhotoRef.current?.click()}
-                        aria-label="Scan barcode from photo"
-                        title="Scan barcode from photo"
+                        onClick={() => setCameraTarget({ kind: 'barcode-photo' })}
+                        aria-label="Scan barcode from camera"
+                        title="Scan barcode from camera"
                         className="px-2.5 py-2 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#DDD6C9] text-[#146C43] text-[11px] font-bold inline-flex items-center gap-1 shrink-0"
                       >
                         {barcodePhotoBusy ? (
@@ -1681,11 +1687,7 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
                 <div className="space-y-3">
                   {(() => {
                     const cleanCode = newBarcode.replace(/[^0-9]/g, '');
-                    const builtNutr = buildProductNutritionFromDraft(
-                      newNutrBasis,
-                      newServingSize,
-                      newNutr
-                    );
+                    const builtNutr = wizardStep3Nutrition;
                     const hasValidOffBarcode = cleanCode.length >= 7 && cleanCode.length <= 14;
                     return (
                       <>
@@ -1775,7 +1777,7 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
                                       <button
                                         type="button"
                                         onClick={() =>
-                                          packetPhotoCameraRefs.current[slot]?.click()
+                                          setCameraTarget({ kind: 'packet-photo', slot })
                                         }
                                         aria-label={`Take ${label} photo`}
                                         className="flex-1 py-1.5 rounded-lg bg-[#E7F2EC] hover:bg-[#D5E9DE] text-[#146C43] inline-flex items-center justify-center"
@@ -1794,16 +1796,6 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
                                       </button>
                                     </div>
                                   )}
-                                  <input
-                                    ref={(el) => {
-                                      packetPhotoCameraRefs.current[slot] = el;
-                                    }}
-                                    type="file"
-                                    accept="image/*"
-                                    capture="environment"
-                                    onChange={(e) => void handlePacketPhotoSelect(slot, e)}
-                                    className="hidden"
-                                  />
                                   <input
                                     ref={(el) => {
                                       packetPhotoUploadRefs.current[slot] = el;
@@ -2013,8 +2005,10 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
 
               <ResultBanner analysis={analysis} />
 
-              {/* Product Details Card */}
-              <div className="bg-white rounded-2xl p-4 border border-[#EAE4D9] space-y-2.5">
+              <div className="sm:grid sm:grid-cols-12 sm:gap-3.5 sm:items-start space-y-3.5 sm:space-y-0">
+                <div className="sm:col-span-6 space-y-3.5">
+                  {/* Product Details Card */}
+                  <div className="bg-white rounded-2xl p-4 border border-[#EAE4D9] space-y-2.5">
                 <div className="flex items-start gap-3">
                   <div className="w-14 h-14 rounded-xl bg-[#FAF7F2] border border-[#EAE4D9] overflow-hidden flex items-center justify-center shrink-0">
                     {product.imageUrl ? (
@@ -2063,6 +2057,42 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
                           <Edit3 className="w-3.5 h-3.5" />
                           <span>Edit</span>
                         </button>
+
+                        {onToggleRestock && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onToggleRestock(
+                                product,
+                                latestPriceSnapshotRef.current || {
+                                  bestStoreName: product.stores?.split(',')[0]?.trim() || '',
+                                  bestPrice: null,
+                                  hasSpecialOffer: false,
+                                  exactCount: 0,
+                                  checkedAt: '',
+                                }
+                              )
+                            }
+                            aria-pressed={isInRestock}
+                            aria-label={
+                              isInRestock
+                                ? 'Remove from Shopping List'
+                                : 'Add to Shopping List'
+                            }
+                            title={
+                              isInRestock
+                                ? 'On Shopping List'
+                                : 'Add to Shopping List'
+                            }
+                            className={`min-h-[40px] min-w-[40px] rounded-xl border flex items-center justify-center shrink-0 transition-colors ${
+                              isInRestock
+                                ? 'bg-[#E7F2EC] border-[#146C43]/35 text-[#146C43]'
+                                : 'bg-[#FAF7F2] border-[#DDD6C9] text-[#646E68] hover:text-[#146C43] hover:bg-[#EFEAE1]'
+                            }`}
+                          >
+                            <ShoppingBag className="w-4 h-4" />
+                          </button>
+                        )}
 
                         {onToggleLike && (
                           <button
@@ -2140,13 +2170,10 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
                         customProductType: nextCustomType,
                       };
                       const nextIsNonFood = isNonFoodProduct(nextProductDraft);
-                      const nextDb: OpenFactsDatabase = nextIsNonFood
-                        ? nextCustomType === 'Medicines & Supplements'
-                          ? 'openproductsfacts'
-                          : product.openFactsDatabase && product.openFactsDatabase !== 'openfoodfacts'
-                            ? product.openFactsDatabase
-                            : 'openbeautyfacts'
-                        : 'openfoodfacts';
+                      const nextDb = resolveOpenFactsDatabase({
+                        ...nextProductDraft,
+                        openFactsDatabase: undefined,
+                      });
                       onUpdateProduct({
                         ...nextProductDraft,
                         isNonFood: nextIsNonFood,
@@ -2217,13 +2244,7 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
                             className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-white border border-[#DDD6C9] focus:border-[#146C43] text-xs font-semibold text-[#1E2421] outline-none"
                           >
                             <option value="">
-                              Auto-detect (
-                              {classifyProductType({
-                                ...product,
-                                name: editedName.trim() || product.name,
-                                customProductType: undefined,
-                              })}
-                              )
+                              Auto-detect ({autoDetectedEditorType})
                             </option>
                             <optgroup label="Food &amp; Drink">
                               {FOOD_PRODUCT_TYPES.map((type) => (
@@ -2300,32 +2321,100 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
                 </div>
               )}
 
-              {!analysis.isNonFood && (
-                <NutritionSection
-                  product={product}
-                  onUpdateProduct={onUpdateProduct}
-                />
-              )}
+              {/* Personal Marks & Note */}
+              <div className="bg-white rounded-2xl p-3.5 border border-[#EAE4D9] space-y-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      pantryMark?.status === 'safe'
+                        ? onRemovePantryMark(product.barcode)
+                        : onSavePantryMark(product, 'safe', noteInput)
+                    }
+                    className={`px-2.5 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1 transition-colors ${
+                      pantryMark?.status === 'safe'
+                        ? 'bg-[#146C43] text-white'
+                        : 'bg-[#FAF7F2] border border-[#DDD6C9] text-[#1E2421] hover:bg-[#E7F2EC]'
+                    }`}
+                  >
+                    <BookmarkCheck className="w-3.5 h-3.5" />
+                    {pantryMark?.status === 'safe' ? 'Marked Safe' : 'Mark Safe'}
+                  </button>
 
-              <SupermarketPriceComparator
-                barcode={product.barcode}
-                productName={product.name}
-                brand={product.brand}
-                quantity={product.quantity}
-                stores={product.stores}
-                categories={product.categories}
-                isLiked={isLiked}
-                onSnapshotLoaded={(snapshot) => {
-                  latestPriceSnapshotRef.current = snapshot;
-                  onPriceSnapshotLoaded?.(product, snapshot);
-                }}
-                onToggleLike={
-                  onToggleLike
-                    ? (snapshot) => onToggleLike(product, snapshot)
-                    : undefined
-                }
-              />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      pantryMark?.status === 'avoid'
+                        ? onRemovePantryMark(product.barcode)
+                        : onSavePantryMark(product, 'avoid', noteInput)
+                    }
+                    className={`px-2.5 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1 transition-colors ${
+                      pantryMark?.status === 'avoid'
+                        ? 'bg-[#C85A28] text-white'
+                        : 'bg-[#FAF7F2] border border-[#DDD6C9] text-[#1E2421] hover:bg-[#C85A28]/15'
+                    }`}
+                  >
+                    <BookmarkX className="w-3.5 h-3.5" />
+                    {pantryMark?.status === 'avoid' ? 'Marked Avoid' : 'Mark Avoid'}
+                  </button>
 
+                  <button
+                    type="button"
+                    onClick={() =>
+                      pantryMark?.status === 'details'
+                        ? onRemovePantryMark(product.barcode)
+                        : onSavePantryMark(product, 'details', noteInput)
+                    }
+                    className={`px-2.5 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1 transition-colors ${
+                      pantryMark?.status === 'details'
+                        ? 'bg-amber-500 text-[#1E2421]'
+                        : 'bg-[#FAF7F2] border border-[#DDD6C9] text-[#1E2421] hover:bg-amber-500/15'
+                    }`}
+                  >
+                    <AlertCircle className="w-3.5 h-3.5" />
+                    Needs Details
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowNoteEditor((prev) => !prev)}
+                    className="px-2.5 py-2 rounded-xl text-xs font-semibold text-[#646E68] hover:bg-[#FAF7F2]"
+                  >
+                    {showNoteEditor ? 'Hide Note' : pantryMark?.note ? 'Edit Note' : 'Add Note'}
+                  </button>
+                </div>
+
+                {showNoteEditor && (
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={noteInput}
+                      onChange={(e) => setNoteInput(e.target.value)}
+                      placeholder="Add a personal note..."
+                      className="flex-1 bg-[#FAF7F2] border border-[#DDD6C9] rounded-xl px-3 py-2 text-xs text-[#1E2421] outline-none focus:border-[#146C43]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSavePantryMark(product, pantryMark?.status || 'details', noteInput);
+                        setShowNoteEditor(false);
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-[#1E2421] text-white text-xs font-bold"
+                    >
+                      Save
+                    </button>
+                  </div>
+                )}
+
+                <p className="text-[11px] text-[#646E68]">
+                  {analysis.isNonFood
+                    ? 'Logged automatically in History. Always check the physical packaging before use.'
+                    : 'Logged automatically in History. Always check the physical label before eating.'}
+                </p>
+              </div>
+                </div>
+
+                <div className="sm:col-span-6 space-y-3.5">
               {/* Highlighted Ingredients + Recipe Update Drawer */}
               <div
                 ref={ingredientsCardRef}
@@ -2383,7 +2472,7 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
                         <button
                           type="button"
                           disabled={ocrBusy}
-                          onClick={() => updateOcrCameraRef.current?.click()}
+                          onClick={() => setCameraTarget({ kind: 'existing-ocr' })}
                           className="px-2.5 py-1 rounded-lg bg-[#E7F2EC] text-[#146C43] text-[11px] font-bold inline-flex items-center gap-1"
                         >
                           {ocrBusy ? (
@@ -2403,15 +2492,6 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
                           Upload Image
                         </button>
                       </div>
-                      <input
-                        ref={updateOcrCameraRef}
-                        type="file"
-                        accept="image/*"
-                        capture="environment"
-                        onChange={handleUploadOcrForExisting}
-                        className="hidden"
-                        aria-label="Take camera photo of updated ingredients label"
-                      />
                       <input
                         ref={updateOcrUploadRef}
                         type="file"
@@ -2586,6 +2666,32 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
                 )}
               </div>
 
+              {!analysis.isNonFood && (
+                <NutritionSection
+                  product={product}
+                  onUpdateProduct={onUpdateProduct}
+                />
+              )}
+
+              <SupermarketPriceComparator
+                barcode={product.barcode}
+                productName={product.name}
+                brand={product.brand}
+                quantity={product.quantity}
+                stores={product.stores}
+                categories={product.categories}
+                isLiked={isLiked}
+                onSnapshotLoaded={(snapshot) => {
+                  latestPriceSnapshotRef.current = snapshot;
+                  onPriceSnapshotLoaded?.(product, snapshot);
+                }}
+                onToggleLike={
+                  onToggleLike
+                    ? (snapshot) => onToggleLike(product, snapshot)
+                    : undefined
+                }
+              />
+
               {/* Create Homemade Copycat Recipe Card */}
               {copycatFeasibility.feasible && onCreateCopycatRecipe && (
                 <div className="bg-white rounded-2xl p-3.5 border border-[#EAE4D9] space-y-2.5">
@@ -2668,96 +2774,7 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
                 </div>
               )}
 
-              {/* Personal Marks & Note */}
-              <div className="bg-white rounded-2xl p-3.5 border border-[#EAE4D9] space-y-2.5">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      pantryMark?.status === 'safe'
-                        ? onRemovePantryMark(product.barcode)
-                        : onSavePantryMark(product, 'safe', noteInput)
-                    }
-                    className={`px-2.5 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1 transition-colors ${
-                      pantryMark?.status === 'safe'
-                        ? 'bg-[#146C43] text-white'
-                        : 'bg-[#FAF7F2] border border-[#DDD6C9] text-[#1E2421] hover:bg-[#E7F2EC]'
-                    }`}
-                  >
-                    <BookmarkCheck className="w-3.5 h-3.5" />
-                    {pantryMark?.status === 'safe' ? 'Marked Safe' : 'Mark Safe'}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      pantryMark?.status === 'avoid'
-                        ? onRemovePantryMark(product.barcode)
-                        : onSavePantryMark(product, 'avoid', noteInput)
-                    }
-                    className={`px-2.5 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1 transition-colors ${
-                      pantryMark?.status === 'avoid'
-                        ? 'bg-[#C85A28] text-white'
-                        : 'bg-[#FAF7F2] border border-[#DDD6C9] text-[#1E2421] hover:bg-[#C85A28]/15'
-                    }`}
-                  >
-                    <BookmarkX className="w-3.5 h-3.5" />
-                    {pantryMark?.status === 'avoid' ? 'Marked Avoid' : 'Mark Avoid'}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      pantryMark?.status === 'details'
-                        ? onRemovePantryMark(product.barcode)
-                        : onSavePantryMark(product, 'details', noteInput)
-                    }
-                    className={`px-2.5 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1 transition-colors ${
-                      pantryMark?.status === 'details'
-                        ? 'bg-amber-500 text-[#1E2421]'
-                        : 'bg-[#FAF7F2] border border-[#DDD6C9] text-[#1E2421] hover:bg-amber-500/15'
-                    }`}
-                  >
-                    <AlertCircle className="w-3.5 h-3.5" />
-                    Needs Details
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setShowNoteEditor((prev) => !prev)}
-                    className="px-2.5 py-2 rounded-xl text-xs font-semibold text-[#646E68] hover:bg-[#FAF7F2]"
-                  >
-                    {showNoteEditor ? 'Hide Note' : pantryMark?.note ? 'Edit Note' : 'Add Note'}
-                  </button>
-                </div>
-
-                {showNoteEditor && (
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={noteInput}
-                      onChange={(e) => setNoteInput(e.target.value)}
-                      placeholder="Add a personal note..."
-                      className="flex-1 bg-[#FAF7F2] border border-[#DDD6C9] rounded-xl px-3 py-2 text-xs text-[#1E2421] outline-none focus:border-[#146C43]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSavePantryMark(product, pantryMark?.status || 'details', noteInput);
-                        setShowNoteEditor(false);
-                      }}
-                      className="px-3.5 py-2 rounded-xl bg-[#1E2421] text-white text-xs font-bold"
-                    >
-                      Save
-                    </button>
-                  </div>
-                )}
-
-                <p className="text-[11px] text-[#646E68]">
-                  {analysis.isNonFood
-                    ? 'Logged automatically in History. Always check the physical packaging before use.'
-                    : 'Logged automatically in History. Always check the physical label before eating.'}
-                </p>
+              </div>
               </div>
             </>
           )}
@@ -2776,5 +2793,40 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
         </div>
       </div>
     </div>
+
+    <InAppCameraModal
+      isOpen={Boolean(cameraTarget)}
+      title={
+        cameraTarget?.kind === 'barcode-photo'
+          ? 'Scan Barcode Photo'
+          : cameraTarget?.kind === 'packet-photo'
+            ? `Take ${cameraTarget.slot} Photo`
+            : 'Take Label Photo'
+      }
+      subtitle={
+        cameraTarget?.kind === 'barcode-photo'
+          ? 'Hold the barcode clearly in frame, then tap Capture.'
+          : 'Hold the ingredients list steady in frame, then tap Capture.'
+      }
+      maxEdge={cameraTarget?.kind === 'barcode-photo' ? 1280 : 960}
+      quality={cameraTarget?.kind === 'barcode-photo' ? 0.85 : 0.78}
+      onCapture={(prepared) => {
+        if (!cameraTarget) return;
+        if (cameraTarget.kind === 'existing-ocr') {
+          void runExistingOcrFromPrepared(prepared);
+        } else if (cameraTarget.kind === 'missing-ocr') {
+          void runMissingOcrFromPrepared(prepared);
+        } else if (cameraTarget.kind === 'barcode-photo') {
+          void decodeBarcodeFromImageUrl(prepared.imageBase64);
+        } else if (cameraTarget.kind === 'packet-photo') {
+          setNewPhotos((prev) => ({
+            ...prev,
+            [cameraTarget.slot]: prepared.imageBase64,
+          }));
+        }
+      }}
+      onClose={() => setCameraTarget(null)}
+    />
+    </>
   );
 };

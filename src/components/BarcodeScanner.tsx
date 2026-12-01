@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BrowserMultiFormatReader, type IScannerControls } from '@zxing/browser';
-import { BarcodeFormat, DecodeHintType } from '@zxing/library';
+import { buildBarcodeReader } from '../lib/barcodeUtils';
 import {
   Camera,
   CameraOff,
@@ -15,13 +15,15 @@ import {
 import { analyzeIngredientText } from '../lib/allergenEngine';
 import { fetchApiJson } from '../lib/apiClient';
 import {
-  captureVideoFrameForOcr,
+  captureVideoFrameSafe,
   prepareBarcodeImageUrl,
   prepareImageForOcr,
 } from '../lib/imageUtils';
 import type { ProductData, UserProfile } from '../types/allergen';
 import { OcrSavePanel } from './OcrSavePanel';
 import { DietaryTicks, ResultBanner } from './StatusBadge';
+
+export type ScannerInputMode = 'barcode' | 'label' | 'paste';
 
 interface BarcodeScannerProps {
   onBarcodeSubmit: (barcode: string) => void;
@@ -32,25 +34,17 @@ interface BarcodeScannerProps {
   onOpenSavedProduct?: (product: ProductData) => void;
   onOpenProfile?: () => void;
   onStartManualAdd?: (barcode: string) => void;
-}
-
-function buildBarcodeReader() {
-  const hints = new Map();
-  hints.set(DecodeHintType.POSSIBLE_FORMATS, [
-    BarcodeFormat.EAN_13,
-    BarcodeFormat.EAN_8,
-    BarcodeFormat.UPC_A,
-    BarcodeFormat.UPC_E,
-    BarcodeFormat.CODE_128,
-  ]);
-  hints.set(DecodeHintType.TRY_HARDER, true);
-  return new BrowserMultiFormatReader(hints);
+  embedded?: boolean;
+  mode?: ScannerInputMode;
+  onModeChange?: (mode: ScannerInputMode) => void;
+  pasteContent?: React.ReactNode;
+  hideManualInput?: boolean;
 }
 
 const OCR_DRAFT_STORAGE_KEY = 'cinnanone_label_ocr_draft_v1';
 
 interface OcrDraftState {
-  scanMode: 'barcode' | 'label';
+  scanMode: ScannerInputMode;
   productName: string;
   brand: string;
   ingredients: string;
@@ -73,7 +67,10 @@ function loadOcrDraft(): OcrDraftState {
     }
     const parsed = JSON.parse(raw) as Partial<OcrDraftState>;
     return {
-      scanMode: parsed.scanMode === 'label' ? 'label' : 'barcode',
+      scanMode:
+        parsed.scanMode === 'label' || parsed.scanMode === 'paste'
+          ? parsed.scanMode
+          : 'barcode',
       productName: typeof parsed.productName === 'string' ? parsed.productName : '',
       brand: typeof parsed.brand === 'string' ? parsed.brand : '',
       ingredients: typeof parsed.ingredients === 'string' ? parsed.ingredients : '',
@@ -101,10 +98,24 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
   onOpenSavedProduct,
   onOpenProfile,
   onStartManualAdd,
+  embedded = false,
+  mode,
+  onModeChange,
+  pasteContent,
+  hideManualInput = false,
 }) => {
   const initialDraft = useMemo(() => loadOcrDraft(), []);
 
-  const [scanMode, setScanMode] = useState<'barcode' | 'label'>(initialDraft.scanMode);
+  const [scanMode, setScanMode] = useState<ScannerInputMode>(initialDraft.scanMode);
+  const activeScanMode: ScannerInputMode =
+    mode ?? (scanMode === 'paste' && !pasteContent ? 'barcode' : scanMode);
+  const updateScanMode = useCallback(
+    (next: ScannerInputMode) => {
+      setScanMode(next);
+      onModeChange?.(next);
+    },
+    [onModeChange]
+  );
   const [manualCode, setManualCode] = useState('');
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -143,7 +154,7 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
   useEffect(() => {
     try {
       const draft: OcrDraftState = {
-        scanMode,
+        scanMode: activeScanMode,
         productName: ocrProductName,
         brand: ocrBrand,
         ingredients: ocrIngredients,
@@ -154,7 +165,7 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
     } catch {
       // Ignore storage errors
     }
-  }, [scanMode, ocrProductName, ocrBrand, ocrIngredients, ocrTraces, ocrSuccessMessage]);
+  }, [activeScanMode, ocrProductName, ocrBrand, ocrIngredients, ocrTraces, ocrSuccessMessage]);
 
   const clearVideoElementStream = useCallback((videoEl: HTMLVideoElement | null) => {
     if (!videoEl) return;
@@ -243,17 +254,17 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
   }, [stopCamera, stopLabelCamera]);
 
   useEffect(() => {
-    if (scanMode !== 'barcode') {
+    if (activeScanMode !== 'barcode') {
       photoAbortRef.current?.abort();
       photoAbortRef.current = null;
       stopCamera();
     }
-    if (scanMode !== 'label') {
+    if (activeScanMode !== 'label') {
       ocrAbortRef.current?.abort();
       ocrAbortRef.current = null;
       stopLabelCamera();
     }
-  }, [scanMode, stopCamera, stopLabelCamera]);
+  }, [activeScanMode, stopCamera, stopLabelCamera]);
 
   const handleDetectedCode = useCallback(
     (rawCode: string) => {
@@ -332,8 +343,8 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
             {
               video: {
                 facingMode: { ideal: 'environment' },
-                width: { ideal: 1280 },
-                height: { ideal: 720 },
+                width: { ideal: 1280, max: 1440 },
+                height: { ideal: 720, max: 1080 },
               },
             },
             videoRef.current,
@@ -569,9 +580,10 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
+          width: { ideal: 1280, max: 1440 },
+          height: { ideal: 720, max: 1080 },
         },
+        audio: false,
       });
       if (
         !isMountedRef.current ||
@@ -590,6 +602,11 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
       }
       labelStreamRef.current = stream;
       labelVideoRef.current.srcObject = stream;
+      try {
+        await labelVideoRef.current.play();
+      } catch {
+        // autoPlay handles playback
+      }
     } catch {
       if (!isMountedRef.current || labelCamSessionRef.current !== sessionToken) {
         return;
@@ -609,8 +626,13 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
     setOcrLoading(true);
     setOcrStage('Capturing frame...');
     try {
-      const captured = captureVideoFrameForOcr(labelVideoRef.current);
-      stopLabelCamera();
+      const captured = await captureVideoFrameSafe(
+        labelVideoRef.current,
+        960,
+        0.78,
+        stopLabelCamera
+      );
+      if (!isMountedRef.current || controller.signal.aborted) return;
       await runOcrRequest(captured.imageBase64, captured.mimeType, controller);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -656,43 +678,57 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
 
   const requirementItems = activeTriggerNames;
 
+  const HeaderOrSectionWrapper = embedded ? 'div' : 'section';
+
   return (
-    <section
+    <HeaderOrSectionWrapper
       aria-label="Food scanner"
-      className="bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-3.5"
+      className={
+        embedded
+          ? 'space-y-3.5'
+          : 'bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-3.5'
+      }
     >
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <h1 className="text-lg font-extrabold text-[#1E2421] tracking-tight">
-            {scanMode === 'barcode' ? 'Scan Barcode' : 'Scan Label Photo'}
-          </h1>
-          <p className="text-xs text-[#646E68] mt-0.5 leading-snug">
-            {requirementItems.length > 0 ? (
-              <>
-                Checking:{' '}
-                <span className="font-semibold text-[#1E2421]">
-                  {requirementItems.join(' · ')}
-                </span>
-              </>
-            ) : (
-              'No profile requirements set — select triggers below'
-            )}
-          </p>
-        </div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {!embedded && (
+          <div className="min-w-0">
+            <h1 className="text-lg font-extrabold text-[#1E2421] tracking-tight">
+              {activeScanMode === 'barcode'
+                ? 'Scan Barcode'
+                : activeScanMode === 'label'
+                  ? 'Scan Label Photo'
+                  : 'Paste Ingredients'}
+            </h1>
+            <p className="text-xs text-[#646E68] mt-0.5 leading-snug">
+              {requirementItems.length > 0 ? (
+                <>
+                  Checking:{' '}
+                  <span className="font-semibold text-[#1E2421]">
+                    {requirementItems.join(' · ')}
+                  </span>
+                </>
+              ) : (
+                'No profile requirements set — select triggers below'
+              )}
+            </p>
+          </div>
+        )}
 
         <div
           role="tablist"
           aria-label="Scan mode"
-          className="inline-flex rounded-xl bg-[#EFEAE1] p-0.5 shrink-0"
+          className={`inline-flex rounded-xl bg-[#EFEAE1] p-1 ${
+            embedded ? 'w-full grid grid-cols-3 gap-1' : 'shrink-0'
+          }`}
         >
           <button
             type="button"
             role="tab"
-            aria-selected={scanMode === 'barcode'}
-            onClick={() => setScanMode('barcode')}
-            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-colors ${
-              scanMode === 'barcode'
-                ? 'bg-[#146C43] text-white'
+            aria-selected={activeScanMode === 'barcode'}
+            onClick={() => updateScanMode('barcode')}
+            className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
+              activeScanMode === 'barcode'
+                ? 'bg-white text-[#1E2421] shadow-xs'
                 : 'text-[#646E68] hover:text-[#1E2421]'
             }`}
           >
@@ -701,20 +737,35 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
           <button
             type="button"
             role="tab"
-            aria-selected={scanMode === 'label'}
-            onClick={() => setScanMode('label')}
-            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-colors ${
-              scanMode === 'label'
-                ? 'bg-[#146C43] text-white'
+            aria-selected={activeScanMode === 'label'}
+            onClick={() => updateScanMode('label')}
+            className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
+              activeScanMode === 'label'
+                ? 'bg-white text-[#1E2421] shadow-xs'
                 : 'text-[#646E68] hover:text-[#1E2421]'
             }`}
           >
             Label Photo
           </button>
+          {pasteContent && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeScanMode === 'paste'}
+              onClick={() => updateScanMode('paste')}
+              className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
+                activeScanMode === 'paste'
+                  ? 'bg-white text-[#1E2421] shadow-xs'
+                  : 'text-[#646E68] hover:text-[#1E2421]'
+              }`}
+            >
+              Paste Text
+            </button>
+          )}
         </div>
       </div>
 
-      {scanMode === 'barcode' ? (
+      {activeScanMode === 'barcode' ? (
         <>
           {/* Camera Viewfinder */}
           <div className="relative rounded-2xl overflow-hidden bg-gradient-to-br from-[#23312A] via-[#1B2620] to-[#141C18] text-white min-h-[215px] flex flex-col items-center justify-center text-center border border-[#2F4037]">
@@ -814,45 +865,49 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
           )}
 
           {/* Manual Barcode Input */}
-          <form onSubmit={handleManualSubmit} className="space-y-1.5">
-            <label
-              htmlFor="manual-barcode-input"
-              className="block text-xs font-bold text-[#1E2421]"
-            >
-              Or Enter Barcode Number
-            </label>
-            <div className="flex items-center gap-2">
-              <input
-                id="manual-barcode-input"
-                type="text"
-                inputMode="numeric"
-                pattern="[0-9\s]*"
-                value={manualCode}
-                onChange={(e) => setManualCode(e.target.value)}
-                placeholder={lastScannedBarcode || 'e.g. 5410126116953'}
-                className="flex-1 bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] focus:ring-2 focus:ring-[#146C43]/15 rounded-xl px-3.5 py-2.5 text-sm font-mono tabular-nums text-[#1E2421] placeholder:text-[#98A09B] outline-none transition-all"
-              />
-              <button
-                type="submit"
-                disabled={isLoading}
-                className="px-4 py-2.5 rounded-xl bg-[#1E2421] hover:bg-[#2F3733] active:scale-[0.98] disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0"
+          {!hideManualInput && (
+            <form onSubmit={handleManualSubmit} className="space-y-1.5">
+              <label
+                htmlFor="manual-barcode-input"
+                className="block text-xs font-bold text-[#1E2421]"
               >
-                <Search className="w-3.5 h-3.5" />
-                {isLoading ? 'Checking...' : 'Check'}
-              </button>
-            </div>
-          </form>
+                Or Enter Barcode Number
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  id="manual-barcode-input"
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9\s]*"
+                  value={manualCode}
+                  onChange={(e) => setManualCode(e.target.value)}
+                  placeholder={lastScannedBarcode || 'e.g. 5410126116953'}
+                  className="flex-1 bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] focus:ring-2 focus:ring-[#146C43]/15 rounded-xl px-3.5 py-2.5 text-sm font-mono tabular-nums text-[#1E2421] placeholder:text-[#98A09B] outline-none transition-all"
+                />
+                <button
+                  type="submit"
+                  disabled={isLoading}
+                  className="px-4 py-2.5 rounded-xl bg-[#1E2421] hover:bg-[#2F3733] active:scale-[0.98] disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  {isLoading ? 'Checking...' : 'Check'}
+                </button>
+              </div>
+            </form>
+          )}
 
           {onStartManualAdd && (
             <button
               type="button"
               onClick={() => onStartManualAdd(manualCode.replace(/[^0-9]/g, ''))}
-              className="w-full py-2 px-3 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#DDD6C9] text-[11px] font-bold text-[#146C43] transition-colors"
+              className="w-full min-h-[40px] py-2 px-3 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#DDD6C9] text-[11px] font-bold text-[#146C43] transition-colors"
             >
               Can&apos;t find barcode? Add product manually
             </button>
           )}
         </>
+      ) : activeScanMode === 'paste' && pasteContent ? (
+        <div>{pasteContent}</div>
       ) : (
         <div className="space-y-3">
           {/* Back-of-Pack Label Photo / Live Snap Box */}
@@ -1086,6 +1141,6 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
           )}
         </div>
       )}
-    </section>
+    </HeaderOrSectionWrapper>
   );
 };

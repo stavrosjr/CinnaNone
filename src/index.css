@@ -22,6 +22,11 @@
 }
 
 @layer base {
+  html,
+  body {
+    overflow-anchor: none;
+  }
+
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;

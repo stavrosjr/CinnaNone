@@ -13,6 +13,7 @@ import {
   isNonFoodProduct,
   NON_FOOD_PRODUCT_TYPES,
 } from '../lib/allergenEngine';
+import { fetchApiJson } from '../lib/apiClient';
 import {
   loadOffCredentials,
   subscribeOffCredentials,
@@ -179,7 +180,13 @@ export const OcrSavePanel: React.FC<OcrSavePanelProps> = ({
     const activeCreds = loadOffCredentials();
 
     try {
-      const res = await fetch('/api/openfoodfacts/submit', {
+      const { res, data } = await fetchApiJson<{
+        ok?: boolean;
+        error?: string;
+        message?: string;
+        requiresAccount?: boolean;
+        openFoodFactsUrl?: string;
+      }>('/api/openfoodfacts/submit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -193,15 +200,8 @@ export const OcrSavePanel: React.FC<OcrSavePanelProps> = ({
           offUsername: activeCreds?.username || undefined,
           offPassword: activeCreds?.password || undefined,
         }),
+        fallbackError: `Could not submit to ${targetDbName}.`,
       });
-
-      const data = (await res.json()) as {
-        ok?: boolean;
-        error?: string;
-        message?: string;
-        requiresAccount?: boolean;
-        openFoodFactsUrl?: string;
-      };
 
       const savedLocal = buildProductObject(cleanBarcode);
       onSaveToDatabase(savedLocal);
