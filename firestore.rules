@@ -877,6 +877,36 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
+    function isValidCloudSyncRecord(data, userId, recordId) {
+      return data.keys().hasAll([
+          'userId',
+          'recordId',
+          'kind',
+          'clientUpdatedAt',
+          'deleted',
+          'payload',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'recordId',
+          'kind',
+          'clientUpdatedAt',
+          'deleted',
+          'payload',
+          'updatedAt'
+        ])
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.recordId)
+        && data.recordId == recordId
+        && data.kind in ['prefs', 'profile', 'scan', 'pantry', 'shopping', 'restock', 'recipe']
+        && data.clientUpdatedAt is int && data.clientUpdatedAt >= 0
+        && data.deleted is bool
+        && data.payload is string && data.payload.size() <= 32000
+        && data.updatedAt == request.time;
+    }
+
     match /users/{userId} {
       allow get: if isVerifiedOwner(userId) && isValidId(userId);
       allow list: if false;
@@ -889,6 +919,27 @@ service cloud.firestore {
         && incoming().userId == existing().userId
         && incoming().diff(existing()).affectedKeys().hasOnly(['activeProfileId', 'defaultMeasurementUnit', 'updatedAt']);
       allow delete: if false;
+
+      match /cloudRecords/{recordId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(recordId);
+        allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(recordId)
+          && isValidCloudSyncRecord(incoming(), userId, recordId);
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(recordId)
+          && isValidCloudSyncRecord(incoming(), userId, recordId)
+          && incoming().userId == existing().userId
+          && incoming().recordId == existing().recordId
+          && incoming().kind == existing().kind
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'clientUpdatedAt',
+            'deleted',
+            'payload',
+            'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(recordId);
+      }
 
       match /profiles/{profileId} {
         allow get: if isVerifiedOwner(userId) && isValidId(profileId);
@@ -978,6 +1029,8 @@ service cloud.firestore {
                 'veganStatus',
                 'vegetarianStatus',
                 'matchedTriggerNames',
+                'pantryMark',
+                'note',
                 'nutrition',
                 'scannedAt',
                 'updatedAt'
@@ -1010,6 +1063,8 @@ service cloud.firestore {
                 'veganStatus',
                 'vegetarianStatus',
                 'matchedTriggerNames',
+                'pantryMark',
+                'note',
                 'nutrition',
                 'updatedAt'
               ])

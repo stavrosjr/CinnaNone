@@ -19,6 +19,7 @@ import {
   isNonFoodProduct,
   PRODUCT_TYPES,
 } from './allergenEngine';
+import { APP_VERSION } from './appVersion';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { classifyRecipeCategory, normalizeRecipeCategory } from './recipeUtils';
 import { sortHistoryNewestFirst } from './storage';
@@ -82,8 +83,9 @@ const VALID_VEG_STATUSES = new Set<VegetarianStatus>([
   'unknown',
 ]);
 
-function truncate(val: string | null | undefined, max: number): string {
-  return (val || '').trim().slice(0, max);
+function truncate(val: unknown, max: number): string {
+  if (val === null || val === undefined) return '';
+  return String(val).trim().slice(0, max);
 }
 
 function truncateList(arr: string[] | undefined, maxItems: number, maxItemLen = 100): string[] {
@@ -125,21 +127,65 @@ function timestampToIso(val: unknown, fallbackIso?: string): string {
   return fallbackIso || new Date().toISOString();
 }
 
-function toCloudCreateScannedAt(iso: string | undefined) {
-  if (!iso || typeof iso !== 'string') return serverTimestamp();
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return serverTimestamp();
-  const minValidMs = Date.UTC(2020, 0, 1);
-  // Preserve historical timestamps (> 5 mins ago) safely without failing request.time clock skew checks
-  if (ms >= minValidMs && ms < Date.now() - 5 * 60 * 1000) {
-    return Timestamp.fromMillis(ms);
+function toCloudCreateScannedAt(iso: string | undefined): {
+  value: ReturnType<typeof serverTimestamp> | Timestamp;
+  usedServerTs: boolean;
+} {
+  if (!iso || typeof iso !== 'string') {
+    return { value: serverTimestamp(), usedServerTs: true };
   }
-  return serverTimestamp();
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) {
+    return { value: serverTimestamp(), usedServerTs: true };
+  }
+  const minValidMs = Date.UTC(2020, 0, 1);
+  // Preserve historical timestamps (> 15 mins ago) without failing request.time clock skew checks
+  if (ms >= minValidMs && ms < Date.now() - 15 * 60 * 1000) {
+    return { value: Timestamp.fromMillis(ms), usedServerTs: false };
+  }
+  return { value: serverTimestamp(), usedServerTs: true };
+}
+
+function getFirestoreErrorCode(err: unknown): string {
+  if (!err || typeof err !== 'object') return '';
+  const code = (err as { code?: unknown }).code;
+  return typeof code === 'string' ? code.toLowerCase() : '';
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  const code = getFirestoreErrorCode(err);
+  if (code === 'permission-denied' || code.endsWith('/permission-denied')) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.toLowerCase().includes('missing or insufficient permissions');
+}
+
+function formatScanDiagnosticError(err: unknown, context: string): Error {
+  const baseMsg = err instanceof Error ? err.message : String(err);
+  if (baseMsg.includes(`[v${APP_VERSION}`)) {
+    return err instanceof Error ? err : new Error(baseMsg);
+  }
+  return new Error(`${baseMsg} [v${APP_VERSION} ${context}]`);
+}
+
+const scanWriteQueues = new Map<string, Promise<unknown>>();
+
+function enqueueScanWrite<T>(uid: string, scanId: string, task: () => Promise<T>): Promise<T> {
+  const key = `${uid}:${scanId}`;
+  const prev = scanWriteQueues.get(key) || Promise.resolve();
+  const next = prev.catch(() => undefined).then(task);
+  const tracked = next.finally(() => {
+    if (scanWriteQueues.get(key) === tracked) {
+      scanWriteQueues.delete(key);
+    }
+  });
+  scanWriteQueues.set(key, tracked);
+  return next;
 }
 
 function sanitizeNutrientValue(val: unknown): number | null {
   if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return null;
-  return Math.min(10000, Math.round(val * 100) / 100);
+  const clamped = Math.min(10000, Math.round(val * 100) / 100);
+  return clamped === 0 ? 0 : clamped;
 }
 
 function sanitizeNutritionMetrics(raw: unknown): NutritionMetrics | null {
@@ -351,115 +397,188 @@ export async function deleteProfileFromCloud(uid: string, profileId: string): Pr
   }
 }
 
-export async function upsertScanToCloud(
+function buildCloudScanPayload(item: ScanHistoryItem, scanId: string) {
+  const safeVerdict: ScanVerdict = VALID_VERDICTS.has(item.verdict) ? item.verdict : 'unknown';
+  const safeVeganStatus: VeganStatus = VALID_VEGAN_STATUSES.has(item.veganStatus)
+    ? item.veganStatus
+    : 'unknown';
+  const safeVegStatus: VegetarianStatus = VALID_VEG_STATUSES.has(item.vegetarianStatus)
+    ? item.vegetarianStatus
+    : 'unknown';
+  const safePantryMark: 'none' | 'safe' | 'avoid' | 'details' =
+    item.pantryMark === 'safe' || item.pantryMark === 'avoid' || item.pantryMark === 'details'
+      ? item.pantryMark
+      : 'none';
+  const safeProduct = item.product || {
+    barcode: scanId,
+    name: item.productName || 'Unnamed Product',
+    brand: item.brand || '',
+    quantity: '',
+    imageUrl: null,
+    thumbnailUrl: item.thumbnailUrl || null,
+    ingredientsText: '',
+    allergensText: '',
+    allergensTags: [],
+    tracesText: '',
+    tracesTags: [],
+    categories: '',
+    stores: '',
+    isUkListed: true,
+    openFoodFactsUrl: '',
+  };
+
+  const safeOpenFactsDb: OpenFactsDatabase | null =
+    safeProduct.openFactsDatabase === 'openbeautyfacts' ||
+    safeProduct.openFactsDatabase === 'openproductsfacts' ||
+    safeProduct.openFactsDatabase === 'openfoodfacts'
+      ? safeProduct.openFactsDatabase
+      : null;
+  const computedNonFood = Boolean(item.isNonFood) || isNonFoodProduct(safeProduct);
+
+  const payloadBase = {
+    productName: truncate(item.productName || safeProduct.name, 200) || 'Unnamed Product',
+    brand: truncate(item.brand ?? safeProduct.brand, 150),
+    quantity: truncate(safeProduct.quantity, 60),
+    thumbnailUrl: truncate(item.thumbnailUrl ?? safeProduct.thumbnailUrl, 500),
+    imageUrl: truncate(safeProduct.imageUrl, 500),
+    productType:
+      truncate(
+        safeProduct.customProductType || item.productType || classifyProductType(safeProduct),
+        50
+      ) || 'Other',
+    customProductType:
+      safeProduct.customProductType && PRODUCT_TYPES.includes(safeProduct.customProductType)
+        ? safeProduct.customProductType
+        : null,
+    isUserUpdated: Boolean(safeProduct.isUserUpdated),
+    isNonFood: computedNonFood,
+    openFactsDatabase: safeOpenFactsDb,
+    ingredientsText: truncate(safeProduct.ingredientsText, 6000),
+    allergensText: truncate(safeProduct.allergensText, 1000),
+    allergensTags: truncateList(safeProduct.allergensTags, 30),
+    tracesText: truncate(safeProduct.tracesText, 1000),
+    tracesTags: truncateList(safeProduct.tracesTags, 30),
+    ingredientsAnalysisTags: truncateList(safeProduct.ingredientsAnalysisTags, 20),
+    categories: truncate(safeProduct.categories, 1000),
+    stores: truncate(safeProduct.stores, 500),
+    openFoodFactsUrl: truncate(safeProduct.openFoodFactsUrl, 500),
+    verdict: safeVerdict,
+    veganStatus: safeVeganStatus,
+    vegetarianStatus: safeVegStatus,
+    matchedTriggerNames: truncateList(item.matchedTriggerNames, 30, 80),
+    nutrition: sanitizeNutritionForCloud(safeProduct.nutrition),
+  };
+
+  return {
+    payloadBase,
+    safePantryMark,
+    safeNote: truncate(item.note, 300),
+  };
+}
+
+async function upsertScanCore(
   uid: string,
   item: ScanHistoryItem,
-  options?: { skipIfExists?: boolean; preserveScannedAt?: boolean }
+  options?: { skipIfExists?: boolean; preserveScannedAt?: boolean; syncPantryMark?: boolean }
 ): Promise<void> {
   const scanId = sanitizeScanId(item.barcode);
-  const path = `users/${uid}/scans/${scanId}`;
+  const ref = doc(db, 'users', uid, 'scans', scanId);
+  const { payloadBase, safePantryMark, safeNote } = buildCloudScanPayload(item, scanId);
+  const metaCtx = `db=${payloadBase.openFactsDatabase ?? 'null'} customType=${
+    payloadBase.customProductType ?? 'null'
+  } nutrition=${payloadBase.nutrition ? 'yes' : 'no'} prodTypeLen=${payloadBase.productType.length}`;
+
+  let stage = 'read';
+  let existed = false;
+
   try {
-    const ref = doc(db, 'users', uid, 'scans', scanId);
     const snap = await getDoc(ref);
-    if (options?.skipIfExists && snap.exists()) {
+    existed = snap.exists();
+    if (options?.skipIfExists && existed) {
       return;
     }
 
-    const safeVerdict: ScanVerdict = VALID_VERDICTS.has(item.verdict) ? item.verdict : 'unknown';
-    const safeVeganStatus: VeganStatus = VALID_VEGAN_STATUSES.has(item.veganStatus)
-      ? item.veganStatus
-      : 'unknown';
-    const safeVegStatus: VegetarianStatus = VALID_VEG_STATUSES.has(item.vegetarianStatus)
-      ? item.vegetarianStatus
-      : 'unknown';
-    const safePantryMark =
-      item.pantryMark === 'safe' || item.pantryMark === 'avoid' || item.pantryMark === 'details'
-        ? item.pantryMark
-        : 'none';
-    const safeProduct = item.product || {
-      barcode: scanId,
-      name: item.productName || 'Unnamed Product',
-      brand: item.brand || '',
-      quantity: '',
-      imageUrl: null,
-      thumbnailUrl: item.thumbnailUrl || null,
-      ingredientsText: '',
-      allergensText: '',
-      allergensTags: [],
-      tracesText: '',
-      tracesTags: [],
-      categories: '',
-      stores: '',
-      isUkListed: true,
-      openFoodFactsUrl: '',
-    };
+    if (existed) {
+      stage = 'update';
+      const updatePayload: Record<string, unknown> = {
+        ...payloadBase,
+        ...(options?.syncPantryMark ? { pantryMark: safePantryMark, note: safeNote } : {}),
+        ...(options?.preserveScannedAt ? {} : { scannedAt: serverTimestamp() }),
+        updatedAt: serverTimestamp(),
+      };
 
-    const safeOpenFactsDb: OpenFactsDatabase | null =
-      safeProduct.openFactsDatabase === 'openbeautyfacts' ||
-      safeProduct.openFactsDatabase === 'openproductsfacts' ||
-      safeProduct.openFactsDatabase === 'openfoodfacts'
-        ? safeProduct.openFactsDatabase
-        : null;
-    const computedNonFood = Boolean(item.isNonFood) || isNonFoodProduct(safeProduct);
+      try {
+        await updateDoc(ref, updatePayload);
+      } catch (updateErr) {
+        if (!isPermissionDeniedError(updateErr)) {
+          throw updateErr;
+        }
+        // Heal legacy/malformed scan documents that fail partial update validation
+        stage = 'heal';
+        const existingData = snap.data() || {};
+        const preservedMark = options?.syncPantryMark
+          ? safePantryMark
+          : existingData.pantryMark === 'safe' ||
+              existingData.pantryMark === 'avoid' ||
+              existingData.pantryMark === 'details'
+            ? existingData.pantryMark
+            : 'none';
+        const preservedNote = options?.syncPantryMark
+          ? safeNote
+          : truncate(existingData.note, 300);
 
-    const payloadBase = {
-      productName: truncate(item.productName || safeProduct.name, 200) || 'Unnamed Product',
-      brand: truncate(item.brand ?? safeProduct.brand, 150),
-      quantity: truncate(safeProduct.quantity, 60),
-      thumbnailUrl: truncate(item.thumbnailUrl ?? safeProduct.thumbnailUrl, 500),
-      imageUrl: truncate(safeProduct.imageUrl, 500),
-      productType:
-        truncate(
-          safeProduct.customProductType || item.productType || classifyProductType(safeProduct),
-          50
-        ) || 'Other',
-      customProductType:
-        safeProduct.customProductType && PRODUCT_TYPES.includes(safeProduct.customProductType)
-          ? safeProduct.customProductType
-          : null,
-      isUserUpdated: Boolean(safeProduct.isUserUpdated),
-      isNonFood: computedNonFood,
-      openFactsDatabase: safeOpenFactsDb,
-      ingredientsText: truncate(safeProduct.ingredientsText, 6000),
-      allergensText: truncate(safeProduct.allergensText, 1000),
-      allergensTags: truncateList(safeProduct.allergensTags, 30),
-      tracesText: truncate(safeProduct.tracesText, 1000),
-      tracesTags: truncateList(safeProduct.tracesTags, 30),
-      ingredientsAnalysisTags: truncateList(safeProduct.ingredientsAnalysisTags, 20),
-      categories: truncate(safeProduct.categories, 1000),
-      stores: truncate(safeProduct.stores, 500),
-      openFoodFactsUrl: truncate(safeProduct.openFoodFactsUrl, 500),
-      verdict: safeVerdict,
-      veganStatus: safeVeganStatus,
-      vegetarianStatus: safeVegStatus,
-      matchedTriggerNames: truncateList(item.matchedTriggerNames, 30, 80),
-      nutrition: sanitizeNutritionForCloud(safeProduct.nutrition),
-    };
-
-    if (snap.exists()) {
-      if (options?.preserveScannedAt) {
-        await updateDoc(ref, {
+        await deleteDoc(ref);
+        await setDoc(ref, {
+          userId: uid,
+          barcode: scanId,
           ...payloadBase,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        await updateDoc(ref, {
-          ...payloadBase,
+          pantryMark: preservedMark,
+          note: preservedNote,
           scannedAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       }
     } else {
-      await setDoc(ref, {
+      stage = 'create';
+      const initialScannedAt = toCloudCreateScannedAt(item.scannedAt);
+      const createDoc = {
         userId: uid,
         barcode: scanId,
         ...payloadBase,
         pantryMark: safePantryMark,
-        note: truncate(item.note, 300),
-        scannedAt: toCloudCreateScannedAt(item.scannedAt),
+        note: safeNote,
+        scannedAt: initialScannedAt.value,
         updatedAt: serverTimestamp(),
-      });
+      };
+
+      try {
+        await setDoc(ref, createDoc);
+      } catch (createErr) {
+        if (!initialScannedAt.usedServerTs && isPermissionDeniedError(createErr)) {
+          stage = 'create_server_ts';
+          await setDoc(ref, {
+            ...createDoc,
+            scannedAt: serverTimestamp(),
+          });
+        } else {
+          throw createErr;
+        }
+      }
     }
+  } catch (err) {
+    throw formatScanDiagnosticError(err, `stage=${stage} existed=${existed} ${metaCtx}`);
+  }
+}
+
+export async function upsertScanToCloud(
+  uid: string,
+  item: ScanHistoryItem,
+  options?: { skipIfExists?: boolean; preserveScannedAt?: boolean; syncPantryMark?: boolean }
+): Promise<void> {
+  const scanId = sanitizeScanId(item.barcode);
+  const path = `users/${uid}/scans/${scanId}`;
+  try {
+    await enqueueScanWrite(uid, scanId, () => upsertScanCore(uid, item, options));
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
@@ -474,22 +593,48 @@ export async function updateScanPantryMarkInCloud(
 ): Promise<void> {
   const scanId = sanitizeScanId(barcode);
   const path = `users/${uid}/scans/${scanId}`;
+  const cleanNote = truncate(note, 300);
+
   try {
-    const ref = doc(db, 'users', uid, 'scans', scanId);
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      await updateDoc(ref, {
-        pantryMark,
-        note: truncate(note, 300),
-        updatedAt: serverTimestamp(),
-      });
-    } else if (fallbackItem) {
-      await upsertScanToCloud(uid, {
-        ...fallbackItem,
-        pantryMark,
-        note: truncate(note, 300),
-      });
-    }
+    await enqueueScanWrite(uid, scanId, async () => {
+      const ref = doc(db, 'users', uid, 'scans', scanId);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        try {
+          await updateDoc(ref, {
+            pantryMark,
+            note: cleanNote,
+            updatedAt: serverTimestamp(),
+          });
+          return;
+        } catch (updateErr) {
+          const code = getFirestoreErrorCode(updateErr);
+          if (fallbackItem && (isPermissionDeniedError(updateErr) || code.includes('not-found'))) {
+            await upsertScanCore(
+              uid,
+              {
+                ...fallbackItem,
+                pantryMark,
+                note: cleanNote,
+              },
+              { preserveScannedAt: true, syncPantryMark: true }
+            );
+            return;
+          }
+          throw formatScanDiagnosticError(updateErr, 'stage=pantry_update existed=true');
+        }
+      } else if (fallbackItem) {
+        await upsertScanCore(
+          uid,
+          {
+            ...fallbackItem,
+            pantryMark,
+            note: cleanNote,
+          },
+          { syncPantryMark: true }
+        );
+      }
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -499,7 +644,9 @@ export async function deleteScanFromCloud(uid: string, barcode: string): Promise
   const scanId = sanitizeScanId(barcode);
   const path = `users/${uid}/scans/${scanId}`;
   try {
-    await deleteDoc(doc(db, 'users', uid, 'scans', scanId));
+    await enqueueScanWrite(uid, scanId, async () => {
+      await deleteDoc(doc(db, 'users', uid, 'scans', scanId));
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }

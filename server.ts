@@ -3638,10 +3638,12 @@ RULES:
     return `TASKS & STRICT RULES:
 1. Extract the recipe cleanly (title, 1-sentence summary, prepTimeMinutes, cookTimeMinutes, servings as integer >= 1, ingredients, steps, and stepVariations).
    - Ignore mobile/website UI chrome (status bars, time/battery icons, navigation bars, "Scale & Convert", "NUTRITION", "EDIT", tab labels like "Ingredients" / "Directions").
+   - PRESERVE INGREDIENT PREPARATION & CUTTING NOTES IN 'item': Always keep all preparation, cutting, peeling, slicing, or state notes attached to each ingredient inside 'item' (for example: "3 garlic cloves, thinly sliced" -> amount: "3", item: "garlic cloves, thinly sliced"; "350g Swede, cut into 2 cm cubes" -> amount: "350g", item: "swede, cut into 2 cm cubes"; "300g parsnips, cut lengthways into 4" -> amount: "300g", item: "parsnips, cut lengthways into 4"; "3tbsp fresh parsley, chopped" -> amount: "3tbsp", item: "fresh parsley, chopped"). NEVER drop preparation phrases like "thinly sliced", "cut into cubes", "cut lengthways", "halved", "cleaned", "chopped", "diced", "peeled", "crushed", or "grated".
    - If the uploaded screenshots/files show ONLY ingredients or ONLY method steps, extract everything present cleanly and leave the missing list as [] without inventing missing items or steps.
    - If the top edge of a screenshot slightly clips a few characters of the first visible sentence, reconstruct the clipped kitchen text conservatively from context without fabricating extra steps.
 2. INGREDIENT SUB-SECTIONS ('section'):
-   - When ingredients have sub-headings like "For the frosting:", "For the sauce:", "For the topping:", set 'section' on every ingredient below that sub-heading to the clean heading without trailing colon (e.g. "For the frosting"). For main/unheaded ingredients, set 'section' = "".
+   - When ingredients have sub-headings like "For the frosting:", "For the casserole:", "For the dumplings:", "For the topping:", set 'section' on every ingredient below that sub-heading to the clean heading without trailing colon (e.g. "For the casserole"). For main/unheaded ingredients, set 'section' = "".
+   - If structured JSON-LD omits sub-headings that appear in the webpage visible excerpt, use the webpage excerpt to assign accurate 'section' values.
    - NEVER include a sub-heading line itself (e.g. "For the frosting:") as an ingredient item.
 3. MEAT vs VEGETARIAN VARIATIONS ('variation' & 'stepVariations'):
    - Set 'variation' on each ingredient to "all", "meat", or "veg":
@@ -3764,7 +3766,7 @@ ${triggerText}
     const ingredients = rawIngs
       .filter((i: unknown): i is RawImportedIng => Boolean(i) && typeof i === 'object')
       .map((ing: RawImportedIng) => ({
-        item: String(ing.item || '').trim().slice(0, 120),
+        item: String(ing.item || '').trim().slice(0, 180),
         amount: String(ing.amount || '').trim().slice(0, 60),
         section:
           String(ing.section || '')
@@ -3772,7 +3774,7 @@ ${triggerText}
             .trim()
             .slice(0, 80) || undefined,
         variation: normalizeVariationValue(ing.variation),
-        originalItem: String(ing.originalItem || '').trim().slice(0, 120) || undefined,
+        originalItem: String(ing.originalItem || '').trim().slice(0, 180) || undefined,
         originalAmount: String(ing.originalAmount || '').trim().slice(0, 60) || undefined,
         ukEquivalentNote: String(ing.ukEquivalentNote || '').trim().slice(0, 140) || undefined,
         isUkConverted: Boolean(ing.isUkConverted),
@@ -3797,7 +3799,7 @@ ${triggerText}
     for (let idx = 0; idx < rawStepsArr.length && steps.length < 30; idx++) {
       const s = rawStepsArr[idx];
       if (typeof s !== 'string') continue;
-      const trimmed = s.trim().slice(0, 500);
+      const trimmed = s.trim().slice(0, 800);
       if (!trimmed) continue;
       steps.push(trimmed);
       stepVariations.push(normalizeVariationValue(rawStepVarsArr[idx]));
@@ -3805,7 +3807,7 @@ ${triggerText}
 
     const originalSteps = (Array.isArray(raw.originalSteps) ? raw.originalSteps : [])
       .filter((s: unknown): s is string => typeof s === 'string')
-      .map((s: string) => s.trim().slice(0, 500))
+      .map((s: string) => s.trim().slice(0, 800))
       .filter((s: string) => s.length > 0)
       .slice(0, 30);
 
@@ -3850,26 +3852,40 @@ ${triggerText}
     contents: unknown,
     systemInstruction: string
   ) {
-    const runModel = (model: string, thinkingLevel: ThinkingLevel) =>
-      ai.models.generateContent({
-        model,
-        contents: contents as Parameters<typeof ai.models.generateContent>[0]['contents'],
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel },
-          responseMimeType: 'application/json',
-          responseSchema: importedRecipeSchema,
-        },
-      });
+    const runModel = async (model: string, thinkingLevel: ThinkingLevel, timeoutMs: number) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          ai.models.generateContent({
+            model,
+            contents: contents as Parameters<typeof ai.models.generateContent>[0]['contents'],
+            config: {
+              systemInstruction,
+              thinkingConfig: { thinkingLevel },
+              responseMimeType: 'application/json',
+              responseSchema: importedRecipeSchema,
+            },
+          }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`${model} timed out after ${timeoutMs}ms`)),
+              timeoutMs
+            );
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
 
     try {
-      return await runModel('gemini-3.1-flash-lite', ThinkingLevel.LOW);
+      return await runModel('gemini-3.1-flash-lite', ThinkingLevel.LOW, 14000);
     } catch (primaryErr) {
       console.warn(
         'Recipe import primary model failed, trying fallback:',
         primaryErr instanceof Error ? primaryErr.message : primaryErr
       );
-      return await runModel('gemini-4-hydrogen', ThinkingLevel.LOW);
+      return await runModel('gemini-4-hydrogen', ThinkingLevel.LOW, 14000);
     }
   }
 
@@ -3943,15 +3959,6 @@ ${triggerText}
     schemaNodes: Record<string, unknown>[];
   } {
     const schemaNodes = extractSchemaOrgRecipeNodes(html);
-    if (schemaNodes.length > 0) {
-      return {
-        contextText: `SCHEMA.ORG RECIPE JSON-LD:\n${schemaNodes
-          .map((n) => JSON.stringify(n))
-          .join('\n')
-          .slice(0, 16000)}`,
-        schemaNodes,
-      };
-    }
 
     const stripped = html
       .replace(/<script[\s\S]*?<\/script>/gi, ' ')
@@ -3965,6 +3972,24 @@ ${triggerText}
       .replace(/[ \t]+/g, ' ')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
+
+    if (schemaNodes.length > 0) {
+      const schemaText = schemaNodes
+        .map((n) => JSON.stringify(n))
+        .join('\n')
+        .slice(0, 10000);
+      const ingStart = decoded.search(/\bingredients?\b/i);
+      const visibleSlice =
+        ingStart >= 0
+          ? decoded.slice(Math.max(0, ingStart - 150), ingStart + 5850)
+          : decoded.slice(0, 6000);
+      return {
+        contextText: visibleSlice
+          ? `SCHEMA.ORG RECIPE JSON-LD:\n${schemaText}\n\nWEBPAGE RECIPE TEXT EXCERPT:\n${visibleSlice}`
+          : `SCHEMA.ORG RECIPE JSON-LD:\n${schemaText}`,
+        schemaNodes,
+      };
+    }
 
     return {
       contextText: `WEBPAGE TEXT:\n${decoded.slice(0, 16000)}`,
@@ -4064,7 +4089,7 @@ ${triggerText}
 
     const ingredients = rawIngredients.slice(0, 35).map((line) => {
       const m = line.match(
-        /^((?:\d+(?:\s+\d+\/\d+|\/\d+|\.\d+)?|[¼½¾⅓⅔⅛])\s*(?:x\s*\d+\s*(?:kg|g|ml|l|oz|lb)?\s*(?:tins?|cans?|packs?|packets?|jars?|bottles?)?|(?:kg|g|grams?|ml|cl|l|litres?|oz|lb|lbs|cups?|tbsp|tablespoons?|tsp|teaspoons?|tins?|cans?|packs?|packets?|cloves?|bunches?|slices?|pinch(?:es)?|sticks?)\b)?)\s+(.+)$/i
+        /^((?:(?:\d+(?:\s+\d+\s*\/\s*\d+|\s*[¼½¾⅓⅔⅛⅜⅝⅞]|\/\d+|\.\d+)?|[¼½¾⅓⅔⅛⅜⅝⅞])(?:\s*[-–]\s*(?:\d+(?:\s+\d+\s*\/\s*\d+|\s*[¼½¾⅓⅔⅛⅜⅝⅞]|\/\d+|\.\d+)?|[¼½¾⅓⅔⅛⅜⅝⅞]))?)\s*(?:x\s*\d+\s*(?:kg|g|ml|l|oz|lb)?\s*(?:tins?|cans?|packs?|packets?|jars?|bottles?)?|(?:kg|g|grams?|ml|cl|l|litres?|oz|lb|lbs|cups?|tbsp|tablespoons?|tsp|teaspoons?|tins?|cans?|packs?|packets?|jars?|bottles?|cloves?|bunches?|slices?|pinch(?:es)?|sticks?)\b)?)\s+(.+)$/i
       );
       const originalAmount = (m?.[1] || '').trim();
       const originalItem = (m?.[2] || line).trim();

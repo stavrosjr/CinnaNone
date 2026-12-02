@@ -30,6 +30,30 @@ const SHARED_RECIPE_IDS_KEY = 'cinnanone_shared_recipe_ids_v1';
 const RECIPE_DIETARY_FLAG_KEY = 'cinnanone_recipe_dietary_flag_v1';
 const RESTOCK_LIST_KEY = 'cinnanone_restock_list_v1';
 const RESTOCK_SUPERMARKETS_KEY = 'cinnanone_restock_supermarkets_v1';
+const UNSYNCED_SCANS_KEY = 'cinnanone_unsynced_scans_v1';
+const SYNC_STATE_META_KEY = 'cinnanone_sync_meta_v1';
+
+export type CloudSyncKind =
+  | 'prefs'
+  | 'profile'
+  | 'scan'
+  | 'pantry'
+  | 'shopping'
+  | 'restock'
+  | 'recipe';
+
+export interface CloudSyncTombstone {
+  kind: CloudSyncKind;
+  deletedAtMs: number;
+}
+
+export interface SyncStateMeta {
+  dirtyIds: string[];
+  tombstones: Record<string, CloudSyncTombstone>;
+  profileUpdatedAt: Record<string, number>;
+  prefsUpdatedAt: number;
+  legacyImportedByUid: Record<string, boolean>;
+}
 
 export const MAIN_UK_SUPERMARKETS: Array<{ slug: string; name: string }> = [
   { slug: 'tesco', name: 'Tesco' },
@@ -466,6 +490,163 @@ export function loadPantryMarks(): Record<string, PantryMark> {
 export function savePantryMarks(marks: Record<string, PantryMark>): void {
   try {
     localStorage.setItem(PANTRY_KEY, JSON.stringify(marks));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadUnsyncedScanBarcodes(): string[] {
+  try {
+    const raw = localStorage.getItem(UNSYNCED_SCANS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return Array.from(
+      new Set(
+        parsed
+          .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          .map((v) => v.trim())
+      )
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveUnsyncedScanBarcodes(barcodes: string[]): void {
+  try {
+    const unique = Array.from(
+      new Set(
+        barcodes
+          .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          .map((v) => v.trim())
+      )
+    );
+    if (unique.length === 0) {
+      localStorage.removeItem(UNSYNCED_SCANS_KEY);
+    } else {
+      localStorage.setItem(UNSYNCED_SCANS_KEY, JSON.stringify(unique));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+const VALID_CLOUD_SYNC_KINDS = new Set<CloudSyncKind>([
+  'prefs',
+  'profile',
+  'scan',
+  'pantry',
+  'shopping',
+  'restock',
+  'recipe',
+]);
+
+export function loadSyncStateMeta(): SyncStateMeta {
+  const empty: SyncStateMeta = {
+    dirtyIds: [],
+    tombstones: {},
+    profileUpdatedAt: {},
+    prefsUpdatedAt: 0,
+    legacyImportedByUid: {},
+  };
+  try {
+    const raw = localStorage.getItem(SYNC_STATE_META_KEY);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<SyncStateMeta> | null;
+    if (!parsed || typeof parsed !== 'object') return empty;
+
+    const dirtyIds = Array.isArray(parsed.dirtyIds)
+      ? Array.from(
+          new Set(
+            parsed.dirtyIds
+              .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+              .map((id) => id.trim())
+          )
+        )
+      : [];
+
+    const tombstones: Record<string, CloudSyncTombstone> = {};
+    if (parsed.tombstones && typeof parsed.tombstones === 'object' && !Array.isArray(parsed.tombstones)) {
+      for (const [id, entry] of Object.entries(parsed.tombstones)) {
+        if (
+          id.trim() &&
+          entry &&
+          typeof entry === 'object' &&
+          VALID_CLOUD_SYNC_KINDS.has((entry as CloudSyncTombstone).kind) &&
+          typeof (entry as CloudSyncTombstone).deletedAtMs === 'number' &&
+          Number.isFinite((entry as CloudSyncTombstone).deletedAtMs) &&
+          (entry as CloudSyncTombstone).deletedAtMs >= 0
+        ) {
+          tombstones[id.trim()] = {
+            kind: (entry as CloudSyncTombstone).kind,
+            deletedAtMs: Math.round((entry as CloudSyncTombstone).deletedAtMs),
+          };
+        }
+      }
+    }
+
+    const profileUpdatedAt: Record<string, number> = {};
+    if (
+      parsed.profileUpdatedAt &&
+      typeof parsed.profileUpdatedAt === 'object' &&
+      !Array.isArray(parsed.profileUpdatedAt)
+    ) {
+      for (const [pid, ts] of Object.entries(parsed.profileUpdatedAt)) {
+        if (pid.trim() && typeof ts === 'number' && Number.isFinite(ts) && ts >= 0) {
+          profileUpdatedAt[pid.trim()] = Math.round(ts);
+        }
+      }
+    }
+
+    const prefsUpdatedAt =
+      typeof parsed.prefsUpdatedAt === 'number' &&
+      Number.isFinite(parsed.prefsUpdatedAt) &&
+      parsed.prefsUpdatedAt >= 0
+        ? Math.round(parsed.prefsUpdatedAt)
+        : 0;
+
+    const legacyImportedByUid: Record<string, boolean> = {};
+    if (
+      parsed.legacyImportedByUid &&
+      typeof parsed.legacyImportedByUid === 'object' &&
+      !Array.isArray(parsed.legacyImportedByUid)
+    ) {
+      for (const [uid, val] of Object.entries(parsed.legacyImportedByUid)) {
+        if (uid.trim() && val === true) {
+          legacyImportedByUid[uid.trim()] = true;
+        }
+      }
+    }
+
+    return {
+      dirtyIds,
+      tombstones,
+      profileUpdatedAt,
+      prefsUpdatedAt,
+      legacyImportedByUid,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+export function saveSyncStateMeta(meta: SyncStateMeta): void {
+  try {
+    const sortedTombstones = Object.entries(meta.tombstones)
+      .sort((a, b) => b[1].deletedAtMs - a[1].deletedAtMs)
+      .slice(0, 400);
+    const compacted: SyncStateMeta = {
+      dirtyIds: Array.from(new Set(meta.dirtyIds.filter((id) => typeof id === 'string' && id.trim()))),
+      tombstones: Object.fromEntries(sortedTombstones),
+      profileUpdatedAt: meta.profileUpdatedAt,
+      prefsUpdatedAt:
+        typeof meta.prefsUpdatedAt === 'number' && Number.isFinite(meta.prefsUpdatedAt)
+          ? Math.max(0, Math.round(meta.prefsUpdatedAt))
+          : 0,
+      legacyImportedByUid: meta.legacyImportedByUid,
+    };
+    localStorage.setItem(SYNC_STATE_META_KEY, JSON.stringify(compacted));
   } catch {
     // Ignore storage errors
   }

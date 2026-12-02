@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { APP_TOUR_STEPS, AppTourModal, type TourTab } from './components/AppTourModal';
 import { BarcodeScanner, type ScannerInputMode } from './components/BarcodeScanner';
+import { ChangelogModal } from './components/ChangelogModal';
 import { CookingTimersPanel } from './components/CookingTimersPanel';
 import { IngredientTextChecker } from './components/IngredientTextChecker';
 import { ProductSearch } from './components/ProductSearch';
@@ -34,51 +35,55 @@ import {
   type PriceSnapshotSummary,
 } from './components/SupermarketPriceComparator';
 import { analyzeProduct, formatTriggerDisplayNames } from './lib/allergenEngine';
+import { APP_VERSION } from './lib/appVersion';
 import { fetchSupermarketPricesCached } from './lib/clientPriceCache';
 import { cacheSingleProductOffline } from './lib/offlineProductCache';
 import { resolveProductByBarcode } from './lib/productLookup';
 import { auth, signInWithGoogle, signOutUser } from './lib/firebase';
 import {
-  clearAllScansFromCloud,
   createFamilyInviteInCloud,
   createFamilyListInCloud,
-  deleteCustomTriggerFromCloud,
   deleteFamilyInviteFromCloud,
   deleteFamilyListFromCloud,
   deleteFamilyListItemFromCloud,
-  deleteProfileFromCloud,
-  deleteRecipeFromCloud,
-  deleteRestockItemFromCloud,
-  deleteScanFromCloud,
-  deleteShoppingListItemFromCloud,
   fetchFamilyInviteFromCloud,
   fetchSharedRecipeFromCloud,
   importRecipeChecklistToFamilyList,
   joinFamilyListWithInviteInCloud,
   leaveFamilyListInCloud,
-  loadCloudProfiles,
   removeFamilyMemberFromCloud,
-  saveUserActiveProfileId,
-  saveUserDefaultMeasurementUnit,
-  subscribeToCloudScans,
   subscribeToFamilyInvites,
   subscribeToFamilyListItems,
   subscribeToFamilyMembers,
   subscribeToJoinedFamilyLists,
-  subscribeToRecipeBook,
-  subscribeToRestockList,
-  subscribeToShoppingList,
-  syncMissingRecipesToCloud,
   updateFamilyListTitleInCloud,
   updateFamilyMemberProfileInCloud,
   upsertFamilyListItemToCloud,
-  upsertProfileToCloud,
-  upsertRecipeToCloud,
-  upsertRestockItemToCloud,
-  upsertScanToCloud,
-  upsertShoppingListItemToCloud,
-  updateScanPantryMarkInCloud,
 } from './lib/firestoreStore';
+import {
+  encodePantryPayload,
+  encodePrefsPayload,
+  encodeProfilePayload,
+  encodeRecipePayload,
+  encodeRestockPayload,
+  encodeScanPayload,
+  encodeShoppingPayload,
+  fetchLegacyCloudSnapshot,
+  flushCloudSyncEnvelopes,
+  mergeCloudAndLocalState,
+  pantryRecordId,
+  parseIsoMs,
+  PREFS_RECORD_ID,
+  profileRecordId,
+  recipeRecordId,
+  restockRecordId,
+  scanRecordId,
+  shoppingRecordId,
+  subscribeToCloudSyncRecords,
+  upsertCloudSyncRecord,
+  type CloudSyncWriteEnvelope,
+  type ParsedCloudSyncRecord,
+} from './lib/unifiedSync';
 import { classifyRecipeCategory, decodeSharedRecipeUrlParam } from './lib/recipeUtils';
 import { fetchRestockItemPrices } from './lib/restockPrices';
 import { scrollPageToTop } from './lib/scrollUtils';
@@ -97,6 +102,8 @@ import {
   loadRecipeDietaryFlag,
   loadRestockList,
   loadShoppingList,
+  loadSyncStateMeta,
+  loadUnsyncedScanBarcodes,
   mergePriceSnapshotIntoItem,
   saveActiveProfileId,
   saveDefaultMeasurementUnit,
@@ -108,7 +115,11 @@ import {
   saveRecipeDietaryFlag,
   saveRestockList,
   saveShoppingList,
+  saveSyncStateMeta,
+  saveUnsyncedScanBarcodes,
   sortHistoryNewestFirst,
+  type CloudSyncKind,
+  type SyncStateMeta,
 } from './lib/storage';
 import {
   computeEffectiveRemaining,
@@ -293,6 +304,7 @@ export default function App() {
   const [authBusy, setAuthBusy] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [changelogOpen, setChangelogOpen] = useState(false);
 
   const [profiles, setProfiles] = useState<UserProfile[]>(() => loadProfiles());
   const [activeProfileId, setActiveProfileId] = useState<string>(() =>
@@ -608,8 +620,135 @@ export default function App() {
   const familyItemsRef = useRef(familyItems);
   familyItemsRef.current = familyItems;
 
-  const pendingCloudScansRef = useRef<Map<string, ScanHistoryItem>>(new Map());
-  const deletedScanBarcodesRef = useRef<Set<string>>(new Set());
+  const localActiveProfileIdRef = useRef(activeProfileId);
+  localActiveProfileIdRef.current = activeProfileId;
+
+  const localMeasurementUnitRef = useRef(defaultMeasurementUnit);
+  localMeasurementUnitRef.current = defaultMeasurementUnit;
+
+  const syncMetaRef = useRef<SyncStateMeta>(loadSyncStateMeta());
+  const inFlightPushTokensRef = useRef<Map<string, string>>(new Map());
+  const latestCloudRecordsRef = useRef<Map<string, ParsedCloudSyncRecord>>(new Map());
+
+  // One-time migration of any leftover v1.0.6 unsynced scan queue entries
+  useEffect(() => {
+    const legacyUnsynced = loadUnsyncedScanBarcodes();
+    if (legacyUnsynced.length === 0) return;
+    const dirtySet = new Set(syncMetaRef.current.dirtyIds);
+    for (const code of legacyUnsynced) {
+      dirtySet.add(scanRecordId(code));
+      dirtySet.add(pantryRecordId(code));
+    }
+    syncMetaRef.current = {
+      ...syncMetaRef.current,
+      dirtyIds: Array.from(dirtySet),
+    };
+    saveSyncStateMeta(syncMetaRef.current);
+    saveUnsyncedScanBarcodes([]);
+  }, []);
+
+  const persistSyncMeta = useCallback((updater: (prev: SyncStateMeta) => SyncStateMeta) => {
+    const next = updater(syncMetaRef.current);
+    syncMetaRef.current = next;
+    saveSyncStateMeta(next);
+    return next;
+  }, []);
+
+  const recordSyncMutation = useCallback(
+    (params: {
+      recordId: string;
+      kind: CloudSyncKind;
+      timestampMs: number;
+      deleted: boolean;
+      profileIdForTs?: string;
+      isPrefs?: boolean;
+    }) => {
+      persistSyncMeta((prev) => {
+        const dirtySet = new Set(prev.dirtyIds);
+        dirtySet.add(params.recordId);
+        const tombstones = { ...prev.tombstones };
+        if (params.deleted) {
+          tombstones[params.recordId] = {
+            kind: params.kind,
+            deletedAtMs: Math.max(1, Math.round(params.timestampMs)),
+          };
+        } else {
+          delete tombstones[params.recordId];
+        }
+        const profileUpdatedAt = { ...prev.profileUpdatedAt };
+        if (params.profileIdForTs) {
+          profileUpdatedAt[params.profileIdForTs] = Math.max(1, Math.round(params.timestampMs));
+        }
+        const prefsUpdatedAt = params.isPrefs
+          ? Math.max(prev.prefsUpdatedAt || 0, Math.round(params.timestampMs))
+          : prev.prefsUpdatedAt;
+
+        return {
+          ...prev,
+          dirtyIds: Array.from(dirtySet),
+          tombstones,
+          profileUpdatedAt,
+          prefsUpdatedAt,
+        };
+      });
+    },
+    [persistSyncMeta]
+  );
+
+  const clearDirtySyncIds = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return;
+      const toRemove = new Set(ids);
+      const next = persistSyncMeta((prev) => ({
+        ...prev,
+        dirtyIds: prev.dirtyIds.filter((id) => !toRemove.has(id)),
+      }));
+      if (next.dirtyIds.length === 0) {
+        setAuthNotice((prev) =>
+          prev && prev.toLowerCase().includes('could not sync') ? null : prev
+        );
+      }
+    },
+    [persistSyncMeta]
+  );
+
+  const pushEnvelopesForUser = useCallback(
+    (uid: string | undefined, envelopes: CloudSyncWriteEnvelope[]) => {
+      if (!uid || envelopes.length === 0) return;
+      if (envelopes.length === 1) {
+        const env = envelopes[0];
+        upsertCloudSyncRecord(uid, env)
+          .then(() => {
+            clearDirtySyncIds([env.recordId]);
+          })
+          .catch((err) => {
+            console.error(`Failed to sync cloud record ${env.recordId}:`, err);
+            setAuthNotice(
+              'Signed in, but could not sync recent changes yet — kept safely on this device.'
+            );
+          });
+        return;
+      }
+
+      flushCloudSyncEnvelopes(uid, envelopes)
+        .then(({ succeededIds, failed }) => {
+          clearDirtySyncIds(succeededIds);
+          if (failed.length > 0) {
+            console.error('Batch cloud sync partial failure:', failed[0]?.error);
+            setAuthNotice(
+              'Signed in, but could not sync recent changes yet — kept safely on this device.'
+            );
+          }
+        })
+        .catch((err) => {
+          console.error('Batch cloud sync failure:', err);
+          setAuthNotice(
+            'Signed in, but could not sync recent changes yet — kept safely on this device.'
+          );
+        });
+    },
+    [clearDirtySyncIds]
+  );
 
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
   const scanSectionRef = useRef<HTMLElement | null>(null);
@@ -864,32 +1003,17 @@ export default function App() {
     };
   }, [profileMenuOpen]);
 
-  // Firebase Auth & Real-Time Firestore Sync
+  // Firebase Auth & Unified Real-Time Firestore Cloud Sync
   useEffect(() => {
     let disposed = false;
     let authSessionSeq = 0;
-    let unsubscribeScans: (() => void) | undefined;
-    let unsubscribeShoppingList: (() => void) | undefined;
-    let unsubscribeRecipeBook: (() => void) | undefined;
-    let unsubscribeRestockList: (() => void) | undefined;
+    let unsubscribeCloudRecords: (() => void) | undefined;
     let unsubscribeJoinedFamilyLists: (() => void) | undefined;
 
     const clearCloudListeners = () => {
-      if (unsubscribeScans) {
-        unsubscribeScans();
-        unsubscribeScans = undefined;
-      }
-      if (unsubscribeShoppingList) {
-        unsubscribeShoppingList();
-        unsubscribeShoppingList = undefined;
-      }
-      if (unsubscribeRecipeBook) {
-        unsubscribeRecipeBook();
-        unsubscribeRecipeBook = undefined;
-      }
-      if (unsubscribeRestockList) {
-        unsubscribeRestockList();
-        unsubscribeRestockList = undefined;
+      if (unsubscribeCloudRecords) {
+        unsubscribeCloudRecords();
+        unsubscribeCloudRecords = undefined;
       }
       if (unsubscribeJoinedFamilyLists) {
         unsubscribeJoinedFamilyLists();
@@ -899,178 +1023,137 @@ export default function App() {
 
     const runSyncForUser = async (user: User, currentSeq: number) => {
       const isStaleSession = () => disposed || currentSeq !== authSessionSeq;
-      let coreFailure = false;
+      let legacyOverlay: Map<string, ParsedCloudSyncRecord> | null = null;
 
-      // 1. Sync profiles & preferences cleanly
-      try {
-        const cloud = await loadCloudProfiles(user.uid);
+      const applyMergedAndFlush = async (cloudMap: Map<string, ParsedCloudSyncRecord>) => {
         if (isStaleSession()) return;
+        latestCloudRecordsRef.current = cloudMap;
 
-        if (cloud.defaultMeasurementUnit) {
-          setDefaultMeasurementUnit(cloud.defaultMeasurementUnit);
+        // One-time legacy collection import if this device has not imported yet or unified store is empty
+        if (
+          legacyOverlay === null &&
+          (!syncMetaRef.current.legacyImportedByUid[user.uid] || cloudMap.size === 0)
+        ) {
+          try {
+            legacyOverlay = await fetchLegacyCloudSnapshot(user.uid);
+          } catch (err) {
+            console.warn('Legacy cloud snapshot check skipped:', err);
+            legacyOverlay = new Map();
+          }
+          if (isStaleSession()) return;
         }
 
-        if (cloud.profiles.length > 0) {
-          setProfiles(cloud.profiles);
-          if (
-            cloud.activeProfileId &&
-            cloud.profiles.some((p) => p.id === cloud.activeProfileId)
-          ) {
-            setActiveProfileId(cloud.activeProfileId);
-          } else {
-            setActiveProfileId(cloud.profiles[0].id);
+        const effectiveCloud = new Map<string, ParsedCloudSyncRecord>(cloudMap);
+        const legacyBackfillCandidates: CloudSyncWriteEnvelope[] = [];
+        if (legacyOverlay && legacyOverlay.size > 0) {
+          for (const [recId, legRec] of legacyOverlay.entries()) {
+            if (!cloudMap.has(recId)) {
+              effectiveCloud.set(recId, legRec);
+            }
           }
-        } else {
-          for (const prof of localProfilesRef.current) {
-            if (isStaleSession()) return;
-            try {
-              await upsertProfileToCloud(user.uid, prof);
-            } catch (err) {
-              console.warn('Skipped syncing profile:', err);
+        }
+
+        const { merged, recordsToPush } = mergeCloudAndLocalState(
+          {
+            profiles: localProfilesRef.current,
+            activeProfileId: localActiveProfileIdRef.current,
+            defaultMeasurementUnit: localMeasurementUnitRef.current,
+            history: localHistoryRef.current,
+            pantryMarks: pantryMarksRef.current,
+            shoppingList: localShoppingListRef.current,
+            restockList: localRestockListRef.current,
+            recipeBook: localRecipeBookRef.current,
+            meta: syncMetaRef.current,
+          },
+          effectiveCloud
+        );
+
+        // Apply merged state to local React state & syncMeta
+        syncMetaRef.current = {
+          ...merged.meta,
+          legacyImportedByUid: {
+            ...merged.meta.legacyImportedByUid,
+            [user.uid]: true,
+          },
+        };
+        saveSyncStateMeta(syncMetaRef.current);
+
+        setProfiles(merged.profiles);
+        setActiveProfileId(merged.activeProfileId);
+        setDefaultMeasurementUnit(merged.defaultMeasurementUnit);
+        setHistory(merged.history);
+        setPantryMarks(merged.pantryMarks);
+        setShoppingList(merged.shoppingList);
+        setRestockList(merged.restockList);
+        setRecipeBook(merged.recipeBook);
+
+        // Include any surviving legacy records not yet saved in cloudRecords
+        const pushIds = new Set(recordsToPush.map((r) => r.recordId));
+        if (legacyOverlay && legacyOverlay.size > 0) {
+          for (const [recId, legRec] of legacyOverlay.entries()) {
+            if (!cloudMap.has(recId) && !pushIds.has(recId) && !merged.meta.tombstones[recId]) {
+              legacyBackfillCandidates.push({
+                recordId: legRec.recordId,
+                kind: legRec.kind,
+                clientUpdatedAt: legRec.clientUpdatedAt,
+                deleted: legRec.deleted,
+                payload: legRec.payloadJson,
+              });
+            }
+          }
+        }
+
+        const allPendingPushes = [...recordsToPush, ...legacyBackfillCandidates];
+        const filteredPushes: CloudSyncWriteEnvelope[] = [];
+        for (const env of allPendingPushes) {
+          const token = `${env.clientUpdatedAt}:${env.deleted ? 1 : 0}`;
+          if (inFlightPushTokensRef.current.get(env.recordId) === token) {
+            continue;
+          }
+          inFlightPushTokensRef.current.set(env.recordId, token);
+          filteredPushes.push(env);
+        }
+
+        if (filteredPushes.length > 0) {
+          const { succeededIds, failed } = await flushCloudSyncEnvelopes(
+            user.uid,
+            filteredPushes
+          );
+          for (const env of filteredPushes) {
+            const token = `${env.clientUpdatedAt}:${env.deleted ? 1 : 0}`;
+            if (inFlightPushTokensRef.current.get(env.recordId) === token) {
+              inFlightPushTokensRef.current.delete(env.recordId);
             }
           }
           if (isStaleSession()) return;
-          try {
-            await saveUserActiveProfileId(
-              user.uid,
-              localProfilesRef.current[0]?.id || 'default-profile'
+          clearDirtySyncIds(succeededIds);
+          if (failed.length > 0) {
+            console.error('Failed pushing unified cloud records:', failed[0]?.error);
+            setAuthNotice(
+              'Signed in, but could not sync recent changes yet — kept safely on this device.'
             );
-          } catch (err) {
-            console.warn('Could not save active profile preference:', err);
+          } else {
+            setAuthNotice((prev) =>
+              prev && prev.toLowerCase().includes('could not sync') ? null : prev
+            );
           }
+        } else if (syncMetaRef.current.dirtyIds.length === 0) {
+          setAuthNotice((prev) =>
+            prev && prev.toLowerCase().includes('could not sync') ? null : prev
+          );
         }
-      } catch (err) {
-        console.error('Profile cloud sync error:', err);
-        coreFailure = true;
-      }
-
-      if (isStaleSession()) return;
-
-      // 2. Upload local scans oldest-to-newest without overwriting existing cloud timestamps
-      for (const item of [...localHistoryRef.current].reverse()) {
-        if (isStaleSession()) return;
-        try {
-          await upsertScanToCloud(user.uid, item, { skipIfExists: true });
-        } catch (err) {
-          console.warn('Skipped syncing scan record:', item.barcode, err);
-        }
-      }
-
-      for (const listItem of localShoppingListRef.current) {
-        if (isStaleSession()) return;
-        try {
-          await upsertShoppingListItemToCloud(user.uid, listItem);
-        } catch (err) {
-          console.warn('Skipped syncing shopping list item:', listItem.id, err);
-        }
-      }
-
-      for (const restockItem of localRestockListRef.current) {
-        if (isStaleSession()) return;
-        try {
-          await upsertRestockItemToCloud(user.uid, restockItem);
-        } catch (err) {
-          console.warn('Skipped syncing restock item:', restockItem.id, err);
-        }
-      }
-
-      if (localRecipeBookRef.current.length > 0) {
-        if (isStaleSession()) return;
-        try {
-          await syncMissingRecipesToCloud(user.uid, localRecipeBookRef.current);
-        } catch (err) {
-          console.warn('Recipe book cloud sync warning:', err);
-        }
-      }
-
-      if (isStaleSession()) return;
-
-      // 3. Always attach real-time listeners independently
-      const handleListenerError = (label: string) => (err: unknown) => {
-        if (isStaleSession()) return;
-        console.error(`${label} listener error:`, err);
-        setAuthNotice('Signed in, but could not sync some cloud records right now.');
       };
 
-      const nextUnsubScans = subscribeToCloudScans(
+      const nextUnsubCloud = subscribeToCloudSyncRecords(
         user.uid,
-        (cloudScans) => {
-          if (isStaleSession()) return;
-          const cloudMap = new Map<string, ScanHistoryItem>();
-          for (const scan of cloudScans) {
-            if (deletedScanBarcodesRef.current.has(scan.barcode)) continue;
-            cloudMap.set(scan.barcode, scan);
-          }
-
-          // Clear pending entries once cloud confirms matching record & pantryMark
-          for (const [barcode, pending] of pendingCloudScansRef.current.entries()) {
-            const cloudItem = cloudMap.get(barcode);
-            if (cloudItem && cloudItem.pantryMark === pending.pantryMark && cloudItem.note === pending.note) {
-              pendingCloudScansRef.current.delete(barcode);
-            } else {
-              cloudMap.set(barcode, pending);
-            }
-          }
-
-          // Remove barcodes that cloud confirmed deleted
-          const rawCloudBarcodes = new Set(cloudScans.map((s) => s.barcode));
-          for (const deletedCode of Array.from(deletedScanBarcodesRef.current)) {
-            if (!rawCloudBarcodes.has(deletedCode)) {
-              deletedScanBarcodesRef.current.delete(deletedCode);
-            }
-          }
-
-          const mergedScans = sortHistoryNewestFirst(Array.from(cloudMap.values()));
-          setHistory(mergedScans);
-          setPantryMarks((prev) => {
-            const next = { ...prev };
-            for (const scan of mergedScans) {
-              if (
-                scan.pantryMark === 'safe' ||
-                scan.pantryMark === 'avoid' ||
-                scan.pantryMark === 'details'
-              ) {
-                next[scan.barcode] = {
-                  barcode: scan.barcode,
-                  productName: scan.productName,
-                  brand: scan.brand,
-                  status: scan.pantryMark,
-                  note: scan.note || '',
-                  updatedAt: scan.scannedAt,
-                };
-              }
-            }
-            return next;
-          });
+        (cloudRecords) => {
+          void applyMergedAndFlush(cloudRecords);
         },
-        handleListenerError('Scans')
-      );
-
-      const nextUnsubShopping = subscribeToShoppingList(
-        user.uid,
-        (cloudList) => {
+        (err) => {
           if (isStaleSession()) return;
-          setShoppingList(cloudList);
-        },
-        handleListenerError('ShoppingList')
-      );
-
-      const nextUnsubRecipes = subscribeToRecipeBook(
-        user.uid,
-        (cloudRecipes) => {
-          if (isStaleSession()) return;
-          setRecipeBook(cloudRecipes);
-        },
-        handleListenerError('RecipeBook')
-      );
-
-      const nextUnsubRestock = subscribeToRestockList(
-        user.uid,
-        (cloudRestock) => {
-          if (isStaleSession()) return;
-          setRestockList(cloudRestock);
-        },
-        handleListenerError('RestockList')
+          console.error('Unified cloud sync listener error:', err);
+          setAuthNotice('Signed in, but could not sync cloud records right now.');
+        }
       );
 
       const nextUnsubFamilyLists = subscribeToJoinedFamilyLists(
@@ -1079,31 +1162,20 @@ export default function App() {
           if (isStaleSession()) return;
           setJoinedFamilyLists(cloudFamilyLists);
         },
-        handleListenerError('FamilyLists')
+        (err) => {
+          if (isStaleSession()) return;
+          console.error('FamilyLists listener error:', err);
+        }
       );
 
       if (isStaleSession()) {
-        nextUnsubScans();
-        nextUnsubShopping();
-        nextUnsubRecipes();
-        nextUnsubRestock();
+        nextUnsubCloud();
         nextUnsubFamilyLists();
         return;
       }
 
-      unsubscribeScans = nextUnsubScans;
-      unsubscribeShoppingList = nextUnsubShopping;
-      unsubscribeRecipeBook = nextUnsubRecipes;
-      unsubscribeRestockList = nextUnsubRestock;
+      unsubscribeCloudRecords = nextUnsubCloud;
       unsubscribeJoinedFamilyLists = nextUnsubFamilyLists;
-
-      if (coreFailure) {
-        setAuthNotice('Signed in, but could not sync cloud records right now.');
-      } else {
-        setAuthNotice((prev) =>
-          prev && prev.includes('sync cloud records') ? null : prev
-        );
-      }
     };
 
     const unsubscribeAuth = onAuthStateChanged(auth, async (user) => {
@@ -1111,6 +1183,8 @@ export default function App() {
       if (disposed) return;
 
       setAuthUser(user);
+      inFlightPushTokensRef.current.clear();
+      latestCloudRecordsRef.current = new Map();
       clearCloudListeners();
 
       if (!user) {
@@ -1124,13 +1198,22 @@ export default function App() {
       await runSyncForUser(user, currentSeq);
     });
 
+    const handleOnlineRetry = () => {
+      if (disposed) return;
+      if (auth.currentUser && syncMetaRef.current.dirtyIds.length > 0) {
+        setSyncRetrySeq((n) => n + 1);
+      }
+    };
+    window.addEventListener('online', handleOnlineRetry);
+
     return () => {
       disposed = true;
       authSessionSeq += 1;
+      window.removeEventListener('online', handleOnlineRetry);
       unsubscribeAuth();
       clearCloudListeners();
     };
-  }, [syncRetrySeq]);
+  }, [syncRetrySeq, clearDirtySyncIds]);
 
   const resolvedActiveFamilyListId = useMemo(() => {
     if (!authUser || joinedFamilyLists.length === 0) return null;
@@ -1215,9 +1298,27 @@ export default function App() {
     try {
       await signInWithGoogle();
     } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
       const msg = err instanceof Error ? err.message : 'Sign-in cancelled';
-      if (!msg.toLowerCase().includes('popup-closed')) {
-        setAuthNotice('Could not complete Google sign-in. Please allow popups and try again.');
+      if (
+        code === 'auth/popup-closed-by-user' ||
+        code === 'auth/cancelled-popup-request' ||
+        msg.toLowerCase().includes('popup-closed')
+      ) {
+        return;
+      }
+      console.error('Google sign-in error:', err);
+      if (code === 'auth/popup-blocked') {
+        setAuthNotice('Google sign-in popup was blocked. Please allow popups in your browser and try again.');
+      } else if (code === 'auth/network-request-failed') {
+        setAuthNotice('Could not reach Google sign-in. Check your internet connection and try again.');
+      } else if (code === 'auth/unauthorized-domain') {
+        setAuthNotice('Google sign-in is not yet authorised for this domain. Try opening the app from its main URL.');
+      } else {
+        setAuthNotice('Could not complete Google sign-in right now. Please allow popups and try again.');
       }
     } finally {
       setAuthBusy(false);
@@ -1309,30 +1410,35 @@ export default function App() {
         preserveTimestamp: shouldPreserveTimestamp,
       });
 
-      deletedScanBarcodesRef.current.delete(product.barcode);
-      if (authUser) {
-        pendingCloudScansRef.current.set(product.barcode, entry);
-      }
+      const nowMs = Date.now();
+      const recId = scanRecordId(product.barcode);
+      const clientTs = shouldPreserveTimestamp
+        ? Math.max(nowMs, parseIsoMs(entry.scannedAt))
+        : Math.max(parseIsoMs(entry.scannedAt), nowMs);
+
+      recordSyncMutation({
+        recordId: recId,
+        kind: 'scan',
+        timestampMs: clientTs,
+        deleted: false,
+      });
 
       setHistory((prev) => {
         const deduped = prev.filter((item) => item.barcode !== product.barcode);
         return sortHistoryNewestFirst([entry, ...deduped]);
       });
 
-      if (authUser) {
-        upsertScanToCloud(authUser.uid, entry, {
-          preserveScannedAt: shouldPreserveTimestamp,
-        })
-          .then(() => {
-            const currentPending = pendingCloudScansRef.current.get(product.barcode);
-            if (currentPending === entry) {
-              pendingCloudScansRef.current.delete(product.barcode);
-            }
-          })
-          .catch((err) => console.error('Failed to save scan to cloud:', err));
-      }
+      pushEnvelopesForUser(authUser?.uid, [
+        {
+          recordId: recId,
+          kind: 'scan',
+          clientUpdatedAt: clientTs,
+          deleted: false,
+          payload: encodeScanPayload(entry),
+        },
+      ]);
     },
-    [authUser, buildHistoryEntry]
+    [authUser, buildHistoryEntry, recordSyncMutation, pushEnvelopesForUser]
   );
 
   const handleBarcodeSubmit = useCallback(
@@ -1375,13 +1481,17 @@ export default function App() {
 
   const handleUpdateProduct = useCallback(
     (updatedProduct: ProductData) => {
+      const normalizedProduct: ProductData = {
+        ...updatedProduct,
+        lastModifiedAt: updatedProduct.lastModifiedAt || new Date().toISOString(),
+      };
       setNotFoundBarcode(null);
       setLookupError(null);
       setCurrentProduct((prev) =>
-        prev?.barcode === updatedProduct.barcode || !prev ? updatedProduct : prev
+        prev?.barcode === normalizedProduct.barcode || !prev ? normalizedProduct : prev
       );
-      void cacheSingleProductOffline(updatedProduct);
-      recordScanToHistory(updatedProduct, { preserveTimestamp: true });
+      void cacheSingleProductOffline(normalizedProduct);
+      recordScanToHistory(normalizedProduct, { preserveTimestamp: true });
     },
     [recordScanToHistory]
   );
@@ -1416,8 +1526,24 @@ export default function App() {
   };
 
   const handleDeleteScan = (barcode: string) => {
-    deletedScanBarcodesRef.current.add(barcode);
-    pendingCloudScansRef.current.delete(barcode);
+    const nowMs = Date.now();
+    const sRecId = scanRecordId(barcode);
+    const pRecId = pantryRecordId(barcode);
+    const hadPantry = Boolean(pantryMarksRef.current[barcode]);
+
+    recordSyncMutation({
+      recordId: sRecId,
+      kind: 'scan',
+      timestampMs: nowMs,
+      deleted: true,
+    });
+    recordSyncMutation({
+      recordId: pRecId,
+      kind: 'pantry',
+      timestampMs: nowMs,
+      deleted: true,
+    });
+
     setHistory((prev) => prev.filter((item) => item.barcode !== barcode));
     setPantryMarks((prev) => {
       if (!Object.prototype.hasOwnProperty.call(prev, barcode)) return prev;
@@ -1425,89 +1551,239 @@ export default function App() {
       delete next[barcode];
       return next;
     });
-    if (authUser) {
-      deleteScanFromCloud(authUser.uid, barcode).catch((err) =>
-        console.error('Failed to delete cloud scan:', err)
-      );
+
+    const envelopes: CloudSyncWriteEnvelope[] = [
+      {
+        recordId: sRecId,
+        kind: 'scan',
+        clientUpdatedAt: nowMs,
+        deleted: true,
+        payload: '{}',
+      },
+    ];
+    if (hadPantry || latestCloudRecordsRef.current.has(pRecId)) {
+      envelopes.push({
+        recordId: pRecId,
+        kind: 'pantry',
+        clientUpdatedAt: nowMs,
+        deleted: true,
+        payload: '{}',
+      });
     }
+    pushEnvelopesForUser(authUser?.uid, envelopes);
   };
 
   const handleClearAllScans = () => {
-    pendingCloudScansRef.current.clear();
-    deletedScanBarcodesRef.current.clear();
+    const nowMs = Date.now();
+    const envelopes: CloudSyncWriteEnvelope[] = [];
+    const seenIds = new Set<string>();
+
+    for (const item of localHistoryRef.current) {
+      const sRecId = scanRecordId(item.barcode);
+      if (!seenIds.has(sRecId)) {
+        seenIds.add(sRecId);
+        recordSyncMutation({
+          recordId: sRecId,
+          kind: 'scan',
+          timestampMs: nowMs,
+          deleted: true,
+        });
+        envelopes.push({
+          recordId: sRecId,
+          kind: 'scan',
+          clientUpdatedAt: nowMs,
+          deleted: true,
+          payload: '{}',
+        });
+      }
+      const pRecId = pantryRecordId(item.barcode);
+      if (!seenIds.has(pRecId)) {
+        seenIds.add(pRecId);
+        recordSyncMutation({
+          recordId: pRecId,
+          kind: 'pantry',
+          timestampMs: nowMs,
+          deleted: true,
+        });
+        envelopes.push({
+          recordId: pRecId,
+          kind: 'pantry',
+          clientUpdatedAt: nowMs,
+          deleted: true,
+          payload: '{}',
+        });
+      }
+    }
+
+    for (const barcode of Object.keys(pantryMarksRef.current)) {
+      const pRecId = pantryRecordId(barcode);
+      if (!seenIds.has(pRecId)) {
+        seenIds.add(pRecId);
+        recordSyncMutation({
+          recordId: pRecId,
+          kind: 'pantry',
+          timestampMs: nowMs,
+          deleted: true,
+        });
+        envelopes.push({
+          recordId: pRecId,
+          kind: 'pantry',
+          clientUpdatedAt: nowMs,
+          deleted: true,
+          payload: '{}',
+        });
+      }
+    }
+
     setHistory([]);
     setPantryMarks({});
     setCurrentProduct(null);
     setAlreadyScannedInfo(null);
     setIsResultOpen(false);
-    if (authUser) {
-      clearAllScansFromCloud(authUser.uid).catch((err) =>
-        console.error('Failed to clear cloud scans:', err)
-      );
-    }
+    pushEnvelopesForUser(authUser?.uid, envelopes);
   };
 
   const handleSelectProfile = (id: string) => {
+    const nowMs = Date.now();
     setActiveProfileId(id);
-    if (authUser) {
-      saveUserActiveProfileId(authUser.uid, id).catch((err) =>
-        console.error('Failed to save active profile ID:', err)
-      );
-    }
+    recordSyncMutation({
+      recordId: PREFS_RECORD_ID,
+      kind: 'prefs',
+      timestampMs: nowMs,
+      deleted: false,
+      isPrefs: true,
+    });
+    pushEnvelopesForUser(authUser?.uid, [
+      {
+        recordId: PREFS_RECORD_ID,
+        kind: 'prefs',
+        clientUpdatedAt: nowMs,
+        deleted: false,
+        payload: encodePrefsPayload({
+          activeProfileId: id,
+          defaultMeasurementUnit: localMeasurementUnitRef.current,
+        }),
+      },
+    ]);
   };
 
   const handleUpdateProfile = (updated: UserProfile) => {
-    const previous = profiles.find((p) => p.id === updated.id);
+    const nowMs = Date.now();
+    const recId = profileRecordId(updated.id);
     setProfiles((prev) =>
       prev.map((p) => (p.id === updated.id ? updated : p))
     );
-
-    if (authUser) {
-      if (previous) {
-        const updatedCustomIds = new Set(
-          updated.triggers.filter((t) => t.isCustom).map((t) => t.id)
-        );
-        for (const oldCustom of previous.triggers.filter((t) => t.isCustom)) {
-          if (!updatedCustomIds.has(oldCustom.id)) {
-            deleteCustomTriggerFromCloud(authUser.uid, oldCustom.id).catch((err) =>
-              console.error('Failed to delete custom trigger:', err)
-            );
-          }
-        }
-      }
-      upsertProfileToCloud(authUser.uid, updated).catch((err) =>
-        console.error('Failed to sync profile:', err)
-      );
-    }
+    recordSyncMutation({
+      recordId: recId,
+      kind: 'profile',
+      timestampMs: nowMs,
+      deleted: false,
+      profileIdForTs: updated.id,
+    });
+    pushEnvelopesForUser(authUser?.uid, [
+      {
+        recordId: recId,
+        kind: 'profile',
+        clientUpdatedAt: nowMs,
+        deleted: false,
+        payload: encodeProfilePayload(updated),
+      },
+    ]);
   };
 
   const handleCreateProfile = (newProfile: UserProfile) => {
+    const nowMs = Date.now();
+    const pRecId = profileRecordId(newProfile.id);
     setProfiles((prev) => [...prev, newProfile]);
     setActiveProfileId(newProfile.id);
-    if (authUser) {
-      upsertProfileToCloud(authUser.uid, newProfile)
-        .then(() => saveUserActiveProfileId(authUser.uid, newProfile.id))
-        .catch((err) => console.error('Failed to create cloud profile:', err));
-    }
+    recordSyncMutation({
+      recordId: pRecId,
+      kind: 'profile',
+      timestampMs: nowMs,
+      deleted: false,
+      profileIdForTs: newProfile.id,
+    });
+    recordSyncMutation({
+      recordId: PREFS_RECORD_ID,
+      kind: 'prefs',
+      timestampMs: nowMs,
+      deleted: false,
+      isPrefs: true,
+    });
+    pushEnvelopesForUser(authUser?.uid, [
+      {
+        recordId: pRecId,
+        kind: 'profile',
+        clientUpdatedAt: nowMs,
+        deleted: false,
+        payload: encodeProfilePayload(newProfile),
+      },
+      {
+        recordId: PREFS_RECORD_ID,
+        kind: 'prefs',
+        clientUpdatedAt: nowMs,
+        deleted: false,
+        payload: encodePrefsPayload({
+          activeProfileId: newProfile.id,
+          defaultMeasurementUnit: localMeasurementUnitRef.current,
+        }),
+      },
+    ]);
   };
 
   const handleDeleteProfile = (profileId: string) => {
-    setProfiles((prev) => {
-      if (prev.length <= 1) return prev;
-      const remaining = prev.filter((p) => p.id !== profileId);
-      if (activeProfileId === profileId && remaining[0]) {
-        setActiveProfileId(remaining[0].id);
-        if (authUser) {
-          saveUserActiveProfileId(authUser.uid, remaining[0].id).catch(() => {});
-        }
-      }
-      return remaining;
-    });
-    if (authUser) {
-      deleteProfileFromCloud(authUser.uid, profileId).catch((err) =>
-        console.error('Failed to delete cloud profile:', err)
-      );
+    const currentProfiles = localProfilesRef.current;
+    if (currentProfiles.length <= 1) return;
+    const remaining = currentProfiles.filter((p) => p.id !== profileId);
+    const nextActiveId =
+      localActiveProfileIdRef.current === profileId && remaining[0]
+        ? remaining[0].id
+        : localActiveProfileIdRef.current;
+
+    const nowMs = Date.now();
+    const pRecId = profileRecordId(profileId);
+
+    setProfiles(remaining);
+    if (nextActiveId !== localActiveProfileIdRef.current) {
+      setActiveProfileId(nextActiveId);
+      recordSyncMutation({
+        recordId: PREFS_RECORD_ID,
+        kind: 'prefs',
+        timestampMs: nowMs,
+        deleted: false,
+        isPrefs: true,
+      });
     }
+    recordSyncMutation({
+      recordId: pRecId,
+      kind: 'profile',
+      timestampMs: nowMs,
+      deleted: true,
+      profileIdForTs: profileId,
+    });
+
+    const envelopes: CloudSyncWriteEnvelope[] = [
+      {
+        recordId: pRecId,
+        kind: 'profile',
+        clientUpdatedAt: nowMs,
+        deleted: true,
+        payload: '{}',
+      },
+    ];
+    if (nextActiveId !== localActiveProfileIdRef.current) {
+      envelopes.push({
+        recordId: PREFS_RECORD_ID,
+        kind: 'prefs',
+        clientUpdatedAt: nowMs,
+        deleted: false,
+        payload: encodePrefsPayload({
+          activeProfileId: nextActiveId,
+          defaultMeasurementUnit: localMeasurementUnitRef.current,
+        }),
+      });
+    }
+    pushEnvelopesForUser(authUser?.uid, envelopes);
   };
 
   const handleSavePantryMark = (
@@ -1515,18 +1791,17 @@ export default function App() {
     status: 'safe' | 'avoid' | 'details',
     note: string
   ) => {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     const cleanNote = note.trim();
-    setPantryMarks((prev) => ({
-      ...prev,
-      [product.barcode]: {
-        barcode: product.barcode,
-        productName: product.name,
-        brand: product.brand,
-        status,
-        note: cleanNote,
-        updatedAt: new Date().toISOString(),
-      },
-    }));
+    const newMark: PantryMark = {
+      barcode: product.barcode,
+      productName: product.name,
+      brand: product.brand,
+      status,
+      note: cleanNote,
+      updatedAt: nowIso,
+    };
 
     const existingHistoryItem = localHistoryRef.current.find(
       (h) => h.barcode === product.barcode
@@ -1542,10 +1817,46 @@ export default function App() {
           note: cleanNote,
         });
 
-    deletedScanBarcodesRef.current.delete(product.barcode);
-    if (authUser) {
-      pendingCloudScansRef.current.set(product.barcode, updatedHistoryEntry);
+    const pRecId = pantryRecordId(product.barcode);
+    recordSyncMutation({
+      recordId: pRecId,
+      kind: 'pantry',
+      timestampMs: nowMs,
+      deleted: false,
+    });
+
+    const envelopes: CloudSyncWriteEnvelope[] = [
+      {
+        recordId: pRecId,
+        kind: 'pantry',
+        clientUpdatedAt: nowMs,
+        deleted: false,
+        payload: encodePantryPayload(newMark),
+      },
+    ];
+
+    if (!existingHistoryItem) {
+      const sRecId = scanRecordId(product.barcode);
+      const scanTs = Math.max(parseIsoMs(updatedHistoryEntry.scannedAt), nowMs);
+      recordSyncMutation({
+        recordId: sRecId,
+        kind: 'scan',
+        timestampMs: scanTs,
+        deleted: false,
+      });
+      envelopes.push({
+        recordId: sRecId,
+        kind: 'scan',
+        clientUpdatedAt: scanTs,
+        deleted: false,
+        payload: encodeScanPayload(updatedHistoryEntry),
+      });
     }
+
+    setPantryMarks((prev) => ({
+      ...prev,
+      [product.barcode]: newMark,
+    }));
 
     setHistory((prev) => {
       const exists = prev.some((item) => item.barcode === product.barcode);
@@ -1559,39 +1870,25 @@ export default function App() {
       return sortHistoryNewestFirst([updatedHistoryEntry, ...prev]);
     });
 
-    if (authUser) {
-      updateScanPantryMarkInCloud(
-        authUser.uid,
-        product.barcode,
-        status,
-        cleanNote,
-        updatedHistoryEntry
-      )
-        .then(() => {
-          const currentPending = pendingCloudScansRef.current.get(product.barcode);
-          if (currentPending === updatedHistoryEntry) {
-            pendingCloudScansRef.current.delete(product.barcode);
-          }
-        })
-        .catch((err) => console.error('Failed to update pantry mark in cloud:', err));
-    }
+    pushEnvelopesForUser(authUser?.uid, envelopes);
   };
 
   const handleRemovePantryMark = (barcode: string) => {
+    const nowMs = Date.now();
+    const pRecId = pantryRecordId(barcode);
+
+    recordSyncMutation({
+      recordId: pRecId,
+      kind: 'pantry',
+      timestampMs: nowMs,
+      deleted: true,
+    });
+
     setPantryMarks((prev) => {
       const next = { ...prev };
       delete next[barcode];
       return next;
     });
-
-    const existingHistoryItem = localHistoryRef.current.find((h) => h.barcode === barcode);
-    if (authUser && existingHistoryItem) {
-      pendingCloudScansRef.current.set(barcode, {
-        ...existingHistoryItem,
-        pantryMark: 'none',
-        note: '',
-      });
-    }
 
     setHistory((prev) =>
       prev.map((item) =>
@@ -1599,74 +1896,142 @@ export default function App() {
       )
     );
 
-    if (authUser) {
-      updateScanPantryMarkInCloud(authUser.uid, barcode, 'none', '')
-        .then(() => {
-          pendingCloudScansRef.current.delete(barcode);
-        })
-        .catch((err) => console.error('Failed to clear pantry mark in cloud:', err));
-    }
+    pushEnvelopesForUser(authUser?.uid, [
+      {
+        recordId: pRecId,
+        kind: 'pantry',
+        clientUpdatedAt: nowMs,
+        deleted: true,
+        payload: '{}',
+      },
+    ]);
   };
 
   const handleToggleShoppingListItem = useCallback(
     (draft: Omit<ShoppingListItem, 'createdAt'>) => {
+      const nowMs = Date.now();
       const fullItem = buildInitialShoppingListItem(draft);
+      const recId = shoppingRecordId(fullItem.id);
+      const clientTs = Math.max(
+        parseIsoMs(fullItem.lastCheckedAt),
+        parseIsoMs(fullItem.createdAt),
+        nowMs
+      );
+
+      recordSyncMutation({
+        recordId: recId,
+        kind: 'shopping',
+        timestampMs: clientTs,
+        deleted: false,
+      });
 
       setShoppingList((prev) => {
         const filtered = prev.filter((item) => item.id !== fullItem.id);
         return [fullItem, ...filtered];
       });
 
-      if (authUser) {
-        upsertShoppingListItemToCloud(authUser.uid, fullItem).catch((err) =>
-          console.error('Failed to save shopping list item to cloud:', err)
-        );
-      }
+      pushEnvelopesForUser(authUser?.uid, [
+        {
+          recordId: recId,
+          kind: 'shopping',
+          clientUpdatedAt: clientTs,
+          deleted: false,
+          payload: encodeShoppingPayload(fullItem),
+        },
+      ]);
     },
-    [authUser]
+    [authUser, recordSyncMutation, pushEnvelopesForUser]
   );
 
   const handleRemoveShoppingListItem = useCallback(
     (itemId: string) => {
+      const nowMs = Date.now();
+      const recId = shoppingRecordId(itemId);
+      recordSyncMutation({
+        recordId: recId,
+        kind: 'shopping',
+        timestampMs: nowMs,
+        deleted: true,
+      });
       setShoppingList((prev) => prev.filter((item) => item.id !== itemId));
-      if (authUser) {
-        deleteShoppingListItemFromCloud(authUser.uid, itemId).catch((err) =>
-          console.error('Failed to remove shopping list item from cloud:', err)
-        );
-      }
+      pushEnvelopesForUser(authUser?.uid, [
+        {
+          recordId: recId,
+          kind: 'shopping',
+          clientUpdatedAt: nowMs,
+          deleted: true,
+          payload: '{}',
+        },
+      ]);
     },
-    [authUser]
+    [authUser, recordSyncMutation, pushEnvelopesForUser]
   );
 
   const handleChangeDefaultMeasurementUnit = useCallback(
     (unit: MeasurementUnitDefault) => {
+      const nowMs = Date.now();
       setDefaultMeasurementUnit(unit);
-      if (authUser) {
-        saveUserDefaultMeasurementUnit(authUser.uid, unit, activeProfile.id).catch((err) =>
-          console.error('Failed to save measurement unit default:', err)
-        );
-      }
+      recordSyncMutation({
+        recordId: PREFS_RECORD_ID,
+        kind: 'prefs',
+        timestampMs: nowMs,
+        deleted: false,
+        isPrefs: true,
+      });
+      pushEnvelopesForUser(authUser?.uid, [
+        {
+          recordId: PREFS_RECORD_ID,
+          kind: 'prefs',
+          clientUpdatedAt: nowMs,
+          deleted: false,
+          payload: encodePrefsPayload({
+            activeProfileId: localActiveProfileIdRef.current,
+            defaultMeasurementUnit: unit,
+          }),
+        },
+      ]);
     },
-    [authUser, activeProfile.id]
+    [authUser, recordSyncMutation, pushEnvelopesForUser]
   );
 
   const handleSaveRecipeToBook = useCallback(
     (recipe: SavedRecipe) => {
+      const nowMs = Date.now();
       const normalized: SavedRecipe = {
         ...recipe,
         category: recipe.category || classifyRecipeCategory(recipe),
+        updatedAt: recipe.updatedAt || new Date(nowMs).toISOString(),
       };
+      const recId = recipeRecordId(normalized.id);
+      const clientTs = Math.max(
+        parseIsoMs(normalized.updatedAt),
+        parseIsoMs(normalized.savedAt),
+        nowMs
+      );
+
+      recordSyncMutation({
+        recordId: recId,
+        kind: 'recipe',
+        timestampMs: clientTs,
+        deleted: false,
+      });
+
       setRecipeBook((prev) => {
         const filtered = prev.filter((r) => r.id !== normalized.id);
         return [normalized, ...filtered];
       });
-      if (authUser) {
-        upsertRecipeToCloud(authUser.uid, normalized).catch((err) =>
-          console.error('Failed to save recipe to cloud:', err)
-        );
-      }
+
+      pushEnvelopesForUser(authUser?.uid, [
+        {
+          recordId: recId,
+          kind: 'recipe',
+          clientUpdatedAt: clientTs,
+          deleted: false,
+          payload: encodeRecipePayload(normalized),
+        },
+      ]);
     },
-    [authUser]
+    [authUser, recordSyncMutation, pushEnvelopesForUser]
   );
 
   const handleSaveSharedRecipe = useCallback(
@@ -1693,34 +2058,61 @@ export default function App() {
 
   const handleDeleteRecipeFromBook = useCallback(
     (recipeId: string) => {
+      const nowMs = Date.now();
+      const recId = recipeRecordId(recipeId);
+      recordSyncMutation({
+        recordId: recId,
+        kind: 'recipe',
+        timestampMs: nowMs,
+        deleted: true,
+      });
       setRecipeBook((prev) => prev.filter((r) => r.id !== recipeId));
-      if (authUser) {
-        deleteRecipeFromCloud(authUser.uid, recipeId).catch((err) =>
-          console.error('Failed to delete recipe from cloud:', err)
-        );
-      }
+      pushEnvelopesForUser(authUser?.uid, [
+        {
+          recordId: recId,
+          kind: 'recipe',
+          clientUpdatedAt: nowMs,
+          deleted: true,
+          payload: '{}',
+        },
+      ]);
     },
-    [authUser]
+    [authUser, recordSyncMutation, pushEnvelopesForUser]
   );
 
   const handleUpdateShoppingListSnapshot = useCallback(
     (itemId: string, snapshot: PriceSnapshotSummary) => {
-      let updatedItem: ShoppingListItem | null = null;
+      const target = localShoppingListRef.current.find((item) => item.id === itemId);
+      if (!target) return;
+      const updatedItem = mergePriceSnapshotIntoItem(target, snapshot);
       setShoppingList((prev) =>
-        prev.map((item) => {
-          if (item.id !== itemId) return item;
-          updatedItem = mergePriceSnapshotIntoItem(item, snapshot);
-          return updatedItem;
-        })
+        prev.map((item) => (item.id === itemId ? updatedItem : item))
       );
 
-      if (authUser && updatedItem) {
-        upsertShoppingListItemToCloud(authUser.uid, updatedItem).catch((err) =>
-          console.error('Failed to update shopping list snapshot in cloud:', err)
-        );
-      }
+      const nowMs = Date.now();
+      const recId = shoppingRecordId(itemId);
+      const clientTs = Math.max(
+        parseIsoMs(updatedItem.lastCheckedAt),
+        parseIsoMs(updatedItem.createdAt),
+        nowMs
+      );
+      recordSyncMutation({
+        recordId: recId,
+        kind: 'shopping',
+        timestampMs: clientTs,
+        deleted: false,
+      });
+      pushEnvelopesForUser(authUser?.uid, [
+        {
+          recordId: recId,
+          kind: 'shopping',
+          clientUpdatedAt: clientTs,
+          deleted: false,
+          payload: encodeShoppingPayload(updatedItem),
+        },
+      ]);
     },
-    [authUser]
+    [authUser, recordSyncMutation, pushEnvelopesForUser]
   );
 
   const handleToggleProductLike = useCallback(
@@ -1884,27 +2276,39 @@ export default function App() {
 
   const handleUpdateRestockItem = useCallback(
     (itemId: string, patch: Partial<RestockItem>) => {
-      let updatedItem: RestockItem | null = null;
-      const now = new Date().toISOString();
+      const target = localRestockListRef.current.find((item) => item.id === itemId);
+      if (!target) return;
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const updatedItem: RestockItem = {
+        ...target,
+        ...patch,
+        updatedAt: patch.priceStatus === 'loading' ? target.updatedAt : nowIso,
+      };
       setRestockList((prev) =>
-        prev.map((item) => {
-          if (item.id !== itemId) return item;
-          updatedItem = {
-            ...item,
-            ...patch,
-            updatedAt: patch.priceStatus === 'loading' ? item.updatedAt : now,
-          };
-          return updatedItem;
-        })
+        prev.map((item) => (item.id === itemId ? updatedItem : item))
       );
 
-      if (authUser && updatedItem && patch.priceStatus !== 'loading') {
-        upsertRestockItemToCloud(authUser.uid, updatedItem).catch((err) =>
-          console.error('Failed to update Buy Again item in cloud:', err)
-        );
+      if (patch.priceStatus !== 'loading') {
+        const recId = restockRecordId(itemId);
+        recordSyncMutation({
+          recordId: recId,
+          kind: 'restock',
+          timestampMs: nowMs,
+          deleted: false,
+        });
+        pushEnvelopesForUser(authUser?.uid, [
+          {
+            recordId: recId,
+            kind: 'restock',
+            clientUpdatedAt: nowMs,
+            deleted: false,
+            payload: encodeRestockPayload(updatedItem),
+          },
+        ]);
       }
     },
-    [authUser]
+    [authUser, recordSyncMutation, pushEnvelopesForUser]
   );
 
   const handleAddOrMergeRestockItem = useCallback(
@@ -1923,7 +2327,8 @@ export default function App() {
           (draft.barcode && item.barcode === draft.barcode)
       );
 
-      const now = new Date().toISOString();
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
       const targetItem: RestockItem = existing
         ? buildInitialRestockItem({
             ...existing,
@@ -1954,32 +2359,56 @@ export default function App() {
             updatedAt: now,
           });
 
+      const recId = restockRecordId(targetItem.id);
+      recordSyncMutation({
+        recordId: recId,
+        kind: 'restock',
+        timestampMs: nowMs,
+        deleted: false,
+      });
+
       setRestockList((prev) => {
         const filtered = prev.filter((item) => item.id !== targetItem.id);
         return [targetItem, ...filtered];
       });
 
-      if (authUser) {
-        upsertRestockItemToCloud(authUser.uid, targetItem).catch((err) =>
-          console.error('Failed to save Buy Again item to cloud:', err)
-        );
-      }
+      pushEnvelopesForUser(authUser?.uid, [
+        {
+          recordId: recId,
+          kind: 'restock',
+          clientUpdatedAt: nowMs,
+          deleted: false,
+          payload: encodeRestockPayload(targetItem),
+        },
+      ]);
 
       return targetItem;
     },
-    [authUser]
+    [authUser, recordSyncMutation, pushEnvelopesForUser]
   );
 
   const handleRemoveRestockItem = useCallback(
     (itemId: string) => {
+      const nowMs = Date.now();
+      const recId = restockRecordId(itemId);
+      recordSyncMutation({
+        recordId: recId,
+        kind: 'restock',
+        timestampMs: nowMs,
+        deleted: true,
+      });
       setRestockList((prev) => prev.filter((item) => item.id !== itemId));
-      if (authUser) {
-        deleteRestockItemFromCloud(authUser.uid, itemId).catch((err) =>
-          console.error('Failed to remove Buy Again item from cloud:', err)
-        );
-      }
+      pushEnvelopesForUser(authUser?.uid, [
+        {
+          recordId: recId,
+          kind: 'restock',
+          clientUpdatedAt: nowMs,
+          deleted: true,
+          payload: '{}',
+        },
+      ]);
     },
-    [authUser]
+    [authUser, recordSyncMutation, pushEnvelopesForUser]
   );
 
   const handleClearBoughtRestock = useCallback(() => {
@@ -1988,27 +2417,51 @@ export default function App() {
       .map((item) => item.id);
     if (boughtIds.length === 0) return;
 
+    const nowMs = Date.now();
+    const envelopes: CloudSyncWriteEnvelope[] = boughtIds.map((id) => {
+      const recId = restockRecordId(id);
+      recordSyncMutation({
+        recordId: recId,
+        kind: 'restock',
+        timestampMs: nowMs,
+        deleted: true,
+      });
+      return {
+        recordId: recId,
+        kind: 'restock',
+        clientUpdatedAt: nowMs,
+        deleted: true,
+        payload: '{}',
+      };
+    });
+
     setRestockList((prev) => prev.filter((item) => !item.bought));
-    if (authUser) {
-      for (const id of boughtIds) {
-        deleteRestockItemFromCloud(authUser.uid, id).catch((err) =>
-          console.error('Failed to clear bought Buy Again item:', err)
-        );
-      }
-    }
-  }, [authUser]);
+    pushEnvelopesForUser(authUser?.uid, envelopes);
+  }, [authUser, recordSyncMutation, pushEnvelopesForUser]);
 
   const handleClearAllRestock = useCallback(() => {
     const allIds = localRestockListRef.current.map((item) => item.id);
+    const nowMs = Date.now();
+    const envelopes: CloudSyncWriteEnvelope[] = allIds.map((id) => {
+      const recId = restockRecordId(id);
+      recordSyncMutation({
+        recordId: recId,
+        kind: 'restock',
+        timestampMs: nowMs,
+        deleted: true,
+      });
+      return {
+        recordId: recId,
+        kind: 'restock',
+        clientUpdatedAt: nowMs,
+        deleted: true,
+        payload: '{}',
+      };
+    });
+
     setRestockList([]);
-    if (authUser) {
-      for (const id of allIds) {
-        deleteRestockItemFromCloud(authUser.uid, id).catch((err) =>
-          console.error('Failed to clear Buy Again item:', err)
-        );
-      }
-    }
-  }, [authUser]);
+    pushEnvelopesForUser(authUser?.uid, envelopes);
+  }, [authUser, recordSyncMutation, pushEnvelopesForUser]);
 
   const fetchAndApplyRestockPriceInBackground = useCallback(
     (target: RestockItem) => {
@@ -2675,6 +3128,19 @@ export default function App() {
                         {authBusy ? 'Signing in...' : 'Sign In with Google'}
                       </button>
                     )}
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        setChangelogOpen(true);
+                      }}
+                      className="mt-1 w-full py-2.5 px-3.5 border-t border-[#F1ECE3] flex items-center justify-between text-[11px] font-medium text-[#646E68] hover:bg-[#FAF7F2] focus-visible:outline-none focus-visible:bg-[#FAF7F2] transition-colors text-left"
+                    >
+                      <span>Version</span>
+                      <span className="font-bold tabular-nums text-[#1E2421]">v{APP_VERSION}</span>
+                    </button>
                   </div>
                 )}
               </div>
@@ -3385,6 +3851,10 @@ export default function App() {
           hasZeroScans={history.length === 0}
           onStepChange={handleTourStepChange}
           onClose={handleCloseTour}
+        />
+        <ChangelogModal
+          isOpen={changelogOpen}
+          onClose={() => setChangelogOpen(false)}
         />
       </div>
       <OfflineIndicator />

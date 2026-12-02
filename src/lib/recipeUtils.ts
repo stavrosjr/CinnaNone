@@ -474,24 +474,24 @@ export function encodeSharedRecipeUrlParam(recipe: RecipeSuggestion & {
     tn: (recipe.originalTemperatureNote || '').trim().slice(0, 140),
     nt: (recipe.notes || '').trim().slice(0, 400),
     ing: (recipe.ingredients || []).slice(0, 35).map((i) => ({
-      i: i.item.trim().slice(0, 120),
+      i: i.item.trim().slice(0, 180),
       a: (i.amount || '').trim().slice(0, 60),
       pb: Boolean(i.isPlantBased),
       vs: (i.vegetarianSwap || '').trim().slice(0, 140),
       vg: (i.veganSwap || '').trim().slice(0, 140),
-      oi: (i.originalItem || '').trim().slice(0, 120),
+      oi: (i.originalItem || '').trim().slice(0, 180),
       oa: (i.originalAmount || '').trim().slice(0, 60),
       un: (i.ukEquivalentNote || '').trim().slice(0, 140),
       uc: Boolean(i.isUkConverted),
       sc: (i.section || '').trim().slice(0, 80),
       vr: i.variation === 'meat' || i.variation === 'veg' ? i.variation : 'all',
     })),
-    st: (recipe.steps || []).slice(0, 30).map((s) => s.trim().slice(0, 500)),
+    st: (recipe.steps || []).slice(0, 30).map((s) => s.trim().slice(0, 800)),
     sv: Array.isArray(recipe.stepVariations)
       ? recipe.stepVariations.slice(0, 30).map((v) => (v === 'meat' || v === 'veg' ? v : 'all'))
       : undefined,
     ost: Array.isArray(recipe.originalSteps)
-      ? recipe.originalSteps.slice(0, 30).map((s) => s.trim().slice(0, 500))
+      ? recipe.originalSteps.slice(0, 30).map((s) => s.trim().slice(0, 800))
       : undefined,
   };
   const json = JSON.stringify(compact);
@@ -520,12 +520,12 @@ export function decodeSharedRecipeUrlParam(raw: string): (RecipeSuggestion & {
       .filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === 'object' && typeof (r as Record<string, unknown>).i === 'string')
       .slice(0, 35)
       .map((r) => ({
-        item: String(r.i).trim().slice(0, 120),
+        item: String(r.i).trim().slice(0, 180),
         amount: typeof r.a === 'string' ? r.a.trim().slice(0, 60) : '',
         isPlantBased: Boolean(r.pb),
         vegetarianSwap: typeof r.vs === 'string' ? r.vs.trim().slice(0, 140) : '',
         veganSwap: typeof r.vg === 'string' ? r.vg.trim().slice(0, 140) : '',
-        originalItem: typeof r.oi === 'string' && r.oi.trim() ? r.oi.trim().slice(0, 120) : undefined,
+        originalItem: typeof r.oi === 'string' && r.oi.trim() ? r.oi.trim().slice(0, 180) : undefined,
         originalAmount: typeof r.oa === 'string' && r.oa.trim() ? r.oa.trim().slice(0, 60) : undefined,
         ukEquivalentNote: typeof r.un === 'string' && r.un.trim() ? r.un.trim().slice(0, 140) : undefined,
         isUkConverted: Boolean(r.uc),

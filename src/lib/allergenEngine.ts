@@ -2544,7 +2544,7 @@ export function analyzeProduct(
       }
     }
 
-    for (const tag of product.allergensTags) {
+    for (const tag of product.allergensTags || []) {
       if (trigger.offTags.includes(tag)) {
         const readableTag = tag.replace(/^en:/, '').replace(/-/g, ' ');
         recordMatch(meta, 'direct', readableTag, 'allergen_tag', 'Listed in product allergens.');
@@ -2565,7 +2565,7 @@ export function analyzeProduct(
         recordMatch(meta, 'may_contain', span.term, 'traces', 'Listed under "May contain" warnings.');
       }
 
-      for (const tag of product.tracesTags) {
+      for (const tag of product.tracesTags || []) {
         if (trigger.offTags.includes(tag)) {
           const readableTag = tag.replace(/^en:/, '').replace(/-/g, ' ');
           recordMatch(meta, 'may_contain', readableTag, 'traces', 'Listed in trace warnings.');

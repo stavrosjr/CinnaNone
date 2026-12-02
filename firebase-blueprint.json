@@ -1112,6 +1112,52 @@
         "joinedAt",
         "updatedAt"
       ]
+    },
+    "CloudSyncRecord": {
+      "title": "CloudSyncRecord",
+      "description": "Uniform, size-bounded personal sync envelope storing any synced personal entity (preferences, profile, scan, pantry mark, price watch item, restock item, or saved recipe) with client timestamp and deletion tombstone.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recordId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["prefs", "profile", "scan", "pantry", "shopping", "restock", "recipe"]
+        },
+        "clientUpdatedAt": {
+          "type": "integer"
+        },
+        "deleted": {
+          "type": "boolean"
+        },
+        "payload": {
+          "type": "string",
+          "maxLength": 32000
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "recordId",
+        "kind",
+        "clientUpdatedAt",
+        "deleted",
+        "payload",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1146,6 +1192,10 @@
     "/users/{userId}/joinedFamilyLists/{listId}": {
       "schema": { "$ref": "#/entities/JoinedFamilyList" },
       "description": "Private references to family shopping lists the user joined via invite link."
+    },
+    "/users/{userId}/cloudRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/CloudSyncRecord" },
+      "description": "Unified personal cloud sync envelopes for automatic Google Cloud sync with newest-wins merging and deletion tombstones."
     },
     "/sharedRecipes/{shareId}": {
       "schema": { "$ref": "#/entities/SharedRecipe" },
