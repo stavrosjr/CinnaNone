@@ -2,27 +2,43 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   ArrowLeft,
   Check,
+  ChevronDown,
+  ClipboardPaste,
   Cloud,
   Heart,
   History,
+  ImagePlus,
   ListChecks,
   Minus,
   Package,
   Plus,
   RefreshCw,
+  Repeat,
   ScanLine,
   Search,
-  Sparkles,
+  ShieldAlert,
+  SlidersHorizontal,
   Tag,
   Trash2,
   TrendingDown,
+  Undo2,
   X,
 } from 'lucide-react';
 import { analyzeProduct, formatTriggerDisplayNames } from '../lib/allergenEngine';
 import { fetchApiJson } from '../lib/apiClient';
 import { fetchSupermarketPricesCached } from '../lib/clientPriceCache';
 import { getOfflineProductsByBarcodes, searchOfflineProducts } from '../lib/offlineProductCache';
-import { scrollPageToTop, scrollToElementTop } from '../lib/scrollUtils';
+import { scrollPageToTop, scrollToElementSmooth, scrollToElementTop } from '../lib/scrollUtils';
+import {
+  areLikelySameGroceryItem,
+  fingerprintClipboardText,
+  looksLikeShoppingListPaste,
+  peekClipboardTextIfGranted,
+  readClipboardContent,
+  requestAiMessageParse,
+  type TypoCorrectionSummary,
+} from '../lib/shopMessageParser';
+import { useBackHandler } from '../lib/useBackNavigation';
 import { fetchRestockItemPrices, formatPriceGBP } from '../lib/restockPrices';
 import {
   buildRestockItemId,
@@ -52,7 +68,9 @@ import type {
   UserProfile,
 } from '../types/allergen';
 import { BuyAgainScannerModal } from './BuyAgainScannerModal';
+import { ImportShoppingListModal, type ShopImportMode } from './ImportShoppingListModal';
 import { PriceHistoryCard } from './PriceHistoryCard';
+import { QuickListComposer } from './QuickListComposer';
 import { ShoppingListPanel } from './ShoppingListPanel';
 import {
   extractBestPriceSnapshot,
@@ -134,7 +152,12 @@ interface ShopViewProps {
   onDeleteFamilyItem: (listId: string, itemId: string) => Promise<void>;
   onImportPersonalToFamily: (
     listRef: JoinedFamilyListRef,
-    mode?: 'copy' | 'move'
+    mode?: 'copy' | 'move',
+    selection?: {
+      restockIds?: string[];
+      checklistIds?: string[];
+      existingItemsOverride?: FamilyListItem[];
+    }
   ) => Promise<number>;
   onExportFamilyToPersonal: (
     listRef: JoinedFamilyListRef,
@@ -151,6 +174,8 @@ interface ShopViewProps {
   onUpdateShoppingListSnapshot: (itemId: string, snapshot: PriceSnapshotSummary) => void;
   externalSearchRequest?: { term: string; nonce: number } | null;
   requestedSection?: { section: 'buy_again' | 'shopping_list' | 'watch'; nonce: number } | null;
+  pendingSharedText?: { text: string; nonce: number } | null;
+  onConsumePendingSharedText?: () => void;
   onGoToHistory: () => void;
 }
 
@@ -213,11 +238,166 @@ export const ShopView: React.FC<ShopViewProps> = ({
   onUpdateShoppingListSnapshot,
   externalSearchRequest,
   requestedSection,
+  pendingSharedText,
+  onConsumePendingSharedText,
 }) => {
   const [activeSection, setActiveSection] = useState<'shopping_list' | 'watch'>(() =>
     resolveShopTab(requestedSection?.section)
   );
   const [watchFilter, setWatchFilter] = useState<'all' | 'offers'>('all');
+  const [addMode, setAddMode] = useState<'search' | 'quick_list'>('quick_list');
+  const [quickListText, setQuickListText] = useState('');
+  const [quickListFocusTrigger, setQuickListFocusTrigger] = useState(0);
+  const [isMessageImportOpen, setIsMessageImportOpen] = useState(false);
+  const [messageImportMode, setMessageImportMode] = useState<ShopImportMode>('text');
+  const [messageImportSeed, setMessageImportSeed] = useState('');
+  const [messageImportFiles, setMessageImportFiles] = useState<File[] | undefined>(undefined);
+  const [messageImportAutoParse, setMessageImportAutoParse] = useState(false);
+  const [messageImportFocusTextarea, setMessageImportFocusTextarea] = useState(false);
+  const [quickPasteBanner, setQuickPasteBanner] = useState<
+    | { kind: 'preview'; text: string; lineCount: number; fingerprint: string }
+    | { kind: 'prompt' }
+    | null
+  >(null);
+  const [batchImportNotice, setBatchImportNotice] = useState<{
+    token: number;
+    message: string;
+    addedPreview?: string;
+    typoFixes: TypoCorrectionSummary[];
+    allergenAlerts: Array<{ name: string; triggers: string[] }>;
+    fallbackNote?: string;
+    undoFamilyItems: Array<{ listId: string; itemId: string }>;
+    undoPersonalItems: Array<{
+      itemId: string;
+      existedBefore: boolean;
+      previousQty: number;
+      previousBought: boolean;
+      previousNote: string;
+    }>;
+    restoreText?: string;
+    restoreToQuickList?: boolean;
+  } | null>(null);
+  const [recentlyAddedIds, setRecentlyAddedIds] = useState<Set<string>>(() => new Set());
+  const [isUndoingBatch, setIsUndoingBatch] = useState(false);
+  const lastSharedNonceRef = useRef<number>(0);
+  const dismissedClipFingerprintsRef = useRef<Set<string>>(new Set());
+  const wasBackgroundedRef = useRef(false);
+  const lastPromptDismissedAtRef = useRef(0);
+  const noticeTimerRef = useRef<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const bgRefineTokenRef = useRef(0);
+  const bgRefineAbortRef = useRef<AbortController | null>(null);
+
+  const openMessageImporter = useCallback(
+    (options?: {
+      mode?: ShopImportMode;
+      text?: string;
+      files?: File[];
+      autoParse?: boolean;
+      focusTextarea?: boolean;
+    }) => {
+      setActiveSection('shopping_list');
+      setMessageImportMode(options?.mode || (options?.files?.length ? 'screenshot' : 'text'));
+      setMessageImportSeed(options?.text || '');
+      setMessageImportFiles(options?.files && options.files.length > 0 ? options.files : undefined);
+      setMessageImportAutoParse(Boolean(options?.autoParse));
+      setMessageImportFocusTextarea(Boolean(options?.focusTextarea));
+      setIsMessageImportOpen(true);
+      setQuickPasteBanner(null);
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      bgRefineAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!pendingSharedText || !pendingSharedText.text.trim()) return;
+    if (lastSharedNonceRef.current === pendingSharedText.nonce) return;
+    lastSharedNonceRef.current = pendingSharedText.nonce;
+    dismissedClipFingerprintsRef.current.add(fingerprintClipboardText(pendingSharedText.text));
+    openMessageImporter({
+      mode: 'text',
+      text: pendingSharedText.text,
+      autoParse: true,
+    });
+    onConsumePendingSharedText?.();
+  }, [pendingSharedText, onConsumePendingSharedText, openMessageImporter]);
+
+  // Cross-platform Quick Paste prompt (Android silent peek only if already granted; iOS/ungranted prompt on return from another app)
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    if (activeSection !== 'shopping_list' || isMessageImportOpen) {
+      setQuickPasteBanner(null);
+      return;
+    }
+
+    let cancelled = false;
+    const checkClipboard = async (fromAppReturn: boolean) => {
+      const grantedText = await peekClipboardTextIfGranted();
+      if (cancelled) return;
+
+      if (grantedText && looksLikeShoppingListPaste(grantedText)) {
+        const fp = fingerprintClipboardText(grantedText);
+        if (!dismissedClipFingerprintsRef.current.has(fp)) {
+          const lineCount = grantedText
+            .replace(/\r\n/g, '\n')
+            .split('\n')
+            .map((l) => l.trim())
+            .filter(Boolean).length;
+          setQuickPasteBanner({
+            kind: 'preview',
+            text: grantedText,
+            lineCount,
+            fingerprint: fp,
+          });
+          return;
+        }
+      }
+
+      if (
+        fromAppReturn &&
+        Date.now() - lastPromptDismissedAtRef.current > 90_000 &&
+        Boolean(navigator.clipboard)
+      ) {
+        setQuickPasteBanner((prev) => prev || { kind: 'prompt' });
+      }
+    };
+
+    void checkClipboard(false);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        wasBackgroundedRef.current = true;
+      } else if (document.visibilityState === 'visible') {
+        const returned = wasBackgroundedRef.current;
+        wasBackgroundedRef.current = false;
+        void checkClipboard(returned);
+      }
+    };
+
+    const handleFocus = () => {
+      void checkClipboard(wasBackgroundedRef.current);
+      wasBackgroundedRef.current = false;
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [activeSection, isMessageImportOpen]);
 
   // Unified search & quick-add state
   const [searchQuery, setSearchQuery] = useState('');
@@ -235,6 +415,8 @@ export const ShopView: React.FC<ShopViewProps> = ({
     loadShopSupermarkets()
   );
   const [showQuickPicker, setShowQuickPicker] = useState(false);
+  const [showMobileStaples, setShowMobileStaples] = useState(false);
+  const [showMobileStores, setShowMobileStores] = useState(false);
   const [pickerFilter, setPickerFilter] = useState('');
   const [isRefreshingRestock, setIsRefreshingRestock] = useState(false);
   const [isScannerOpen, setIsScannerOpen] = useState(false);
@@ -252,6 +434,21 @@ export const ShopView: React.FC<ShopViewProps> = ({
   const [detailTab, setDetailTab] = useState<'prices' | 'history'>('prices');
   const [refreshingWatchIds, setRefreshingWatchIds] = useState<Set<string>>(new Set());
   const [isRefreshingWatchAll, setIsRefreshingWatchAll] = useState(false);
+
+  useBackHandler(
+    activeSection === 'watch',
+    () => {
+      setSelectedProduct(null);
+      setShowMobileStaples(false);
+      setShowMobileStores(false);
+      setActiveSection('shopping_list');
+    },
+    15
+  );
+  useBackHandler(Boolean(selectedProduct), () => setSelectedProduct(null), 20);
+  useBackHandler(showMobileStaples, () => setShowMobileStaples(false), 22);
+  useBackHandler(showMobileStores, () => setShowMobileStores(false), 22);
+  useBackHandler(showQuickPicker, () => setShowQuickPicker(false), 30);
 
   const isMountedRef = useRef(true);
   const fetchingRestockIdsRef = useRef<Set<string>>(new Set());
@@ -912,9 +1109,13 @@ export const ShopView: React.FC<ShopViewProps> = ({
       note?: string;
       sourceLabel?: string;
       quantityCount?: number;
-    }) => {
+    }): Promise<
+      | { kind: 'family'; listId: string; itemId: string; item: FamilyListItem }
+      | { kind: 'personal'; itemId: string }
+      | null
+    > => {
       const cleanName = draft.name.trim();
-      if (!cleanName) return;
+      if (!cleanName) return null;
       const cleanNote = (draft.note ?? newItemNote).trim();
       const qty = Math.min(99, Math.max(1, Math.round(draft.quantityCount ?? addQuantity ?? 1)));
 
@@ -934,7 +1135,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
           note: cleanNote.slice(0, 200),
           recipeTitle: (
             draft.sourceLabel ||
-            (draft.brand ? `${draft.brand} · UK Shop` : 'Shopping List')
+            (draft.brand ? `${draft.brand} · Shop` : 'Shopping List')
           ).slice(0, 120),
           checked: false,
           checkedByName: '',
@@ -944,7 +1145,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
           updatedAt: nowIso,
         };
         await onUpsertFamilyItem(activeFamilyList.listId, createdFamily);
-        return;
+        return { kind: 'family', listId: activeFamilyList.listId, itemId, item: createdFamily };
       }
 
       const created = onAddOrMergeRestockItem({
@@ -966,6 +1167,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
         quantityCount: qty,
       });
       void fetchPriceForRestockItem(created);
+      return { kind: 'personal', itemId: created.id };
     },
     [
       activeFamilyList,
@@ -977,6 +1179,399 @@ export const ShopView: React.FC<ShopViewProps> = ({
       onAddOrMergeRestockItem,
       onUpsertFamilyItem,
     ]
+  );
+
+  const scrollDownToShoppingList = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    const isDesktopTwoCol = window.innerWidth >= 768;
+    scrollToElementSmooth(detailPanelRef.current, {
+      extraGapPx: 10,
+      onlyIfBelowRatio: isDesktopTwoCol ? 0.28 : undefined,
+      blurInputs: true,
+    });
+  }, []);
+
+  const flashRecentlyAddedIds = useCallback((ids: string[]) => {
+    if (ids.length === 0) return;
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    setRecentlyAddedIds(new Set(ids));
+    highlightTimerRef.current = window.setTimeout(() => {
+      if (isMountedRef.current) {
+        setRecentlyAddedIds(new Set());
+      }
+      highlightTimerRef.current = null;
+    }, 4800);
+  }, []);
+
+  const importBatchToActiveList = useCallback(
+    async (
+      items: Array<{
+        name: string;
+        quantityCount: number;
+        packSize?: string;
+        note?: string;
+        sourceLabel?: string;
+      }>,
+      meta?: {
+        typoFixes?: TypoCorrectionSummary[];
+        rawText?: string;
+        fallbackNote?: string;
+        restoreToQuickList?: boolean;
+        shouldBackgroundRefine?: boolean;
+        scrollToList?: boolean;
+      }
+    ) => {
+      if (items.length === 0) return;
+
+      // Cancel any prior in-flight background refinement so older batches never race
+      const batchToken = ++bgRefineTokenRef.current;
+      bgRefineAbortRef.current?.abort();
+      bgRefineAbortRef.current = null;
+
+      // Snapshot pre-batch personal items so Undo accurately restores merged quantities
+      const beforeRestockMap = new Map<string, RestockItem>();
+      for (const existing of restockList) {
+        beforeRestockMap.set(existing.id, existing);
+      }
+
+      // Write all items in parallel so multi-item Family (Firestore) adds finish in 1 round-trip
+      const receipts = await Promise.all(
+        items.map((item) =>
+          addItemToActiveShoppingList({
+            name: item.name,
+            quantityCount: item.quantityCount,
+            packSize: item.packSize,
+            note: item.note ?? '',
+            sourceLabel: item.sourceLabel || 'Shared message',
+          })
+        )
+      );
+
+      const undoFamilyItems: Array<{ listId: string; itemId: string }> = [];
+      const seenPersonalIds = new Set<string>();
+      const undoPersonalItems: Array<{
+        itemId: string;
+        existedBefore: boolean;
+        previousQty: number;
+        previousBought: boolean;
+        previousNote: string;
+      }> = [];
+      const addedIdList: string[] = [];
+      const committedPairs: Array<{
+        localName: string;
+        localNote: string;
+        receipt: NonNullable<(typeof receipts)[number]>;
+      }> = [];
+
+      receipts.forEach((receipt, idx) => {
+        if (!receipt) return;
+        const srcItem = items[idx];
+        addedIdList.push(receipt.itemId);
+        committedPairs.push({
+          localName: srcItem.name.trim(),
+          localNote: (srcItem.note ?? '').trim(),
+          receipt,
+        });
+        if (receipt.kind === 'family') {
+          undoFamilyItems.push({ listId: receipt.listId, itemId: receipt.itemId });
+        } else if (!seenPersonalIds.has(receipt.itemId)) {
+          seenPersonalIds.add(receipt.itemId);
+          const prev = beforeRestockMap.get(receipt.itemId);
+          undoPersonalItems.push({
+            itemId: receipt.itemId,
+            existedBefore: Boolean(prev),
+            previousQty: prev?.quantityCount ?? 1,
+            previousBought: prev?.bought ?? false,
+            previousNote: prev?.note ?? '',
+          });
+        }
+      });
+
+      if (meta?.rawText?.trim()) {
+        dismissedClipFingerprintsRef.current.add(fingerprintClipboardText(meta.rawText));
+      }
+      setQuickPasteBanner(null);
+      setSelectedProduct(null);
+      flashRecentlyAddedIds(addedIdList);
+
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+      const targetLabel =
+        isFamilyMode && activeFamilyList
+          ? activeFamilyList.role === 'owner'
+            ? activeFamilyList.title
+            : `My List · ${activeFamilyList.title}`
+          : 'Shopping List';
+
+      const previewNames = items
+        .slice(0, 3)
+        .map((i) => i.name.trim())
+        .filter(Boolean);
+      const addedPreview =
+        items.length === 1
+          ? undefined
+          : `${previewNames.join(', ')}${items.length > 3 ? ` +${items.length - 3} more` : ''}`;
+
+      setBatchImportNotice({
+        token: batchToken,
+        message:
+          items.length === 1
+            ? `Added "${items[0].name.trim()}" to ${targetLabel}`
+            : `Added ${items.length} items to ${targetLabel}`,
+        addedPreview,
+        typoFixes: meta?.typoFixes || [],
+        allergenAlerts: [],
+        fallbackNote: meta?.fallbackNote,
+        undoFamilyItems,
+        undoPersonalItems,
+        restoreText: meta?.rawText,
+        restoreToQuickList: meta?.restoreToQuickList,
+      });
+      noticeTimerRef.current = window.setTimeout(() => {
+        if (isMountedRef.current) setBatchImportNotice(null);
+      }, 12_000);
+
+      if (meta?.scrollToList !== false) {
+        scrollDownToShoppingList();
+      }
+
+      // Silent non-blocking background AI pass for unlisted typos & hidden allergen risks
+      const rawTextForRefine = meta?.rawText?.trim() || '';
+      if (
+        meta?.shouldBackgroundRefine &&
+        rawTextForRefine.length >= 3 &&
+        committedPairs.length > 0 &&
+        committedPairs.length <= 40
+      ) {
+        const controller = new AbortController();
+        bgRefineAbortRef.current = controller;
+        const refineTimeout = window.setTimeout(() => controller.abort(), 10_000);
+
+        void requestAiMessageParse(rawTextForRefine, activeProfile, controller.signal)
+          .then(async (aiItems) => {
+            if (
+              !isMountedRef.current ||
+              controller.signal.aborted ||
+              bgRefineTokenRef.current !== batchToken ||
+              aiItems.length !== committedPairs.length
+            ) {
+              return;
+            }
+
+            const newFixes: TypoCorrectionSummary[] = [];
+            const newAlerts: Array<{ name: string; triggers: string[] }> = [];
+            const familyUpdates: Promise<void>[] = [];
+
+            for (let i = 0; i < committedPairs.length; i++) {
+              const pair = committedPairs[i];
+              const aiItem = aiItems[i];
+              const aiName = aiItem.name.trim();
+              if (!aiName || !areLikelySameGroceryItem(pair.localName, aiName)) continue;
+
+              const nameChanged =
+                aiName.toLowerCase() !== pair.localName.toLowerCase() &&
+                Boolean(aiItem.correctedFrom || aiName.length >= 2);
+              const nextName = nameChanged ? aiName : pair.localName;
+
+              const triggerLabel =
+                aiItem.matchedTriggers.length > 0
+                  ? `Check for ${aiItem.matchedTriggers.join(', ')}`
+                  : '';
+              const hasNewAlert =
+                Boolean(triggerLabel) &&
+                !pair.localNote.toLowerCase().includes(triggerLabel.toLowerCase());
+              const nextNote = hasNewAlert
+                ? [pair.localNote, triggerLabel].filter(Boolean).join(' · ')
+                : pair.localNote;
+
+              if (!nameChanged && !hasNewAlert) continue;
+
+              if (nameChanged) {
+                newFixes.push({ from: pair.localName, to: nextName });
+              }
+              if (hasNewAlert) {
+                newAlerts.push({ name: nextName, triggers: aiItem.matchedTriggers });
+              }
+
+              if (pair.receipt.kind === 'personal') {
+                const patch: Partial<RestockItem> = {};
+                if (nameChanged) patch.name = nextName;
+                if (hasNewAlert) patch.note = nextNote;
+                onUpdateRestockItem(pair.receipt.itemId, patch);
+              } else {
+                const updatedFamily: FamilyListItem = {
+                  ...pair.receipt.item,
+                  name: nextName.slice(0, 200),
+                  note: nextNote.slice(0, 200),
+                  updatedAt: new Date().toISOString(),
+                };
+                familyUpdates.push(onUpsertFamilyItem(pair.receipt.listId, updatedFamily));
+              }
+            }
+
+            if (familyUpdates.length > 0) {
+              await Promise.all(familyUpdates);
+            }
+
+            if (
+              !isMountedRef.current ||
+              bgRefineTokenRef.current !== batchToken ||
+              (newFixes.length === 0 && newAlerts.length === 0)
+            ) {
+              return;
+            }
+
+            setBatchImportNotice((prev) => {
+              if (!prev || prev.token !== batchToken) return prev;
+              const seenFixKeys = new Set(
+                prev.typoFixes.map((f) => `${f.from.toLowerCase()}->${f.to.toLowerCase()}`)
+              );
+              const mergedFixes = [...prev.typoFixes];
+              for (const fix of newFixes) {
+                const key = `${fix.from.toLowerCase()}->${fix.to.toLowerCase()}`;
+                if (!seenFixKeys.has(key)) {
+                  seenFixKeys.add(key);
+                  mergedFixes.push(fix);
+                }
+              }
+              return {
+                ...prev,
+                typoFixes: mergedFixes,
+                allergenAlerts: newAlerts.length > 0 ? newAlerts : prev.allergenAlerts,
+              };
+            });
+          })
+          .catch(() => {
+            // Silent fallback: items are already saved locally
+          })
+          .finally(() => {
+            window.clearTimeout(refineTimeout);
+            if (bgRefineAbortRef.current === controller) {
+              bgRefineAbortRef.current = null;
+            }
+          });
+      }
+    },
+    [
+      activeFamilyList,
+      activeProfile,
+      addItemToActiveShoppingList,
+      flashRecentlyAddedIds,
+      isFamilyMode,
+      onUpdateRestockItem,
+      onUpsertFamilyItem,
+      restockList,
+      scrollDownToShoppingList,
+    ]
+  );
+
+  const handleUndoBatchImport = useCallback(async () => {
+    if (!batchImportNotice || isUndoingBatch) return;
+    setIsUndoingBatch(true);
+    bgRefineTokenRef.current += 1;
+    bgRefineAbortRef.current?.abort();
+    bgRefineAbortRef.current = null;
+    const snapshot = batchImportNotice;
+    try {
+      if (snapshot.undoFamilyItems.length > 0) {
+        await Promise.all(
+          snapshot.undoFamilyItems.map((fam) => onDeleteFamilyItem(fam.listId, fam.itemId))
+        );
+      }
+      for (const personal of snapshot.undoPersonalItems) {
+        if (personal.existedBefore) {
+          onUpdateRestockItem(personal.itemId, {
+            quantityCount: personal.previousQty,
+            bought: personal.previousBought,
+            note: personal.previousNote,
+          });
+        } else {
+          onRemoveRestockItem(personal.itemId);
+        }
+      }
+      setRecentlyAddedIds(new Set());
+      if (snapshot.restoreToQuickList && snapshot.restoreText) {
+        setAddMode('quick_list');
+        setQuickListText(snapshot.restoreText);
+        setQuickListFocusTrigger((n) => n + 1);
+        window.setTimeout(() => scrollToElementSmooth(topHubRef.current), 40);
+      }
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = null;
+      }
+      setBatchImportNotice(null);
+    } finally {
+      if (isMountedRef.current) {
+        setIsUndoingBatch(false);
+      }
+    }
+  }, [
+    batchImportNotice,
+    isUndoingBatch,
+    onDeleteFamilyItem,
+    onRemoveRestockItem,
+    onUpdateRestockItem,
+  ]);
+
+  const handleQuickPasteBannerAction = useCallback(async () => {
+    if (!quickPasteBanner) return;
+    if (quickPasteBanner.kind === 'preview') {
+      dismissedClipFingerprintsRef.current.add(quickPasteBanner.fingerprint);
+      openMessageImporter({
+        mode: 'text',
+        text: quickPasteBanner.text,
+        autoParse: true,
+      });
+      return;
+    }
+
+    const result = await readClipboardContent();
+    if (!isMountedRef.current) return;
+    if (result.kind === 'image') {
+      openMessageImporter({ mode: 'screenshot', files: [result.file], autoParse: true });
+      return;
+    }
+    if (result.kind === 'text') {
+      dismissedClipFingerprintsRef.current.add(fingerprintClipboardText(result.text));
+      openMessageImporter({ mode: 'text', text: result.text, autoParse: true });
+      return;
+    }
+    // Empty or blocked clipboard (e.g. user tapped Cancel on iOS Paste popover) -> focus box for manual Paste
+    openMessageImporter({ mode: 'text', focusTextarea: true });
+  }, [openMessageImporter, quickPasteBanner]);
+
+  const handleSearchInputPaste = useCallback(
+    (e: React.ClipboardEvent<HTMLInputElement>) => {
+      if (activeSection !== 'shopping_list') return;
+      const items = e.clipboardData?.items;
+      if (items) {
+        const pastedImages: File[] = [];
+        for (let i = 0; i < items.length; i++) {
+          if (items[i].type.startsWith('image/')) {
+            const f = items[i].getAsFile();
+            if (f) pastedImages.push(f);
+          }
+        }
+        if (pastedImages.length > 0) {
+          e.preventDefault();
+          openMessageImporter({ mode: 'screenshot', files: pastedImages, autoParse: true });
+          return;
+        }
+      }
+
+      const rawText = e.clipboardData?.getData('text/plain') || '';
+      if (looksLikeShoppingListPaste(rawText)) {
+        e.preventDefault();
+        const clipped = rawText.trim().slice(0, 4000);
+        dismissedClipFingerprintsRef.current.add(fingerprintClipboardText(clipped));
+        openMessageImporter({ mode: 'text', text: clipped, autoParse: true });
+      }
+    },
+    [activeSection, openMessageImporter]
   );
 
   const addFamilyScannedItem = useCallback(
@@ -1068,15 +1663,29 @@ export const ShopView: React.FC<ShopViewProps> = ({
     setShowAddNote(false);
     setAddQuantity(1);
 
+    const toCommit: Array<{
+      name: string;
+      quantityCount: number;
+      note?: string;
+      sourceLabel: string;
+    }> = [];
+
     for (const part of parts) {
       const key = normalizeFrequentShopKey(part);
       if (isFamilyMode && existingKeys.has(key)) continue;
       existingKeys.add(key);
-      await addItemToActiveShoppingList({
+      toCommit.push({
         name: part,
         note: noteForBatch,
         quantityCount: batchQty,
         sourceLabel: 'Shopping List',
+      });
+    }
+
+    if (toCommit.length > 0) {
+      await importBatchToActiveList(toCommit, {
+        scrollToList: true,
+        shouldBackgroundRefine: false,
       });
     }
   };
@@ -1103,7 +1712,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
   const runProductSearch = useCallback(async (term: string) => {
     const clean = term.trim();
     if (clean.length < 2) {
-      setSearchError('Enter at least 2 letters to search UK products, or add it directly below.');
+      setSearchError('Enter at least 2 letters to search products, or add it directly below.');
       return;
     }
 
@@ -1194,6 +1803,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
     if (lastExternalNonceRef.current === externalSearchRequest.nonce) return;
     lastExternalNonceRef.current = externalSearchRequest.nonce;
     setSelectedProduct(null);
+    setAddMode('search');
     setSearchQuery(clean);
     void runProductSearch(clean);
     window.setTimeout(() => {
@@ -1203,8 +1813,10 @@ export const ShopView: React.FC<ShopViewProps> = ({
 
   const handleProductSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (activeSection === 'shopping_list' && searchQuery.includes(',')) {
-      void addTypedCustomItems(searchQuery);
+    if (activeSection === 'shopping_list') {
+      if (searchQuery.trim().length > 0) {
+        void addTypedCustomItems(searchQuery);
+      }
       return;
     }
     void runProductSearch(searchQuery);
@@ -1590,237 +2202,512 @@ export const ShopView: React.FC<ShopViewProps> = ({
           .filter(Boolean).length
       : 0;
 
-  return (
-    <div className="space-y-3.5">
-      {/* Full-Width Top Header & Navigation Tabs */}
-      <div className="bg-white rounded-3xl p-3.5 sm:p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <h2 className="text-lg font-extrabold text-[#1E2421] tracking-tight font-display">
-            Shop
-          </h2>
-
-          {!isSignedIn && (
-            <button
-              type="button"
-              onClick={onSignIn}
-              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#DDD6C9] text-xs font-bold text-[#146C43] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-            >
-              <Cloud className="w-3.5 h-3.5" />
-              Sync
-            </button>
-          )}
-        </div>
-
-        <div
-          role="tablist"
-          aria-label="Shop sections"
-          className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-[#EFEAE1]"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeSection === 'shopping_list'}
-            onClick={() => {
-              setSelectedProduct(null);
-              setActiveSection('shopping_list');
-            }}
-            className={`min-h-[44px] px-3 py-2 rounded-xl text-xs sm:text-sm font-extrabold whitespace-nowrap transition-all inline-flex items-center justify-center gap-2 tabular-nums min-w-0 ${
-              activeSection === 'shopping_list'
-                ? 'bg-white text-[#146C43] shadow-xs'
-                : 'text-[#646E68] hover:text-[#1E2421]'
-            }`}
-          >
-            <ListChecks className="w-4 h-4 shrink-0" />
-            <span className="truncate">
-              Shopping List{unifiedShoppingListCount > 0 ? ` (${unifiedShoppingListCount})` : ''}
+  const shopHeaderRow = (
+    <div className="flex items-center justify-between gap-2">
+      <h2 className="text-base sm:text-lg font-extrabold text-[#1E2421] tracking-tight font-display truncate tabular-nums">
+        {activeSection === 'shopping_list' ? (
+          <>
+            Shopping List
+            {unifiedShoppingListCount > 0 && (
+              <span className="text-[#646E68] font-bold text-xs sm:text-sm ml-1">
+                ({unifiedShoppingListCount})
+              </span>
+            )}
+          </>
+        ) : (
+          <>
+            Price Watch
+            <span className="text-[#646E68] font-bold text-xs sm:text-sm ml-1">
+              ({shoppingList.length})
             </span>
-          </button>
+          </>
+        )}
+      </h2>
+
+      <div className="flex items-center gap-1.5 shrink-0">
+        {!isSignedIn && (
           <button
             type="button"
-            role="tab"
-            aria-selected={activeSection === 'watch'}
+            onClick={onSignIn}
+            title="Sign in to sync your lists"
+            aria-label="Sign in to sync"
+            className="min-h-[34px] min-w-[34px] px-2 sm:px-2.5 py-1 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#DDD6C9] text-xs font-bold text-[#146C43] inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+          >
+            <Cloud className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden sm:inline">Sync</span>
+          </button>
+        )}
+        {activeSection === 'shopping_list' ? (
+          <button
+            type="button"
             onClick={() => {
               setSelectedProduct(null);
+              setShowMobileStaples(false);
+              setShowMobileStores(false);
               setActiveSection('watch');
             }}
-            className={`min-h-[44px] px-3 py-2 rounded-xl text-xs sm:text-sm font-extrabold whitespace-nowrap transition-all inline-flex items-center justify-center gap-2 tabular-nums min-w-0 ${
-              activeSection === 'watch'
-                ? 'bg-white text-[#C85A28] shadow-xs'
-                : 'text-[#646E68] hover:text-[#1E2421]'
-            }`}
+            className="min-h-[34px] px-2.5 py-1 rounded-xl bg-[#C85A28]/10 hover:bg-[#C85A28]/16 border border-[#C85A28]/25 text-[11px] sm:text-xs font-bold text-[#9E3E14] inline-flex items-center gap-1 shrink-0 transition-colors whitespace-nowrap tabular-nums"
           >
-            <Heart
-              className={`w-4 h-4 shrink-0 ${
-                activeSection === 'watch' ? 'fill-[#C85A28]' : ''
-              }`}
-            />
-            <span className="truncate">Price Watch ({shoppingList.length})</span>
+            <Heart className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              Price Watch{shoppingList.length > 0 ? ` (${shoppingList.length})` : ''}
+            </span>
           </button>
-        </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedProduct(null);
+              setShowMobileStaples(false);
+              setShowMobileStores(false);
+              setActiveSection('shopping_list');
+            }}
+            className="min-h-[34px] px-2.5 py-1 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#DDD6C9] text-[11px] sm:text-xs font-bold text-[#1E2421] inline-flex items-center gap-1 shrink-0 transition-colors whitespace-nowrap tabular-nums"
+          >
+            <ArrowLeft className="w-3.5 h-3.5 shrink-0 text-[#146C43]" />
+            <span>
+              Shopping List
+              {unifiedShoppingListCount > 0 ? ` (${unifiedShoppingListCount})` : ''}
+            </span>
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="space-y-2.5">
+      {/* Desktop Full-Width Header Card (also shown on mobile when product detail replaces search hub) */}
+      <div
+        className={`${
+          selectedProduct ? 'block' : 'hidden md:block'
+        } bg-white rounded-2xl sm:rounded-3xl p-2.5 sm:p-3.5 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9]`}
+      >
+        {shopHeaderRow}
       </div>
 
-      {/* Main Two-Column Shop Workspace */}
-      <div className="space-y-3.5 md:grid md:grid-cols-12 md:gap-4 md:items-start md:space-y-0">
-        {/* Left Hub: Single Tab-Aware Search, Rapid Scan & Frequent Staples */}
+      {/* Main Two-Column Shop Workspace (header merged into composer card on mobile) */}
+      <div className="space-y-2.5 md:grid md:grid-cols-12 md:gap-4 md:items-start md:space-y-0">
+        {/* Left Hub: Single Tab-Aware Composer, Search, Rapid Scan & Frequent Staples */}
         <section
           ref={topHubRef}
-          className={`md:col-span-5 bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-3.5 ${
+          className={`md:col-span-5 bg-white rounded-2xl sm:rounded-3xl p-3 sm:p-3.5 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-2 ${
             selectedProduct ? 'hidden md:block' : ''
           }`}
         >
-          <form onSubmit={handleProductSearchSubmit} className="space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#146C43] truncate">
-                {activeSection === 'watch'
-                  ? 'Add to Price Watch'
-                  : `Add to ${activeTargetLabel}`}
-              </span>
-            </div>
+          {/* Mobile merged header row */}
+          <div className="md:hidden pb-1.5 border-b border-[#F1ECE3]">{shopHeaderRow}</div>
 
-            <div className="flex items-center gap-2">
-              <div className="relative flex-1 min-w-0">
-                <Search className="w-4 h-4 text-[#8C948F] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  ref={searchInputRef}
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  maxLength={200}
-                  placeholder={
-                    activeSection === 'watch'
-                      ? 'Search UK products to watch (e.g. Lurpak)'
-                      : 'Search products or type items (e.g. Oat milk, coriander)'
-                  }
-                  aria-label={
-                    activeSection === 'watch'
-                      ? 'Search UK products to add to Price Watch'
-                      : 'Search UK products or type items for your Shopping List'
-                  }
-                  className="w-full min-h-[44px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] focus:bg-white rounded-xl pl-9 pr-3.5 py-2.5 text-sm text-[#1E2421] placeholder:text-[#98A09B] outline-none transition-all"
-                />
-              </div>
-
-              {activeSection === 'shopping_list' && (
-                <button
-                  type="button"
-                  onClick={() => setIsScannerOpen(true)}
-                  aria-label="Scan barcode straight to Shopping List without saving to History"
-                  className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#DDD6C9] text-[#146C43] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-                >
-                  <ScanLine className="w-4 h-4 shrink-0" />
-                  <span>Scan</span>
-                </button>
-              )}
-
+          {/* Slim Mode Switch: Add first (Quick List), Search secondary (Price Watch stays lookup-only) */}
+          {activeSection === 'shopping_list' && (
+            <div
+              role="tablist"
+              aria-label="How to add items"
+              className="grid grid-cols-2 gap-1 p-0.5 rounded-xl bg-[#EFEAE1] border border-[#E4DDD0]"
+            >
               <button
-                type="submit"
-                disabled={isSearchingProducts}
-                className="min-h-[44px] px-4 py-2.5 rounded-xl bg-[#146C43] hover:bg-[#198251] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                type="button"
+                role="tab"
+                aria-selected={addMode === 'quick_list'}
+                onClick={() => setAddMode('quick_list')}
+                className={`min-h-[34px] px-2.5 py-1 rounded-[10px] text-xs font-extrabold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+                  addMode === 'quick_list'
+                    ? 'bg-white text-[#1E2421] shadow-2xs'
+                    : 'text-[#646E68] hover:text-[#1E2421]'
+                }`}
               >
-                {isSearchingProducts
-                  ? 'Searching...'
-                  : typedCommaCount > 1
-                    ? `Add (${typedCommaCount})`
-                    : 'Search'}
+                <Plus className="w-3.5 h-3.5 shrink-0" />
+                <span>Add List</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={addMode === 'search'}
+                onClick={() => {
+                  setAddMode('search');
+                  window.setTimeout(() => searchInputRef.current?.focus(), 60);
+                }}
+                className={`min-h-[34px] px-2.5 py-1 rounded-[10px] text-xs font-extrabold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+                  addMode === 'search'
+                    ? 'bg-white text-[#1E2421] shadow-2xs'
+                    : 'text-[#646E68] hover:text-[#1E2421]'
+                }`}
+              >
+                <Search className="w-3.5 h-3.5 shrink-0" />
+                <span>Search</span>
               </button>
             </div>
+          )}
 
-            {searchQuery.trim().length > 0 && (
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void addTypedCustomItems(searchQuery)}
-                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#E7F2EC] hover:bg-[#146C43] text-[#146C43] hover:text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors tabular-nums"
-                >
-                  <Plus className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate max-w-[260px]">
-                    {activeSection === 'watch'
-                      ? `Watch "${searchQuery.trim()}"`
-                      : typedCommaCount > 1
-                        ? `Add ${typedCommaCount} items${addQuantity > 1 ? ` (×${addQuantity})` : ''} to ${activeTargetLabel}`
-                        : `Add "${searchQuery.trim()}"${addQuantity > 1 ? ` (×${addQuantity})` : ''} to ${activeTargetLabel}`}
-                  </span>
-                </button>
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              {activeSection === 'shopping_list' ? (
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <div
-                    role="group"
-                    aria-label="Quantity to add"
-                    className="inline-flex items-center rounded-xl bg-[#FAF7F2] border border-[#DDD6C9] overflow-hidden"
-                  >
-                    <span className="pl-2.5 pr-1 text-[11px] font-bold text-[#646E68]">
-                      Qty
-                    </span>
-                    <button
-                      type="button"
-                      aria-label="Decrease quantity to add"
-                      disabled={addQuantity <= 1}
-                      onClick={() => setAddQuantity((q) => Math.max(1, q - 1))}
-                      className="min-w-[34px] min-h-[36px] flex items-center justify-center text-[#4B544F] hover:text-[#1E2421] hover:bg-[#EFEAE1] disabled:opacity-35"
-                    >
-                      <Minus className="w-3.5 h-3.5" />
-                    </button>
-                    <span className="min-w-[24px] px-1 text-center text-xs font-extrabold text-[#1E2421] tabular-nums">
-                      {addQuantity}
-                    </span>
-                    <button
-                      type="button"
-                      aria-label="Increase quantity to add"
-                      disabled={addQuantity >= 99}
-                      onClick={() => setAddQuantity((q) => Math.min(99, q + 1))}
-                      className="min-w-[34px] min-h-[36px] flex items-center justify-center text-[#4B544F] hover:text-[#1E2421] hover:bg-[#EFEAE1] disabled:opacity-35"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setShowAddNote((prev) => !prev)}
-                    className="text-[11px] font-bold text-[#646E68] hover:text-[#1E2421] min-h-[36px] px-1"
-                  >
-                    {showAddNote ? 'Hide note' : '+ Note'}
-                  </button>
-                </div>
-              ) : (
-                <span className="text-[11px] text-[#646E68]">
-                  Track UK prices &amp; offer drops
-                </span>
+          {activeSection === 'shopping_list' && addMode === 'quick_list' ? (
+            <QuickListComposer
+              value={quickListText}
+              onChange={setQuickListText}
+              showTargetLabel={Boolean(activeFamilyListId)}
+              targetListLabel={activeTargetLabel}
+              activeProfile={activeProfile}
+              autoFocusTrigger={quickListFocusTrigger}
+              onCommitItems={async (items, meta) => {
+                await importBatchToActiveList(items, {
+                  typoFixes: meta.typoFixes,
+                  rawText: meta.rawText,
+                  fallbackNote: meta.fallbackNote,
+                  restoreToQuickList: true,
+                  shouldBackgroundRefine: meta.shouldBackgroundRefine,
+                  scrollToList: true,
+                });
+              }}
+              onOpenTextImport={() => openMessageImporter({ mode: 'text', focusTextarea: true })}
+              onOpenScreenshotImport={(files) =>
+                openMessageImporter({
+                  mode: 'screenshot',
+                  files,
+                  autoParse: Boolean(files && files.length > 0),
+                })
+              }
+            />
+          ) : (
+            <form onSubmit={handleProductSearchSubmit} className="space-y-1.5">
+              {activeFamilyListId && activeSection === 'shopping_list' && (
+                <p className="text-[11px] font-semibold text-[#646E68] truncate">
+                  Adding to <strong className="text-[#146C43]">{activeTargetLabel}</strong>
+                </p>
               )}
 
+              <div className="flex items-center gap-1.5">
+                <div className="relative flex-1 min-w-0">
+                  <Search className="w-3.5 h-3.5 text-[#8C948F] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    inputMode="search"
+                    value={searchQuery}
+                    onPaste={handleSearchInputPaste}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    maxLength={200}
+                    placeholder={
+                      activeSection === 'watch'
+                        ? 'Search products to watch...'
+                        : 'Type item or product name...'
+                    }
+                    aria-label={
+                      activeSection === 'watch'
+                        ? 'Search products to add to Price Watch'
+                        : 'Add an item or look up a supermarket product'
+                    }
+                    className={`w-full min-h-[44px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] focus:bg-white rounded-xl pl-8 ${
+                      searchQuery ? 'pr-7' : 'pr-3'
+                    } py-2 text-xs sm:text-sm text-[#1E2421] placeholder:text-[#98A09B] outline-none transition-all`}
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      aria-label="Clear item search"
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg text-[#646E68] hover:text-[#1E2421] hover:bg-[#EFEAE1] flex items-center justify-center"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {activeSection === 'shopping_list' ? (
+                  <>
+                    <button
+                      type="submit"
+                      disabled={searchQuery.trim().length === 0}
+                      className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#146C43] hover:bg-[#198251] disabled:opacity-45 text-white text-xs font-extrabold inline-flex items-center gap-1 whitespace-nowrap shrink-0 tabular-nums transition-colors"
+                    >
+                      <Plus className="w-3.5 h-3.5 shrink-0" />
+                      <span>{typedCommaCount > 1 ? `Add (${typedCommaCount})` : 'Add'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSearchingProducts || searchQuery.trim().length < 2}
+                      onClick={() => void runProductSearch(searchQuery)}
+                      aria-label="Search supermarket products"
+                      title="Look up product prices"
+                      className="min-h-[44px] px-3 py-2 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] disabled:opacity-45 border border-[#DDD6C9] text-[#1E2421] text-xs font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      <Search className="w-3.5 h-3.5 shrink-0 text-[#146C43]" />
+                      <span className="hidden sm:inline">
+                        {isSearchingProducts ? 'Searching...' : 'Search'}
+                      </span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={isSearchingProducts}
+                    className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#146C43] hover:bg-[#198251] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    {isSearchingProducts ? 'Searching...' : 'Search'}
+                  </button>
+                )}
+              </div>
+
+              {activeSection === 'watch' && searchQuery.trim().length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void addTypedCustomItems(searchQuery)}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#E7F2EC] hover:bg-[#146C43] text-[#146C43] hover:text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors tabular-nums"
+                  >
+                    <Plus className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate max-w-[260px]">
+                      {`Watch "${searchQuery.trim()}"`}
+                    </span>
+                  </button>
+                </div>
+              )}
+
+              {activeSection === 'shopping_list' ? (
+                (searchQuery.trim().length > 0 || showAddNote || addQuantity > 1) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    <div className="inline-flex items-center gap-2.5">
+                      <div
+                        role="group"
+                        aria-label="Quantity to add"
+                        className="inline-flex items-center rounded-xl bg-[#FAF7F2] border border-[#DDD6C9] overflow-hidden"
+                      >
+                        <span className="pl-2.5 pr-1 text-[11px] font-bold text-[#646E68]">
+                          Qty
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="Decrease quantity to add"
+                          disabled={addQuantity <= 1}
+                          onClick={() => setAddQuantity((q) => Math.max(1, q - 1))}
+                          className="min-w-[32px] min-h-[34px] flex items-center justify-center text-[#4B544F] hover:text-[#1E2421] hover:bg-[#EFEAE1] disabled:opacity-35"
+                        >
+                          <Minus className="w-3.5 h-3.5" />
+                        </button>
+                        <span className="min-w-[22px] px-1 text-center text-xs font-extrabold text-[#1E2421] tabular-nums">
+                          {addQuantity}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="Increase quantity to add"
+                          disabled={addQuantity >= 99}
+                          onClick={() => setAddQuantity((q) => Math.min(99, q + 1))}
+                          className="min-w-[32px] min-h-[34px] flex items-center justify-center text-[#4B544F] hover:text-[#1E2421] hover:bg-[#EFEAE1] disabled:opacity-35"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowAddNote((prev) => !prev)}
+                        className="text-[11px] font-bold text-[#646E68] hover:text-[#1E2421] min-h-[34px] px-1"
+                      >
+                        {showAddNote ? 'Hide note' : '+ Note'}
+                      </button>
+                    </div>
+
+                    {searchQuery.trim().length >= 2 && (
+                      <button
+                        type="button"
+                        disabled={isSearchingProducts}
+                        onClick={() => void runProductSearch(searchQuery)}
+                        className="sm:hidden text-[11px] font-bold text-[#146C43] hover:underline inline-flex items-center gap-1 min-h-[34px] whitespace-nowrap"
+                      >
+                        <Search className="w-3 h-3 shrink-0" />
+                        <span>{isSearchingProducts ? 'Searching...' : 'Lookup prices'}</span>
+                      </button>
+                    )}
+                  </div>
+                )
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-[#646E68]">
+                    Track prices &amp; offer drops
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowQuickPicker(true)}
+                    className="text-[11px] font-bold text-[#146C43] hover:underline inline-flex items-center gap-1"
+                  >
+                    <History className="w-3 h-3" />
+                    <span>Pick from History</span>
+                  </button>
+                </div>
+              )}
+
+              {activeSection === 'shopping_list' && showAddNote && (
+                <input
+                  type="text"
+                  value={newItemNote}
+                  onChange={(e) => setNewItemNote(e.target.value)}
+                  maxLength={200}
+                  placeholder="Optional note (e.g. Unsweetened 1L, Get 2 if on offer)"
+                  aria-label="Optional shopping note"
+                  className="w-full min-h-[40px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] focus:bg-white rounded-xl px-3 py-2 text-xs text-[#1E2421] placeholder:text-[#98A09B] outline-none"
+                />
+              )}
+            </form>
+          )}
+
+          {/* Single compact utility strip (merges mobile Frequent & Stores toggles to avoid stacked rows) */}
+          {activeSection === 'shopping_list' ? (
+            <div className="pt-1.5 border-t border-[#F1ECE3] flex items-center justify-between gap-0.5 text-[11px] font-semibold text-[#4B544F] overflow-x-auto no-scrollbar">
+              {addMode === 'search' && (
+                <button
+                  type="button"
+                  onClick={() => openMessageImporter({ mode: 'text' })}
+                  className="min-h-[34px] px-2 rounded-lg hover:bg-[#FAF7F2] hover:text-[#146C43] inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+                >
+                  <ClipboardPaste className="w-3.5 h-3.5 text-[#146C43] shrink-0" />
+                  <span>Paste</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => openMessageImporter({ mode: 'screenshot' })}
+                className="min-h-[34px] px-2 rounded-lg hover:bg-[#FAF7F2] hover:text-[#146C43] inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+              >
+                <ImagePlus className="w-3.5 h-3.5 text-[#146C43] shrink-0" />
+                <span>Screenshot</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsScannerOpen(true)}
+                className="min-h-[34px] px-2 rounded-lg hover:bg-[#FAF7F2] hover:text-[#146C43] inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+              >
+                <ScanLine className="w-3.5 h-3.5 text-[#146C43] shrink-0" />
+                <span>Scan</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setShowQuickPicker(true)}
-                className="text-[11px] font-bold text-[#146C43] hover:underline inline-flex items-center gap-1"
+                className="min-h-[34px] px-2 rounded-lg hover:bg-[#FAF7F2] hover:text-[#146C43] inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
               >
-                <Sparkles className="w-3 h-3" />
-                {activeSection === 'watch'
-                  ? 'Pick from History'
-                  : 'Pick from History / Watch'}
+                <History className="w-3.5 h-3.5 text-[#146C43] shrink-0" />
+                <span>History</span>
+              </button>
+              {topFrequentItems.length > 0 && (
+                <button
+                  type="button"
+                  aria-expanded={showMobileStaples}
+                  onClick={() => setShowMobileStaples((prev) => !prev)}
+                  className={`md:hidden min-h-[34px] px-2 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors tabular-nums ${
+                    showMobileStaples
+                      ? 'bg-[#E7F2EC] text-[#146C43] font-bold'
+                      : 'hover:bg-[#FAF7F2] hover:text-[#146C43]'
+                  }`}
+                >
+                  <Repeat className="w-3.5 h-3.5 text-[#146C43] shrink-0" />
+                  <span>Frequent</span>
+                </button>
+              )}
+              <button
+                type="button"
+                aria-expanded={showMobileStores}
+                onClick={() => setShowMobileStores((prev) => !prev)}
+                className={`md:hidden min-h-[34px] px-2 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors tabular-nums ${
+                  showMobileStores || selectedSupermarkets.length > 0
+                    ? 'bg-[#E7F2EC] text-[#146C43] font-bold'
+                    : 'hover:bg-[#FAF7F2] hover:text-[#146C43]'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#146C43] shrink-0" />
+                <span>
+                  Stores{selectedSupermarkets.length > 0 ? ` (${selectedSupermarkets.length})` : ''}
+                </span>
               </button>
             </div>
+          ) : (
+            <div className="flex md:hidden flex-wrap items-center gap-1.5 pt-0.5">
+              {topFrequentItems.length > 0 && (
+                <button
+                  type="button"
+                  aria-expanded={showMobileStaples}
+                  onClick={() => setShowMobileStaples((prev) => !prev)}
+                  className={`min-h-[34px] px-2.5 py-1 rounded-xl border text-[11px] font-bold inline-flex items-center gap-1 transition-colors tabular-nums ${
+                    showMobileStaples
+                      ? 'bg-[#E7F2EC] border-[#146C43]/30 text-[#146C43]'
+                      : 'bg-[#FAF7F2] border-[#E4DDD0] text-[#4B544F]'
+                  }`}
+                >
+                  <Repeat className="w-3 h-3" />
+                  <span>Frequently bought ({topFrequentItems.length})</span>
+                  <ChevronDown
+                    className={`w-3 h-3 transition-transform ${showMobileStaples ? 'rotate-180' : ''}`}
+                  />
+                </button>
+              )}
+              <button
+                type="button"
+                aria-expanded={showMobileStores}
+                onClick={() => setShowMobileStores((prev) => !prev)}
+                className={`min-h-[34px] px-2.5 py-1 rounded-xl border text-[11px] font-bold inline-flex items-center gap-1 transition-colors tabular-nums ${
+                  showMobileStores || selectedSupermarkets.length > 0
+                    ? 'bg-[#E7F2EC] border-[#146C43]/30 text-[#146C43]'
+                    : 'bg-[#FAF7F2] border-[#E4DDD0] text-[#4B544F]'
+                }`}
+              >
+                <SlidersHorizontal className="w-3 h-3" />
+                <span>
+                  Stores{selectedSupermarkets.length > 0 ? ` (${selectedSupermarkets.length})` : ''}
+                </span>
+                <ChevronDown
+                  className={`w-3 h-3 transition-transform ${showMobileStores ? 'rotate-180' : ''}`}
+                />
+              </button>
+            </div>
+          )}
 
-            {activeSection === 'shopping_list' && showAddNote && (
-              <input
-                type="text"
-                value={newItemNote}
-                onChange={(e) => setNewItemNote(e.target.value)}
-                maxLength={200}
-                placeholder="Optional note (e.g. Unsweetened 1L, Get 2 if on offer)"
-                aria-label="Optional shopping note"
-                className="w-full min-h-[40px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] focus:bg-white rounded-xl px-3 py-2 text-xs text-[#1E2421] placeholder:text-[#98A09B] outline-none"
-              />
-            )}
-          </form>
+          {/* Quiet Inline Quick Paste Prompt (shown on permitted clipboard list or returning from WhatsApp/another app) */}
+          {activeSection === 'shopping_list' && quickPasteBanner && (
+            <div className="rounded-xl bg-[#FAF7F2] border border-[#DDD6C9] px-2.5 py-1.5 flex items-center justify-between gap-2">
+              <div className="min-w-0 text-[11px] text-[#1E2421]">
+                {quickPasteBanner.kind === 'preview' ? (
+                  <p className="truncate tabular-nums">
+                    <strong className="font-bold">Copied list ready</strong>
+                    <span className="text-[#646E68]">
+                      {' '}
+                      · {quickPasteBanner.lineCount} line
+                      {quickPasteBanner.lineCount === 1 ? '' : 's'}
+                    </span>
+                  </p>
+                ) : (
+                  <p className="truncate font-semibold text-[#1E2421]">
+                    Copied a list from WhatsApp?
+                  </p>
+                )}
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleQuickPasteBannerAction()}
+                  className="min-h-[32px] px-2.5 rounded-lg bg-[#146C43] hover:bg-[#198251] text-white text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                >
+                  <ClipboardPaste className="w-3 h-3 shrink-0" />
+                  <span>Paste</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (quickPasteBanner.kind === 'preview') {
+                      dismissedClipFingerprintsRef.current.add(quickPasteBanner.fingerprint);
+                    } else {
+                      lastPromptDismissedAtRef.current = Date.now();
+                    }
+                    setQuickPasteBanner(null);
+                  }}
+                  aria-label="Dismiss quick paste prompt"
+                  className="min-w-[30px] min-h-[32px] rounded-lg text-[#646E68] hover:text-[#1E2421] hover:bg-[#EFEAE1] flex items-center justify-center shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
 
-          {/* Frequent Staples (Top 5 Added & Ticked Off Items) */}
-          <div className="space-y-1.5">
+          {/* Frequently bought (Top 5 Added & Ticked Off Items) */}
+          <div className={`${showMobileStaples ? 'space-y-1.5' : 'hidden md:block space-y-1.5'}`}>
             <span className="block text-[10px] font-bold uppercase tracking-wider text-[#6E7771]">
-              Frequent Staples (Top 5)
+              Frequently bought (Top 5)
             </span>
             {topFrequentItems.length === 0 ? (
               <p className="text-[11px] text-[#646E68]">
@@ -1869,7 +2756,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
                           imageUrl: freq.imageUrl,
                           directProductUrl: freq.directProductUrl,
                           quantityCount: addQuantity,
-                          sourceLabel: 'Frequent Staple',
+                          sourceLabel: 'Frequently bought',
                         });
                         setAddQuantity(1);
                       }}
@@ -2016,7 +2903,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
                             fromTab: 'search',
                           })
                         }
-                        aria-label={`Compare UK supermarket prices for ${cand.title}`}
+                        aria-label={`Compare supermarket prices for ${cand.title}`}
                         className="flex-1 min-w-0 flex items-center gap-2.5 text-left py-0.5 pl-0.5 rounded-lg hover:bg-[#FAF7F2]/60 transition-colors"
                       >
                         <div className="w-11 h-11 rounded-xl bg-[#FAF7F2] border border-[#EAE4D9] overflow-hidden flex items-center justify-center shrink-0">
@@ -2046,7 +2933,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
                             </div>
                           ) : (
                             <div className="text-[11px] font-bold text-[#146C43]">
-                              Tap to compare UK prices
+                              Tap to compare prices
                             </div>
                           )}
                         </div>
@@ -2163,12 +3050,16 @@ export const ShopView: React.FC<ShopViewProps> = ({
             </div>
           )}
 
-          {/* UK Supermarket Filter */}
-          <div className="pt-3 border-t border-[#F1ECE3] space-y-2">
+          {/* Supermarket Filter */}
+          <div
+            className={`${
+              showMobileStores ? 'pt-2.5 border-t border-[#F1ECE3] space-y-2' : 'hidden md:block pt-2.5 border-t border-[#F1ECE3] space-y-2'
+            }`}
+          >
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#1E2421] tabular-nums">
                 {selectedSupermarkets.length === 0
-                  ? 'Supermarkets · All UK Stores'
+                  ? 'Supermarkets · All Stores'
                   : `Supermarkets (${selectedSupermarkets.length}/${MAIN_UK_SUPERMARKETS.length})`}
               </span>
               {selectedSupermarkets.length > 0 && (
@@ -2177,14 +3068,14 @@ export const ShopView: React.FC<ShopViewProps> = ({
                   onClick={() => setSelectedSupermarkets([])}
                   className="text-[11px] font-bold text-[#146C43] hover:underline whitespace-nowrap"
                 >
-                  Show All UK Stores
+                  Show All Stores
                 </button>
               )}
             </div>
             <div
               className="flex flex-wrap gap-1.5"
               role="group"
-              aria-label="Filter Shop prices by UK supermarket"
+              aria-label="Filter Shop prices by supermarket"
             >
               {MAIN_UK_SUPERMARKETS.map((market) => {
                 const isSelected = selectedSupermarketSet.has(market.slug);
@@ -2194,7 +3085,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
                     type="button"
                     aria-pressed={isSelected}
                     onClick={() => toggleSupermarket(market.slug)}
-                    className={`min-h-[36px] px-2.5 py-1 rounded-xl border text-[11px] font-bold transition-colors whitespace-nowrap inline-flex items-center gap-1 ${
+                    className={`min-h-[34px] px-2.5 py-1 rounded-xl border text-[11px] font-bold transition-colors whitespace-nowrap inline-flex items-center gap-1 ${
                       isSelected
                         ? 'bg-[#146C43] border-[#146C43] text-white'
                         : 'bg-[#FAF7F2] border-[#DDD6C9] text-[#646E68] hover:border-[#146C43]/50 hover:text-[#1E2421]'
@@ -2210,9 +3101,99 @@ export const ShopView: React.FC<ShopViewProps> = ({
         </section>
 
         {/* Right Workspace: Shopping List (Default), Price Watch, or Store Comparison Drill-Down */}
-        <div ref={detailPanelRef} className="md:col-span-7 space-y-3">
+        <div ref={detailPanelRef} className="md:col-span-7 space-y-2">
+          {activeSection === 'shopping_list' && !selectedProduct && batchImportNotice && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-2xl bg-[#E7F2EC] border border-[#146C43]/30 px-3 py-2 text-[11px] text-[#0E4D30] space-y-1 shadow-[0_2px_10px_rgba(20,108,67,0.08)]"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0 flex items-center gap-1.5">
+                  <span className="w-4 h-4 rounded-full bg-[#146C43] text-white inline-flex items-center justify-center shrink-0">
+                    <Check className="w-2.5 h-2.5 stroke-[3]" />
+                  </span>
+                  <span className="font-extrabold truncate">{batchImportNotice.message}</span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {(batchImportNotice.undoFamilyItems.length > 0 ||
+                    batchImportNotice.undoPersonalItems.length > 0) && (
+                    <button
+                      type="button"
+                      disabled={isUndoingBatch}
+                      onClick={() => void handleUndoBatchImport()}
+                      className="min-h-[28px] px-2 rounded-lg bg-white/85 hover:bg-white border border-[#146C43]/25 text-[11px] font-extrabold text-[#146C43] inline-flex items-center gap-1 whitespace-nowrap transition-colors disabled:opacity-50"
+                    >
+                      <Undo2 className="w-3 h-3 shrink-0" />
+                      <span>{isUndoingBatch ? 'Undoing…' : 'Undo'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAddMode('quick_list');
+                      setQuickListFocusTrigger((n) => n + 1);
+                      scrollToElementSmooth(topHubRef.current);
+                    }}
+                    className="md:hidden min-h-[28px] px-2 rounded-lg bg-white/70 hover:bg-white border border-[#146C43]/20 text-[11px] font-bold text-[#0E4D30] inline-flex items-center gap-0.5 whitespace-nowrap transition-colors"
+                  >
+                    <Plus className="w-3 h-3 shrink-0" />
+                    <span>More</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (noticeTimerRef.current !== null) {
+                        window.clearTimeout(noticeTimerRef.current);
+                        noticeTimerRef.current = null;
+                      }
+                      setBatchImportNotice(null);
+                    }}
+                    aria-label="Dismiss confirmation"
+                    className="min-w-[26px] min-h-[28px] flex items-center justify-center text-[#146C43] hover:opacity-70 shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+              {batchImportNotice.addedPreview && batchImportNotice.typoFixes.length === 0 && (
+                <p className="pl-5.5 text-[10px] text-[#146C43]/90 truncate">
+                  {batchImportNotice.addedPreview}
+                </p>
+              )}
+              {batchImportNotice.typoFixes.length > 0 && (
+                <p className="pl-5.5 text-[10px] text-[#146C43] leading-snug">
+                  Fixed:{' '}
+                  {batchImportNotice.typoFixes
+                    .slice(0, 4)
+                    .map((f) => `"${f.from}" → ${f.to}`)
+                    .join(', ')}
+                  {batchImportNotice.typoFixes.length > 4
+                    ? ` +${batchImportNotice.typoFixes.length - 4} more`
+                    : ''}
+                </p>
+              )}
+              {batchImportNotice.allergenAlerts.length > 0 && (
+                <p className="pl-5.5 text-[10px] font-bold text-[#9E3E14] flex items-start gap-1 leading-snug">
+                  <ShieldAlert className="w-3 h-3 shrink-0 mt-0.5 text-[#C85A28]" />
+                  <span>
+                    Check label:{' '}
+                    {batchImportNotice.allergenAlerts
+                      .map((a) => `${a.name} (${a.triggers.join(', ')})`)
+                      .join(', ')}
+                  </span>
+                </p>
+              )}
+              {batchImportNotice.fallbackNote && (
+                <p className="pl-5.5 text-[10px] text-[#4B544F] leading-snug">
+                  {batchImportNotice.fallbackNote}
+                </p>
+              )}
+            </div>
+          )}
+
           {selectedProduct ? (
-            <section className="bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-3">
+            <section className="bg-white rounded-3xl p-3.5 sm:p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <button
                   type="button"
@@ -2479,6 +3460,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
             </section>
           ) : activeSection === 'shopping_list' ? (
             <ShoppingListPanel
+              recentlyAddedIds={recentlyAddedIds}
               checklist={checklist}
               onChangeChecklist={onChangeChecklist}
               restockList={restockList}
@@ -2514,10 +3496,22 @@ export const ShopView: React.FC<ShopViewProps> = ({
               onDeleteFamilyItem={onDeleteFamilyItem}
               onImportPersonalToFamily={onImportPersonalToFamily}
               onExportFamilyToPersonal={onExportFamilyToPersonal}
+              onOpenQuickList={() => {
+                setSelectedProduct(null);
+                setAddMode('quick_list');
+                setQuickListFocusTrigger((n) => n + 1);
+                window.setTimeout(() => {
+                  scrollToElementTop(topHubRef.current);
+                }, 50);
+              }}
+              onOpenMessageImport={(mode = 'text') => {
+                openMessageImporter({ mode });
+              }}
               onSearchItemPrice={(itemName) => {
                 const clean = itemName.trim();
                 if (!clean) return;
                 setSelectedProduct(null);
+                setAddMode('search');
                 setSearchQuery(clean);
                 void runProductSearch(clean);
                 window.setTimeout(() => {
@@ -2528,13 +3522,13 @@ export const ShopView: React.FC<ShopViewProps> = ({
           ) : (
             /* PRICE WATCH VIEW */
             <section className="space-y-3">
-              <div className="rounded-2xl bg-[#E7F2EC]/75 border border-[#146C43]/20 p-3.5 flex items-center justify-between gap-2.5">
+              <div className="rounded-2xl bg-[#E7F2EC]/75 border border-[#146C43]/20 p-3 flex items-center justify-between gap-2.5">
                 <div className="min-w-0">
                   <div className="text-[11px] font-bold uppercase tracking-wider text-[#146C43]">
                     Estimated Cheapest Basket
                   </div>
                   <div className="flex items-baseline gap-2 mt-0.5 flex-wrap">
-                    <span className="text-xl font-extrabold text-[#1E2421] tabular-nums">
+                    <span className="text-lg sm:text-xl font-extrabold text-[#1E2421] tabular-nums">
                       {formatPriceGBP(watchBasketSummary.total)}
                     </span>
                     <span className="text-[11px] font-semibold text-[#646E68] tabular-nums">
@@ -2548,7 +3542,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
                     type="button"
                     onClick={handleRefreshAllWatch}
                     disabled={isRefreshingWatchAll || refreshingWatchIds.size > 0}
-                    className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white hover:bg-[#FAF7F2] disabled:opacity-60 border border-[#146C43]/25 text-xs font-bold text-[#146C43] inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap transition-colors"
+                    className="min-h-[40px] px-3 py-1.5 rounded-xl bg-white hover:bg-[#FAF7F2] disabled:opacity-60 border border-[#146C43]/25 text-xs font-bold text-[#146C43] inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap transition-colors"
                   >
                     <RefreshCw
                       className={`w-3.5 h-3.5 ${
@@ -2603,16 +3597,16 @@ export const ShopView: React.FC<ShopViewProps> = ({
               )}
 
               {shoppingList.length === 0 ? (
-                <div className="rounded-3xl bg-white border border-[#EAE4D9] p-7 text-center space-y-3">
-                  <div className="w-12 h-12 rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] text-[#C85A28] flex items-center justify-center mx-auto">
-                    <Heart className="w-6 h-6" />
+                <div className="rounded-3xl bg-white border border-[#EAE4D9] p-5 text-center space-y-2.5">
+                  <div className="w-10 h-10 rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] text-[#C85A28] flex items-center justify-center mx-auto">
+                    <Heart className="w-5 h-5" />
                   </div>
                   <h3 className="text-sm font-extrabold text-[#1E2421]">
                     Your Price Watch is empty
                   </h3>
                   <p className="text-xs text-[#646E68] max-w-xs mx-auto">
                     Search above or tap the heart icon on any scanned product to watch its cheapest
-                    UK supermarket price and offers here.
+                    supermarket price and offers here.
                   </p>
                   <button
                     type="button"
@@ -2623,7 +3617,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
                   </button>
                 </div>
               ) : visibleWatchList.length === 0 ? (
-                <div className="rounded-3xl bg-white border border-[#EAE4D9] p-7 text-center space-y-3">
+                <div className="rounded-3xl bg-white border border-[#EAE4D9] p-5 text-center space-y-2.5">
                   <p className="text-xs font-semibold text-[#646E68]">
                     None of your tracked items currently have a flagged loyalty or promotional
                     offer.
@@ -2892,10 +3886,10 @@ export const ShopView: React.FC<ShopViewProps> = ({
             }
           }}
         >
-          <div className="w-full max-w-md bg-white rounded-[28px] border border-[#E4DFD5] shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+          <div className="w-full max-w-md bg-white rounded-[28px] border border-[#E4DFD5] shadow-2xl overflow-hidden flex flex-col max-h-[85dvh]">
             <div className="px-4 py-3 border-b border-[#EAE4D9] bg-[#FAF7F2] flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
-                <Sparkles className="w-4 h-4 text-[#146C43] shrink-0" />
+                <History className="w-4 h-4 text-[#146C43] shrink-0" />
                 <h3
                   id="quick-picker-modal-title"
                   className="text-sm font-extrabold text-[#1E2421] truncate"
@@ -2985,6 +3979,31 @@ export const ShopView: React.FC<ShopViewProps> = ({
           </div>
         </div>
       )}
+      <ImportShoppingListModal
+        isOpen={isMessageImportOpen}
+        initialMode={messageImportMode}
+        initialText={messageImportSeed}
+        initialFiles={messageImportFiles}
+        autoParse={messageImportAutoParse}
+        focusTextareaOnOpen={messageImportFocusTextarea}
+        targetListLabel={activeTargetLabel}
+        activeProfile={activeProfile}
+        onImportItems={async (items, meta) => {
+          await importBatchToActiveList(items, {
+            typoFixes: meta?.typoFixes,
+            rawText: meta?.rawText,
+            scrollToList: true,
+          });
+        }}
+        onClose={() => {
+          setIsMessageImportOpen(false);
+          setMessageImportMode('text');
+          setMessageImportSeed('');
+          setMessageImportFiles(undefined);
+          setMessageImportAutoParse(false);
+          setMessageImportFocusTextarea(false);
+        }}
+      />
     </div>
   );
 };

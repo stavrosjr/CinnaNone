@@ -17,6 +17,7 @@ import {
   formatTimerClock,
   TIMER_QUICK_PRESETS,
 } from '../lib/cookingTimers';
+import { useBackHandler } from '../lib/useBackNavigation';
 import type { CookingTimer } from '../types/allergen';
 
 interface CookingTimersPanelProps {
@@ -60,6 +61,15 @@ export const CookingTimersPanel: React.FC<CookingTimersPanelProps> = ({
   const [editingTimerId, setEditingTimerId] = useState<string | null>(null);
   const [editingNameDraft, setEditingNameDraft] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
+
+  useBackHandler(
+    customModalOpen,
+    () => {
+      setCustomModalOpen(false);
+      setFormError(null);
+    },
+    40
+  );
 
   useEffect(() => {
     if (!customModalOpen) return;
@@ -130,27 +140,39 @@ export const CookingTimersPanel: React.FC<CookingTimersPanelProps> = ({
   // Dedicated Timers Tab Redesign (Quick Timers + Active Timers)
   if (isPage) {
     return (
-      <div className="space-y-5">
+      <div className="space-y-3">
         {/* Quick Timers Card */}
         <section
           aria-label="Quick Timers"
-          className="bg-white rounded-3xl p-4 sm:p-5 border border-[#EAE4D9] shadow-[0_4px_20px_rgba(30,36,33,0.05)] space-y-4"
+          className="bg-white rounded-3xl p-3 sm:p-4 border border-[#EAE4D9] shadow-[0_4px_20px_rgba(30,36,33,0.05)] space-y-2.5"
         >
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-[#E7F2EC] text-[#146C43] flex items-center justify-center shrink-0">
-              <Timer className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <h2 className="text-base sm:text-lg font-extrabold text-[#1E2421] font-display leading-tight">
-                Quick Timers
-              </h2>
-              <p className="text-xs text-[#646E68]">
-                Tap a preset to start immediately
-              </p>
-            </div>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-lg font-extrabold text-[#1E2421] tracking-tight font-display truncate tabular-nums">
+              Timers
+              {sortedTimers.length > 0 && (
+                <span className="text-[#646E68] font-bold text-sm ml-1">
+                  ({sortedTimers.length})
+                </span>
+              )}
+            </h2>
+            <button
+              type="button"
+              onClick={() => {
+                setFormError(null);
+                setCustomModalOpen(true);
+              }}
+              className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#E7F2EC] hover:bg-[#D7E9DF] border border-[#146C43]/25 text-xs font-bold text-[#146C43] inline-flex items-center gap-1.5 shrink-0 transition-colors whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5 shrink-0" />
+              <span>Custom</span>
+            </button>
           </div>
 
-          <div className="pt-3.5 border-t border-[#F1ECE3] space-y-3">
+          <p className="text-xs text-[#646E68]">
+            Tap a preset to start immediately
+          </p>
+
+          <div className="pt-2.5 border-t border-[#F1ECE3] space-y-2.5">
             <input
               type="text"
               value={nameInput}
@@ -158,16 +180,16 @@ export const CookingTimersPanel: React.FC<CookingTimersPanelProps> = ({
               maxLength={60}
               placeholder="Label next timer (e.g. Yorkshire puddings)"
               aria-label="Label next timer"
-              className="w-full min-h-[44px] bg-[#FAF7F2]/75 border border-[#DDD6C9] focus:border-[#146C43] focus:bg-white rounded-2xl px-3.5 py-2 text-xs sm:text-sm text-[#1E2421] placeholder:text-[#8C948F] outline-none transition-colors"
+              className="w-full min-h-[40px] bg-[#FAF7F2]/75 border border-[#DDD6C9] focus:border-[#146C43] focus:bg-white rounded-xl px-3 py-2 text-xs sm:text-sm text-[#1E2421] placeholder:text-[#8C948F] outline-none transition-colors"
             />
 
-            <div className="grid grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-3 gap-2">
               {TIMER_QUICK_PRESETS.map((preset) => (
                 <button
                   key={preset.label}
                   type="button"
                   onClick={() => startTimerWithSeconds(preset.seconds)}
-                  className="min-h-[76px] px-2 py-2.5 rounded-2xl bg-[#FAF7F2]/80 hover:bg-[#E7F2EC]/65 border border-[#E4DDD0] hover:border-[#146C43]/40 flex flex-col items-center justify-center gap-0.5 transition-colors active:scale-[0.98]"
+                  className="min-h-[60px] sm:min-h-[68px] px-2 py-2 rounded-2xl bg-[#FAF7F2]/80 hover:bg-[#E7F2EC]/65 border border-[#E4DDD0] hover:border-[#146C43]/40 flex flex-col items-center justify-center gap-0.5 transition-colors active:scale-[0.98]"
                 >
                   <span className="text-base sm:text-lg font-extrabold text-[#1E2421] tabular-nums">
                     {preset.label}
@@ -184,7 +206,7 @@ export const CookingTimersPanel: React.FC<CookingTimersPanelProps> = ({
                   setFormError(null);
                   setCustomModalOpen(true);
                 }}
-                className="min-h-[76px] px-2 py-2.5 rounded-2xl border-2 border-dashed border-[#146C43]/60 bg-[#E7F2EC]/30 hover:bg-[#E7F2EC]/65 flex flex-col items-center justify-center gap-0.5 transition-colors active:scale-[0.98]"
+                className="min-h-[60px] sm:min-h-[68px] px-2 py-2 rounded-2xl border-2 border-dashed border-[#146C43]/60 bg-[#E7F2EC]/30 hover:bg-[#E7F2EC]/65 flex flex-col items-center justify-center gap-0.5 transition-colors active:scale-[0.98]"
               >
                 <span className="text-sm sm:text-base font-extrabold text-[#146C43] whitespace-nowrap">
                   + Custom
@@ -200,8 +222,8 @@ export const CookingTimersPanel: React.FC<CookingTimersPanelProps> = ({
         {/* Active Timers Section */}
         <section aria-label="Active cooking timers" className="space-y-3">
           <div className="flex items-center justify-between gap-2 px-1">
-            <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#4B544F] tabular-nums">
-              ACTIVE TIMERS ({sortedTimers.length})
+            <h3 className="text-xs font-bold text-[#4B544F] tabular-nums">
+              Active Timers ({sortedTimers.length})
             </h3>
             <div className="flex items-center gap-2 shrink-0">
               {finishedCount > 0 ? (
@@ -220,14 +242,14 @@ export const CookingTimersPanel: React.FC<CookingTimersPanelProps> = ({
           </div>
 
           {sortedTimers.length === 0 ? (
-            <div className="bg-white rounded-3xl p-6 border border-[#EAE4D9] text-center space-y-1.5">
+            <div className="bg-white rounded-3xl p-5 border border-[#EAE4D9] text-center space-y-1.5">
               <p className="text-xs font-bold text-[#1E2421]">No active timers yet</p>
               <p className="text-[11px] text-[#646E68]">
                 Tap any preset above, set a custom time, or start one from a recipe instruction.
               </p>
             </div>
           ) : (
-            <div className="space-y-3">
+            <div className="space-y-2.5">
               {sortedTimers.map((timer) => {
                 const remaining = computeEffectiveRemaining(timer, nowMs);
                 const isFinished = timer.status === 'finished' || remaining <= 0;
@@ -253,7 +275,7 @@ export const CookingTimersPanel: React.FC<CookingTimersPanelProps> = ({
                         : 'bg-white border-[#EAE4D9] shadow-[0_4px_18px_rgba(30,36,33,0.04)]'
                     }`}
                   >
-                    <div className="p-4 space-y-3">
+                    <div className="p-3.5 space-y-2">
                       {/* Title + Status Tag */}
                       <div className="flex items-start justify-between gap-2.5">
                         <div className="min-w-0 flex-1">
@@ -541,8 +563,8 @@ export const CookingTimersPanel: React.FC<CookingTimersPanelProps> = ({
       aria-label="Cooking Timers"
       className={`bg-white border border-[#EAE4D9] overflow-hidden ${
         isSidebar
-          ? 'rounded-3xl p-3.5 shadow-[0_4px_20px_rgba(30,36,33,0.04)] space-y-3'
-          : 'rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] space-y-3.5'
+          ? 'rounded-3xl p-3 shadow-[0_4px_20px_rgba(30,36,33,0.04)] space-y-2.5'
+          : 'rounded-3xl p-3.5 shadow-[0_4px_20px_rgba(30,36,33,0.05)] space-y-3'
       }`}
     >
       <div className="flex items-center justify-between gap-2">
@@ -589,7 +611,7 @@ export const CookingTimersPanel: React.FC<CookingTimersPanelProps> = ({
       {/* Add Named Timer Form */}
       <form
         onSubmit={handleSubmit}
-        className="pt-3 border-t border-[#F1ECE3] space-y-2.5"
+        className="pt-2.5 border-t border-[#F1ECE3] space-y-2"
       >
         <input
           type="text"
@@ -625,7 +647,7 @@ export const CookingTimersPanel: React.FC<CookingTimersPanelProps> = ({
         </div>
 
         <div className="flex items-end gap-1.5">
-          <div className="w-20">
+          <div className="w-20 sm:w-20 min-w-[4.75rem]">
             <label
               htmlFor={`timer-mins-${variant}`}
               className="block text-[10px] font-bold text-[#646E68] mb-0.5"
@@ -642,7 +664,7 @@ export const CookingTimersPanel: React.FC<CookingTimersPanelProps> = ({
               className="w-full min-h-[38px] bg-white border border-[#DDD6C9] focus:border-[#146C43] rounded-xl px-2.5 text-xs font-bold text-[#1E2421] tabular-nums outline-none"
             />
           </div>
-          <div className="w-16">
+          <div className="w-20 sm:w-16 min-w-[4.5rem] sm:min-w-0">
             <label
               htmlFor={`timer-secs-${variant}`}
               className="block text-[10px] font-bold text-[#646E68] mb-0.5"

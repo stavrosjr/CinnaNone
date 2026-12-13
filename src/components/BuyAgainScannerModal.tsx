@@ -23,6 +23,7 @@ import { prepareBarcodeImageUrl } from '../lib/imageUtils';
 import { resolveProductByBarcode } from '../lib/productLookup';
 import { formatPriceGBP, getEffectiveQuotePrice, sortRestockQuotes } from '../lib/restockPrices';
 import { buildRestockItemId } from '../lib/storage';
+import { useBackHandler } from '../lib/useBackNavigation';
 import type {
   FamilyListItem,
   ProductData,
@@ -132,6 +133,9 @@ export const BuyAgainScannerModal: React.FC<BuyAgainScannerModalProps> = ({
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraPaused, setCameraPaused] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  useBackHandler(isOpen, () => onCloseRef.current(), 35);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
   const [manualCode, setManualCode] = useState('');
@@ -356,7 +360,7 @@ export const BuyAgainScannerModal: React.FC<BuyAgainScannerModalProps> = ({
             : badgeMeta.label;
         setStatusBanner({
           tone: analysis.verdict === 'avoid' ? 'warn' : 'ok',
-          text: `Added ${product.name} (${verdictSuffix}) · checking UK prices`,
+          text: `Added ${product.name} (${verdictSuffix}) · checking prices`,
         });
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -679,7 +683,7 @@ export const BuyAgainScannerModal: React.FC<BuyAgainScannerModalProps> = ({
 
     setStatusBanner({
       tone: 'ok',
-      text: `Added "${cleanName}" with barcode ${notFoundPrompt.barcode} · checking UK prices`,
+      text: `Added "${cleanName}" with barcode ${notFoundPrompt.barcode} · checking prices`,
     });
     setNotFoundPrompt(null);
     setFallbackName('');
@@ -774,7 +778,7 @@ export const BuyAgainScannerModal: React.FC<BuyAgainScannerModalProps> = ({
                     <span className="font-mono font-bold text-[#1E2421] tabular-nums">
                       {notFoundPrompt.barcode}
                     </span>{' '}
-                    and check UK supermarket prices.
+                    and check supermarket prices.
                   </p>
                 </div>
               </div>
@@ -981,7 +985,7 @@ export const BuyAgainScannerModal: React.FC<BuyAgainScannerModalProps> = ({
             {sessionScans.length === 0 ? (
               <div className="rounded-2xl bg-white border border-[#EAE4D9] p-4 text-center text-xs text-[#646E68]">
                 Scan any product barcode to add it straight to{' '}
-                {targetListLabel || 'your Shopping List'} with an allergen check and live UK prices.
+                {targetListLabel || 'your Shopping List'} with an allergen check and live prices.
               </div>
             ) : (
               <div className="rounded-2xl bg-white border border-[#EAE4D9] divide-y divide-[#F1ECE3] overflow-hidden">

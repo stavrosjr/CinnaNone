@@ -4,11 +4,11 @@ import {
   ArrowRight,
   CheckCircle2,
   ChefHat,
+  Compass,
   History,
   ScanLine,
   ShoppingBag,
   SlidersHorizontal,
-  Sparkles,
   X,
 } from 'lucide-react';
 
@@ -83,12 +83,12 @@ export const APP_TOUR_STEPS: AppTourStep[] = [
     id: 'shop',
     tab: 'shop',
     eyebrow: 'Shop · Shopping List & Price Watch',
-    title: 'Build one shared Shopping List & compare UK supermarket prices',
+    title: 'Build one shared Shopping List & compare supermarket prices',
     description:
-      'Keep your Shopping List and family requests in one place, scan barcodes directly without cluttering History, and switch to Price Watch to track UK offers.',
+      'Keep your Shopping List and family requests in one place, scan barcodes directly without cluttering History, and switch to Price Watch to track offers.',
     highlights: [
       'Unified search, rapid barcode scanner & Family Shared Lists',
-      'Live UK supermarket price comparison & safety badges',
+      'Live supermarket price comparison & safety badges',
       'Heart items into Price Watch to track lowest seen offers',
     ],
     actionLabel: 'Open Shop',
@@ -102,10 +102,10 @@ export const APP_TOUR_STEPS: AppTourStep[] = [
     eyebrow: 'Recipes & Timers',
     title: 'Save allergy-safe recipes, cook side-by-side & run named timers',
     description:
-      'Store favourite meals, scale portions, convert US measures to UK g/ml/°C, cook side-by-side, and run named cooking timers from the Timers tab right next to Recipes.',
+      'Store favourite meals, scale portions, convert US measures to g/ml/°C, cook side-by-side, and run named cooking timers from the Timers tab right next to Recipes.',
     highlights: [
       'Side-by-side ingredients & steps in landscape/tablet',
-      'Automatic UK g/ml/°C conversion & portion scaler',
+      'Automatic g/ml/°C conversion & portion scaler',
       'Named Cooking Timers tab with continuous alarm until stopped',
     ],
     actionLabel: 'Finish & Start Scanning',
@@ -171,12 +171,12 @@ export const AppTourModal: React.FC<AppTourModalProps> = ({
         }
       }}
     >
-      <div className="w-full max-w-md sm:max-w-2xl bg-white rounded-[28px] border border-[#E4DFD5] shadow-2xl max-h-[90vh] overflow-y-auto flex flex-col">
+      <div className="w-full max-w-md sm:max-w-2xl bg-white rounded-[28px] border border-[#E4DFD5] shadow-2xl max-h-[90dvh] overflow-y-auto flex flex-col">
         {/* Top Tour Header */}
         <div className="px-4 py-3 border-b border-[#EAE4D9] bg-[#FAF7F2] flex items-center justify-between gap-2 sticky top-0 z-10">
           <div className="flex items-center gap-2 min-w-0">
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#E7F2EC] text-[#146C43] text-[11px] font-extrabold whitespace-nowrap">
-              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <Compass className="w-3.5 h-3.5 shrink-0" />
               <span>{hasZeroScans ? 'Welcome to CinnaNone' : 'Quick Tour'}</span>
             </span>
             <span className="text-[11px] font-bold text-[#646E68] tabular-nums whitespace-nowrap">

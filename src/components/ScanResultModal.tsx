@@ -53,7 +53,7 @@ import {
   subscribeOffCredentials,
   type OffCredentials,
 } from '../lib/offAuth';
-import { isCopycatFeasible, isCopycatRecipe } from '../lib/recipeUtils';
+import { formatCopycatTitle, isCopycatFeasible, isCopycatRecipe } from '../lib/recipeUtils';
 import type {
   AnalysisResult,
   DietaryPreference,
@@ -582,16 +582,18 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
 
   const savedCopycat = useMemo(() => {
     if (!product || recipeBook.length === 0) return null;
-    const cleanTarget = product.name
-      .replace(/^copycat\s+of\s+/i, '')
-      .trim()
-      .toLowerCase();
-    const expectedTitle = `copycat of ${cleanTarget}`;
+    const expectedTitle = formatCopycatTitle(product.name).toLowerCase();
+    const cleanTarget = expectedTitle.replace(/\s*\(copycat\)\s*$/i, '').trim();
+    const legacyTitle = `copycat of ${cleanTarget}`;
     return (
       recipeBook.find((r) => {
         if (!isCopycatRecipe(r)) return false;
         const rTitle = r.title.trim().toLowerCase();
-        return rTitle === expectedTitle || (cleanTarget.length >= 3 && rTitle.includes(cleanTarget));
+        return (
+          rTitle === expectedTitle ||
+          rTitle === legacyTitle ||
+          (cleanTarget.length >= 3 && rTitle.includes(cleanTarget))
+        );
       }) || null
     );
   }, [product, recipeBook]);
@@ -728,14 +730,13 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
       }
 
       const now = new Date().toISOString();
-      const cleanName = product.name.replace(/^copycat\s+of\s+/i, '').trim() || product.name;
       const savedRecipe: SavedRecipe = {
         ...data.recipe,
         id: data.recipe.id || `copycat_${Date.now()}`,
-        title: data.recipe.title || `Copycat of ${cleanName}`.slice(0, 120),
+        title: formatCopycatTitle(data.recipe.title || product.name),
         category: 'Copycat Recipes',
         source: 'copycat',
-        bookStatus: 'favourite',
+        bookStatus: 'saved',
         matchedUserIngredients: [],
         notes: data.recipe.notes || '',
         savedAt: now,
@@ -1218,7 +1219,7 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md sm:max-w-2xl lg:max-w-3xl bg-[#FAF7F2] rounded-t-[32px] sm:rounded-[32px] max-h-[90vh] flex flex-col overflow-hidden shadow-2xl border border-[#E4DFD5]"
+        className="w-full sm:max-w-2xl lg:max-w-3xl bg-[#FAF7F2] rounded-t-[32px] sm:rounded-[32px] max-h-[90dvh] flex flex-col overflow-hidden shadow-2xl border border-[#E4DFD5]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Top Bar */}
@@ -2005,10 +2006,10 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
 
               <ResultBanner analysis={analysis} />
 
-              <div className="sm:grid sm:grid-cols-12 sm:gap-3.5 sm:items-start space-y-3.5 sm:space-y-0">
-                <div className="sm:col-span-6 space-y-3.5">
+              <div className="sm:grid sm:grid-cols-12 sm:gap-3 sm:items-start space-y-3 sm:space-y-0">
+                <div className="sm:col-span-6 space-y-3">
                   {/* Product Details Card */}
-                  <div className="bg-white rounded-2xl p-4 border border-[#EAE4D9] space-y-2.5">
+                  <div className="bg-white rounded-2xl p-3.5 border border-[#EAE4D9] space-y-2.5">
                 <div className="flex items-start gap-3">
                   <div className="w-14 h-14 rounded-xl bg-[#FAF7F2] border border-[#EAE4D9] overflow-hidden flex items-center justify-center shrink-0">
                     {product.imageUrl ? (
@@ -2294,7 +2295,7 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
 
               {/* Matched Trigger Notes */}
               {analysis.matches.length > 0 && (
-                <div className="bg-white rounded-2xl p-4 border border-[#EAE4D9] space-y-2">
+                <div className="bg-white rounded-2xl p-3.5 border border-[#EAE4D9] space-y-2">
                   <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#1E2421]">
                     Matches ({analysis.matches.length})
                   </h3>
@@ -2414,11 +2415,11 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
               </div>
                 </div>
 
-                <div className="sm:col-span-6 space-y-3.5">
+                <div className="sm:col-span-6 space-y-3">
               {/* Highlighted Ingredients + Recipe Update Drawer */}
               <div
                 ref={ingredientsCardRef}
-                className="bg-white rounded-2xl p-4 border border-[#EAE4D9] space-y-2.5"
+                className="bg-white rounded-2xl p-3.5 border border-[#EAE4D9] space-y-2"
               >
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#1E2421]">
@@ -2781,11 +2782,11 @@ export const ScanResultModal: React.FC<ScanResultModalProps> = ({
         </div>
 
         {/* Sticky Modal Footer */}
-        <div className="p-4 bg-white border-t border-[#EAE4D9] flex items-center gap-2.5">
+        <div className="p-3 sm:p-3.5 bg-white border-t border-[#EAE4D9] flex items-center gap-2">
           <button
             type="button"
             onClick={onScanAnother}
-            className="flex-1 py-3 px-4 rounded-xl bg-[#146C43] hover:bg-[#198251] text-white font-bold text-xs inline-flex items-center justify-center gap-2 shadow-xs transition-colors"
+            className="flex-1 py-2.5 px-4 rounded-xl bg-[#146C43] hover:bg-[#198251] text-white font-bold text-xs inline-flex items-center justify-center gap-2 shadow-xs transition-colors"
           >
             <RefreshCw className="w-4 h-4" />
             Scan Another

@@ -7,7 +7,7 @@ import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
   const pkgPath = path.resolve(__dirname, 'package.json');
-  let appVersion = '1.0.10';
+  let appVersion = '1.0.12';
   try {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as { version?: string };
     if (typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -38,6 +38,15 @@ export default defineConfig(() => {
           display: 'standalone',
           start_url: '/',
           scope: '/',
+          share_target: {
+            action: '/',
+            method: 'GET',
+            params: {
+              title: 'share_title',
+              text: 'share_text',
+              url: 'share_url',
+            },
+          },
           icons: [
             {
               src: '/pwa-192x192.png',

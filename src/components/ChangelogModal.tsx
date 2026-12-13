@@ -34,7 +34,7 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({ isOpen, onClose 
         }
       }}
     >
-      <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-3xl border border-[#E4DFD5] shadow-2xl max-h-[88vh] flex flex-col overflow-hidden">
+      <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-3xl border border-[#E4DFD5] shadow-2xl max-h-[88dvh] flex flex-col overflow-hidden">
         <div className="px-4 sm:px-5 py-3.5 border-b border-[#EAE4D9] bg-[#FAF7F2] flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0">
             <h2

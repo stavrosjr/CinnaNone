@@ -1,4 +1,5 @@
 import { ALLERGEN_PRESETS, classifyProductType, createDefaultProfile } from './allergenEngine';
+import { sanitizeRecipePhotoUrl } from './imageUtils';
 import { normalizeRecipeCategory } from './recipeUtils';
 import type {
   AiDietaryCheckResult,
@@ -25,6 +26,7 @@ const RECIPE_SUPERMARKETS_KEY = 'cinnanone_recipe_supermarkets_v1';
 const RECIPE_BOOK_KEY = 'cinnanone_recipe_book_v1';
 const DEFAULT_MEASUREMENT_UNIT_KEY = 'cinnanone_default_measurement_unit_v1';
 const RECIPE_VIEW_MODE_KEY = 'cinnanone_recipe_view_mode_v1';
+const RECIPE_SORT_ORDER_KEY = 'cinnanone_recipe_sort_order_v1';
 const HISTORY_VIEW_MODE_KEY = 'cinnanone_history_view_mode_v1';
 const SHARED_RECIPE_IDS_KEY = 'cinnanone_shared_recipe_ids_v1';
 const RECIPE_DIETARY_FLAG_KEY = 'cinnanone_recipe_dietary_flag_v1';
@@ -165,7 +167,19 @@ export function loadRecipeBook(): SavedRecipe[] {
           ingredients,
           steps: cleanSteps,
           stepVariations,
-          bookStatus: r.bookStatus === 'try_later' ? 'try_later' : 'favourite',
+          bookStatus:
+            r.bookStatus === 'favourite'
+              ? 'favourite'
+              : r.bookStatus === 'try_later'
+                ? 'try_later'
+                : 'saved',
+          rating:
+            typeof r.rating === 'number' &&
+            Number.isFinite(r.rating) &&
+            Math.round(r.rating) >= 1 &&
+            Math.round(r.rating) <= 5
+              ? Math.round(r.rating)
+              : undefined,
           category: normalizeRecipeCategory(r.category),
           source:
             r.source === 'custom' ||
@@ -175,6 +189,7 @@ export function loadRecipeBook(): SavedRecipe[] {
               ? r.source
               : 'ai',
           sourceUrl: typeof r.sourceUrl === 'string' ? r.sourceUrl : undefined,
+          photoUrl: sanitizeRecipePhotoUrl(r.photoUrl),
           hasNonUkOrigin: Boolean(r.hasNonUkOrigin),
           originalTemperatureNote:
             typeof r.originalTemperatureNote === 'string'
@@ -218,18 +233,57 @@ export function saveDefaultMeasurementUnit(unit: MeasurementUnitDefault): void {
   }
 }
 
-export function loadRecipeViewMode(): 'list' | 'tiles' {
+export type RecipeBookViewMode = 'list' | 'tiles' | 'categories';
+
+export function loadRecipeViewMode(): RecipeBookViewMode {
   try {
     const raw = localStorage.getItem(RECIPE_VIEW_MODE_KEY);
-    return raw === 'tiles' ? 'tiles' : 'list';
+    if (raw === 'tiles' || raw === 'categories') return raw;
+    return 'list';
   } catch {
     return 'list';
   }
 }
 
-export function saveRecipeViewMode(mode: 'list' | 'tiles'): void {
+export function saveRecipeViewMode(mode: RecipeBookViewMode): void {
   try {
     localStorage.setItem(RECIPE_VIEW_MODE_KEY, mode);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export type RecipeBookSortOrder =
+  | 'newest'
+  | 'oldest'
+  | 'highest_rated'
+  | 'title_asc'
+  | 'title_desc'
+  | 'time_asc'
+  | 'time_desc';
+
+const VALID_RECIPE_BOOK_SORTS: ReadonlySet<string> = new Set([
+  'newest',
+  'oldest',
+  'highest_rated',
+  'title_asc',
+  'title_desc',
+  'time_asc',
+  'time_desc',
+]);
+
+export function loadRecipeSortOrder(): RecipeBookSortOrder {
+  try {
+    const raw = localStorage.getItem(RECIPE_SORT_ORDER_KEY);
+    return raw && VALID_RECIPE_BOOK_SORTS.has(raw) ? (raw as RecipeBookSortOrder) : 'newest';
+  } catch {
+    return 'newest';
+  }
+}
+
+export function saveRecipeSortOrder(order: RecipeBookSortOrder): void {
+  try {
+    localStorage.setItem(RECIPE_SORT_ORDER_KEY, order);
   } catch {
     // Ignore storage errors
   }
@@ -893,7 +947,7 @@ export function mergePriceSnapshotIntoItem(
   };
 }
 
-const AI_DIETARY_CHECK_CACHE_KEY = 'cinnanone_ai_dietary_check_cache_v1';
+const AI_DIETARY_CHECK_CACHE_KEY = 'cinnanone_ai_dietary_check_cache_v2';
 
 export function buildAiDietaryCheckCacheKey(
   title: string,

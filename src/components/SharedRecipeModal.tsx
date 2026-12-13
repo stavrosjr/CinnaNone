@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Bookmark,
@@ -13,9 +13,11 @@ import {
   X,
 } from 'lucide-react';
 import { analyzeIngredientText, formatTriggerDisplayNames } from '../lib/allergenEngine';
+import { sanitizeRecipePhotoUrl } from '../lib/imageUtils';
 import { formatScaledIngredient } from '../lib/recipeScale';
 import {
   classifyRecipeCategory,
+  hasMeaningfulRecipeConversion,
   isIngredientAlreadyVegetarian,
   isNaturallyVeganIngredient,
   resolveIngredientTextForVariation,
@@ -59,15 +61,21 @@ export const SharedRecipeModal: React.FC<SharedRecipeModalProps> = ({
   const [servingsOverride, setServingsOverride] = useState<number | null>(null);
   const [unitViewOverride, setUnitViewOverride] = useState<'uk' | 'original' | null>(null);
   const [variation, setVariation] = useState<RecipeVariationOption>('all');
+  const [photoBroken, setPhotoBroken] = useState(false);
+
+  const safePhotoUrl = useMemo(
+    () => sanitizeRecipePhotoUrl(recipe?.photoUrl),
+    [recipe?.photoUrl]
+  );
+  const displayPhotoUrl = !photoBroken ? safePhotoUrl : undefined;
+
+  useEffect(() => {
+    setPhotoBroken(false);
+  }, [recipe?.id, recipe?.photoUrl]);
 
   const baseServings = Math.max(1, recipe?.servings || 2);
   const targetServings = servingsOverride ?? baseServings;
-  const hasUkConversion = Boolean(
-    recipe &&
-      (recipe.hasNonUkOrigin ||
-        recipe.ingredients.some((i) => Boolean(i.isUkConverted)) ||
-        (recipe.originalSteps && recipe.originalSteps.length > 0))
-  );
+  const hasUkConversion = Boolean(recipe && hasMeaningfulRecipeConversion(recipe));
   const unitView = unitViewOverride ?? defaultMeasurementUnit;
   const showOriginal = unitView === 'original' && hasUkConversion;
 
@@ -202,7 +210,7 @@ export const SharedRecipeModal: React.FC<SharedRecipeModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full sm:max-w-2xl lg:max-w-3xl bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl max-h-[92vh] flex flex-col overflow-hidden">
+      <div className="w-full sm:max-w-2xl lg:max-w-3xl bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl max-h-[92dvh] flex flex-col overflow-hidden">
         {/* Modal Header */}
         <div className="px-4 py-3.5 border-b border-[#EAE4D9] flex items-center justify-between gap-2 bg-[#FAF7F2]">
           <div className="min-w-0">
@@ -248,6 +256,18 @@ export const SharedRecipeModal: React.FC<SharedRecipeModalProps> = ({
             </div>
           ) : (
             <>
+              {displayPhotoUrl && (
+                <div className="overflow-hidden rounded-2xl border border-[#EAE4D9] bg-[#FAF7F2]">
+                  <img
+                    src={displayPhotoUrl}
+                    alt={recipe.title}
+                    referrerPolicy="no-referrer"
+                    onError={() => setPhotoBroken(true)}
+                    className="w-full aspect-[16/9] max-h-[220px] sm:max-h-[280px] object-cover block"
+                  />
+                </div>
+              )}
+
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-bold text-[#646E68]">
                   <span className="text-[#146C43]">{classifyRecipeCategory(recipe)}</span>
@@ -351,7 +371,7 @@ export const SharedRecipeModal: React.FC<SharedRecipeModalProps> = ({
                         !showOriginal ? 'bg-[#146C43] text-white' : 'text-[#646E68]'
                       }`}
                     >
-                      UK Converted
+                      UK
                     </button>
                     <button
                       type="button"
@@ -457,19 +477,30 @@ export const SharedRecipeModal: React.FC<SharedRecipeModalProps> = ({
           <div className="px-4 py-3 border-t border-[#EAE4D9] bg-[#FAF7F2] flex items-center gap-2">
             <button
               type="button"
-              onClick={() => onSaveToBook(recipe, 'favourite')}
-              className="flex-1 min-h-[44px] px-3 py-2 rounded-xl bg-[#C85A28] hover:brightness-110 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-all whitespace-nowrap"
+              onClick={() => onSaveToBook({ ...recipe, photoUrl: safePhotoUrl }, 'saved')}
+              className="flex-1 min-h-[44px] px-3 py-2 rounded-xl bg-[#146C43] hover:bg-[#198251] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
             >
-              <Heart className="w-3.5 h-3.5 fill-white" />
-              <span>Save Favourite</span>
+              <span>Save to Book</span>
             </button>
             <button
               type="button"
-              onClick={() => onSaveToBook(recipe, 'try_later')}
-              className="flex-1 min-h-[44px] px-3 py-2 rounded-xl bg-[#146C43] hover:bg-[#198251] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+              onClick={() => onSaveToBook({ ...recipe, photoUrl: safePhotoUrl }, 'favourite')}
+              aria-label="Save as Favourite"
+              title="Save as Favourite"
+              className="min-h-[44px] px-3 py-2 rounded-xl bg-white hover:bg-[#FFF4EE] border border-[#DDD6C9] text-[#C85A28] text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
             >
-              <Bookmark className="w-3.5 h-3.5 fill-white" />
-              <span>Save Try Later</span>
+              <Heart className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Favourite</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onSaveToBook({ ...recipe, photoUrl: safePhotoUrl }, 'try_later')}
+              aria-label="Save as Try Later"
+              title="Save as Try Later"
+              className="min-h-[44px] px-3 py-2 rounded-xl bg-white hover:bg-[#E7F2EC] border border-[#DDD6C9] text-[#146C43] text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Bookmark className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Try Later</span>
             </button>
           </div>
         )}

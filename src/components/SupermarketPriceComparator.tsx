@@ -318,7 +318,7 @@ export const SupermarketPriceComparator: React.FC<SupermarketPriceComparatorProp
     .join(' ');
 
   return (
-    <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-4 space-y-3">
+    <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-3 sm:p-3.5 space-y-2.5">
       <div className="flex items-start justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <div className="w-8 h-8 rounded-xl bg-[#E7F2EC] text-[#146C43] flex items-center justify-center shrink-0">
@@ -422,7 +422,7 @@ export const SupermarketPriceComparator: React.FC<SupermarketPriceComparatorProp
       {!isLoading && !error && offers.length === 0 && (
         <div className="py-3 text-center space-y-2">
           <p className="text-xs text-[#646E68]">
-            No verified UK supermarket stockists found online for this exact product.
+            No verified supermarket stockists found online for this exact product.
           </p>
           <a
             href={`https://www.google.com/search?q=${encodeURIComponent(
@@ -469,7 +469,7 @@ export const SupermarketPriceComparator: React.FC<SupermarketPriceComparatorProp
             return (
               <div
                 key={rowKey}
-                className={`rounded-xl border p-3 flex items-center justify-between gap-3 transition-colors ${
+                className={`rounded-xl border p-2.5 flex items-center justify-between gap-2.5 transition-colors ${
                   isBest
                     ? 'bg-[#E7F2EC]/60 border-[#146C43]/40'
                     : 'bg-white border-[#E4DDD0]'

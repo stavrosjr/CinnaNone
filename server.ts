@@ -1,7 +1,10 @@
 import 'dotenv/config';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import crypto from 'crypto';
+import dns from 'dns/promises';
 import express from 'express';
 import fs from 'fs';
+import net from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import zlib from 'zlib';
@@ -1730,7 +1733,7 @@ async function startServer() {
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Price search failed';
       res.status(502).json({
-        error: 'Could not search UK supermarket prices right now.',
+        error: 'Could not search supermarket prices right now.',
         detail: message,
       });
     }
@@ -3275,8 +3278,20 @@ RULES:
       const prep = Number(parsed.prepTimeMinutes);
       const cook = Number(parsed.cookTimeMinutes);
       const servings = Number(parsed.servings);
-      const cleanProductName = productName.replace(/^copycat\s+of\s+/i, '').trim() || productName;
-      const title = `Copycat of ${cleanProductName}`.slice(0, 120);
+      const cleanProductName =
+        productName
+          .replace(
+            /^(?:(?:homemade|diy)\s+)?copycat(?:\s+(?:recipe|version))?(?:\s+of|\s*[:\-–—])?\s+/i,
+            ''
+          )
+          .replace(/\s*\((?:(?:homemade|diy)\s+)?copycat(?:\s+(?:recipe|version))?\)\s*$/i, '')
+          .replace(
+            /\s*(?:[-–—:]\s*)?(?:(?:homemade|diy)\s+)?copycat(?:\s+(?:recipe|version))?\s*$/i,
+            ''
+          )
+          .trim() || productName;
+      const copycatSuffix = ' (Copycat)';
+      const title = `${cleanProductName.slice(0, 120 - copycatSuffix.length).trim()}${copycatSuffix}`;
       const safeSwapsNote = String(parsed.safeSwapsNote || '').trim().slice(0, 400);
 
       const successPayload = {
@@ -3326,6 +3341,23 @@ RULES:
   // ============================================================================
   // GEMINI AI: ON-DEMAND HIDDEN ANIMAL & BRAND-DEPENDENT DIETARY CHECK
   // ============================================================================
+  function trimAtWordBoundary(raw: unknown, maxLen: number): string {
+    const cleaned = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (cleaned.length <= maxLen) return cleaned;
+    const slice = cleaned.slice(0, maxLen).trimEnd();
+    const lastSentenceEnd = Math.max(
+      slice.lastIndexOf('. '),
+      slice.lastIndexOf('! '),
+      slice.lastIndexOf('? ')
+    );
+    if (lastSentenceEnd >= Math.floor(maxLen * 0.55)) {
+      return slice.slice(0, lastSentenceEnd + 1).trim();
+    }
+    const lastSpace = slice.lastIndexOf(' ');
+    const safeCut = lastSpace >= Math.floor(maxLen * 0.5) ? slice.slice(0, lastSpace) : slice;
+    return `${safeCut.replace(/[,;:\s-]+$/, '')}…`;
+  }
+
   app.post('/api/recipes/dietary-check', async (req, res) => {
     const title = String(req.body?.title || '').trim().slice(0, 140);
     const rawIngredients: unknown[] = Array.isArray(req.body?.ingredients)
@@ -3335,7 +3367,7 @@ RULES:
       .filter((i: unknown): i is string => typeof i === 'string')
       .map((i: string) => i.trim().slice(0, 160))
       .filter((i: string) => i.length >= 2)
-      .slice(0, 40);
+      .slice(0, 60);
 
     if (ingredients.length === 0) {
       res.status(400).json({ error: 'Please provide at least one ingredient to check.' });
@@ -3343,24 +3375,31 @@ RULES:
     }
 
     const rawTriggers: unknown[] = Array.isArray(req.body?.triggers) ? req.body.triggers : [];
-    const triggerSummary = rawTriggers
+    const parsedTriggers = rawTriggers
       .filter(
         (t: unknown): t is { name?: unknown; kind?: unknown; keywords?: unknown } =>
           Boolean(t) && typeof t === 'object'
       )
-      .slice(0, 20)
+      .slice(0, 25)
       .map((t) => {
         const name = String(t.name || '').trim().slice(0, 60);
+        const kind = String(t.kind || 'allergen').trim().slice(0, 24);
         const keywords = Array.isArray(t.keywords)
           ? t.keywords
               .filter((k: unknown): k is string => typeof k === 'string')
               .map((k: string) => k.trim())
               .filter(Boolean)
-              .slice(0, 12)
+              .slice(0, 14)
           : [];
-        return name ? `- ${name}${keywords.length > 0 ? ` (${keywords.join(', ')})` : ''}` : '';
+        return { name, kind, keywords };
       })
-      .filter(Boolean)
+      .filter((t) => t.name.length > 0);
+
+    const triggerSummary = parsedTriggers
+      .map(
+        (t) =>
+          `- ${t.name} [${t.kind}]${t.keywords.length > 0 ? ` (keywords: ${t.keywords.join(', ')})` : ''}`
+      )
       .join('\n');
 
     const ai = getGeminiClient();
@@ -3370,33 +3409,71 @@ RULES:
     }
 
     try {
-      const prompt = `You are a UK food-labelling and culinary dietary expert checking whether a recipe or ingredient list is truly vegetarian and/or vegan, including hidden animal-derived ingredients that are NOT stated explicitly in the recipe text.
+      const prompt = `You are a UK food-labelling, allergen safety, and culinary dietary expert checking BOTH:
+(A) Hidden or unstated user ALLERGENS / INTOLERANCES in compound, baked, pre-made, or spiced ingredients (critical for safety!), AND
+(B) Whether the recipe/ingredient list is truly vegetarian and/or vegan, including hidden animal-derived ingredients.
 
 RECIPE / ITEM TITLE: ${title || 'Ingredient List'}
 
 INGREDIENTS TO CHECK:
 ${ingredients.map((ing) => `- ${ing}`).join('\n')}
 
-EXCLUDED ALLERGENS / INTOLERANCES FOR ALTERNATIVE SUGGESTIONS (NEVER suggest these inside vegetarianAlternative):
+ACTIVE USER ALLERGEN / INTOLERANCE TRIGGERS TO CHECK FOR (AND NEVER suggest inside any alternative):
 ${triggerSummary || '- None specified'}
 
-RULES:
-1. Evaluate culinary reality even when unstated in the text:
-   - Standard "marshmallows", "gummy sweets", "packet jelly", "panna cotta" -> usually contain pork/beef gelatine -> status: "not_vegetarian".
-   - Standard "Worcestershire sauce", "Caesar dressing", "oyster sauce", "fish sauce", "prawn crackers", "suet", "lard" -> animal/fish derived -> status: "not_vegetarian".
-   - Brand-dependent or preparation-dependent ingredients (e.g. "pesto" -> Parmesan/animal rennet; "Thai curry paste" -> shrimp paste/fish sauce; "cheddar"/"Parmesan"/"cheese" -> animal vs microbial rennet; "puff/shortcrust pastry" -> lard/butter/egg glaze; "stock cube"/"gravy" -> meat extract; "wine"/"beer"/"cider" -> isinglass/gelatine/casein finings; "kimchi" -> fish sauce/shrimp; "miso" -> dashi fish stock; "refried beans" -> lard; "dark chocolate"/"chocolate chips" -> milk fat; "fresh pasta" -> egg) -> use "maybe_not_vegetarian" (when it could contain meat, fish, gelatine, or animal rennet) or "maybe_not_vegan" (when vegetarian but might contain dairy/egg).
-   - Explicitly vegetarian dairy/eggs/honey (e.g. "butter", "milk", "cream", "free-range eggs", "honey", "milk chocolate", "brioche") without animal rennet/meat/gelatine -> status: "not_vegan".
-   - Explicitly labelled "vegan ...", "vegetarian marshmallows", "vegetable stock", or naturally plant-based items (vegetables, herbs, plain flour, sugar, olive oil, tinned tomatoes, pulses, oat milk) -> status: "suitable".
-2. NEVER flag an already vegan or already vegetarian ingredient as needing a vegetarian swap. Refer to all meat-free replacements as Vegetarian (never use "vegan" as the replacement label when dairy/eggs are permitted unless helpful; prefer phrasing like "Vegetarian marshmallows (gelatine-free)").
-3. Only include non-suitable findings (or omit/mark "suitable" for safe items), keeping each reason under 140 characters and plain English.
-4. Set overall vegetarianStatus ("vegetarian" | "non_vegetarian" | "maybe_vegetarian") and veganStatus ("vegan" | "non_vegan" | "maybe_vegan") consistently with the findings.`;
+RULES FOR ALLERGEN CHECK (CRITICAL — DO NOT SKIP):
+1. Check EVERY ingredient AND the dish title for direct OR hidden/typical culinary sources of the user's active triggers above, even when the trigger word is NOT written explicitly:
+   - Example (Cinnamon): Standard UK "hot cross buns", "spiced buns", "mince pies", "mincemeat", "gingerbread", "speculoos" / "Biscoff", "stollen", "lebkuchen", "churros", "carrot cake", "apple pie/strudel", "pumpkin pie", "chai", "mulled wine/cider", "spiced rum", "mixed spice", "Chinese five spice", "garam masala", "ras el hanout", "jerk seasoning", "baharat", "curry powder", "BBQ rub" typically or frequently contain cinnamon/cassia! Flag "hot cross buns" as "contains_trigger" or "possible_trigger" for Cinnamon.
+   - Example (Gluten/Wheat): soy sauce, Worcestershire sauce, brioche, breadcrumbs, couscous, beer, malt vinegar, stock cubes, puff pastry, hot cross buns, seitan.
+   - Example (Milk/Dairy): butter, cream, cheese, pesto, brioche, milk chocolate, dark chocolate, naan, ghee, whey, caramel.
+   - Example (Egg): mayonnaise, brioche, fresh pasta, meringue, lemon curd, glazing on pastries/buns, hollandaise.
+   - Example (Nuts/Peanuts): pesto (pine nuts/cashews), satay, marzipan, praline, amaretti, dukkah, mole, Nutella, baklava.
+   - Example (Fish/Crustaceans/Molluscs): Worcestershire sauce, Caesar dressing, Thai curry paste, kimchi, oyster sauce, fish sauce, dashi/miso soup.
+   - Example (Soya): tofu, miso, soy sauce, teriyaki, edamame, vegetable oil blends, chocolate lecithin.
+   - Example (Sesame): tahini, hummus, za'atar, dukkah, halvah, burger buns.
+   - Apply the same culinary knowledge to ANY active trigger listed by the user.
+2. For each flagged allergen item, return an object in "allergenFindings":
+   - "ingredient": ingredient name from the list
+   - "matchedTriggers": array of exact trigger name(s) from the user's active trigger list above
+   - "status": "contains_trigger" (standard recipe/product normally contains it, e.g. hot cross buns -> Cinnamon, cream -> Milk) OR "possible_trigger" (brand/spice-blend dependent or commonly contains it, e.g. curry powder, fruit teacakes)
+   - "reason": clear plain-English UK explanation under 160 characters
+   - "safeAlternative": practical swap or label-check advice that NEVER contains any of the user's active triggers.
+3. Set "allergenStatus": "contains_trigger" if any allergenFinding is "contains_trigger", "possible_trigger" if any is "possible_trigger", or "clear" if none apply (or no triggers specified).
+
+RULES FOR VEGETARIAN / VEGAN CHECK:
+4. Evaluate culinary reality even when unstated:
+   - Standard "marshmallows", "gummy sweets", "packet jelly", "panna cotta" -> pork/beef gelatine -> "not_vegetarian".
+   - Standard "Worcestershire sauce", "Caesar dressing", "oyster sauce", "fish sauce", "prawn crackers", "suet", "lard" -> "not_vegetarian".
+   - Brand/prep-dependent items (pesto, Thai curry paste, cheese/Parmesan, pastry, stock cubes, gravy, wine/beer/cider, kimchi, miso, refried beans, hot cross buns glazing/fats, dark chocolate, fresh pasta) -> "maybe_not_vegetarian" or "maybe_not_vegan".
+   - Explicitly vegetarian dairy/eggs/honey (butter, milk, cream, eggs, honey, milk chocolate, brioche) -> "not_vegan".
+   - Explicitly labelled vegan/vegetarian or naturally plant-based -> "suitable".
+5. Only include non-suitable findings in "findings". Keep each reason concise and plain English (under 180 chars).
+6. Keep "summary" to 2-3 complete, concise sentences (max 380 characters total) covering BOTH any hidden allergen alerts FIRST (if any!) and vegetarian/vegan suitability. Do NOT leave sentences unfinished.`;
 
       const schema = {
         type: Type.OBJECT,
         properties: {
           vegetarianStatus: { type: Type.STRING },
           veganStatus: { type: Type.STRING },
+          allergenStatus: { type: Type.STRING },
           summary: { type: Type.STRING },
+          allergenFindings: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                ingredient: { type: Type.STRING },
+                matchedTriggers: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                status: { type: Type.STRING },
+                reason: { type: Type.STRING },
+                safeAlternative: { type: Type.STRING },
+              },
+              required: ['ingredient', 'matchedTriggers', 'status', 'reason', 'safeAlternative'],
+            },
+          },
           findings: {
             type: Type.ARRAY,
             items: {
@@ -3411,19 +3488,30 @@ RULES:
             },
           },
         },
-        required: ['vegetarianStatus', 'veganStatus', 'summary', 'findings'],
+        required: [
+          'vegetarianStatus',
+          'veganStatus',
+          'allergenStatus',
+          'summary',
+          'allergenFindings',
+          'findings',
+        ],
       };
 
       const runDietaryCheck = (model: string) =>
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: schema,
-          },
-        });
+        withTimeoutPromise(
+          ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: schema,
+            },
+          }),
+          24_000,
+          model
+        );
 
       let response;
       try {
@@ -3435,7 +3523,9 @@ RULES:
       const parsed = JSON.parse((response.text || '{}').trim()) as {
         vegetarianStatus?: unknown;
         veganStatus?: unknown;
+        allergenStatus?: unknown;
         summary?: unknown;
+        allergenFindings?: unknown[];
         findings?: unknown[];
       };
 
@@ -3457,15 +3547,15 @@ RULES:
             vegetarianAlternative?: unknown;
           } => Boolean(f) && typeof f === 'object'
         )
-        .slice(0, 40)
+        .slice(0, 45)
         .map((f) => {
           const statusRaw = String(f.status || 'suitable').trim();
           const status = validStatuses.has(statusRaw) ? statusRaw : 'suitable';
-          const alt = String(f.vegetarianAlternative || '').trim().slice(0, 120);
+          const alt = trimAtWordBoundary(f.vegetarianAlternative, 180);
           return {
-            ingredient: String(f.ingredient || '').trim().slice(0, 120),
+            ingredient: trimAtWordBoundary(f.ingredient, 120),
             status,
-            reason: String(f.reason || '').trim().slice(0, 180),
+            reason: trimAtWordBoundary(f.reason, 260),
             vegetarianAlternative:
               status === 'not_vegetarian' || status === 'maybe_not_vegetarian'
                 ? alt || undefined
@@ -3473,6 +3563,58 @@ RULES:
           };
         })
         .filter((f) => f.ingredient.length > 0);
+
+      const rawAllergenFindings = Array.isArray(parsed.allergenFindings)
+        ? parsed.allergenFindings
+        : [];
+      const allergenFindings =
+        parsedTriggers.length === 0
+          ? []
+          : rawAllergenFindings
+              .filter(
+                (f): f is {
+                  ingredient?: unknown;
+                  matchedTriggers?: unknown;
+                  status?: unknown;
+                  reason?: unknown;
+                  safeAlternative?: unknown;
+                } => Boolean(f) && typeof f === 'object'
+              )
+              .slice(0, 45)
+              .map((f) => {
+                const statusRaw = String(f.status || 'possible_trigger').trim();
+                const status: 'contains_trigger' | 'possible_trigger' =
+                  statusRaw === 'contains_trigger' ? 'contains_trigger' : 'possible_trigger';
+                const matchedTriggers = Array.isArray(f.matchedTriggers)
+                  ? f.matchedTriggers
+                      .filter((m): m is string => typeof m === 'string')
+                      .map((m) => m.trim().slice(0, 60))
+                      .filter(Boolean)
+                      .slice(0, 8)
+                  : [];
+                const safeAlt = trimAtWordBoundary(f.safeAlternative, 180);
+                return {
+                  ingredient: trimAtWordBoundary(f.ingredient, 120),
+                  matchedTriggers,
+                  status,
+                  reason: trimAtWordBoundary(f.reason, 260),
+                  safeAlternative: safeAlt || undefined,
+                };
+              })
+              .filter((f) => f.ingredient.length > 0 && f.matchedTriggers.length > 0);
+
+      let allergenStatus: 'clear' | 'possible_trigger' | 'contains_trigger' = 'clear';
+      if (allergenFindings.some((f) => f.status === 'contains_trigger')) {
+        allergenStatus = 'contains_trigger';
+      } else if (allergenFindings.some((f) => f.status === 'possible_trigger')) {
+        allergenStatus = 'possible_trigger';
+      } else if (
+        parsedTriggers.length > 0 &&
+        (parsed.allergenStatus === 'contains_trigger' ||
+          parsed.allergenStatus === 'possible_trigger')
+      ) {
+        allergenStatus = parsed.allergenStatus;
+      }
 
       let vegetarianStatus =
         parsed.vegetarianStatus === 'non_vegetarian' ||
@@ -3510,7 +3652,9 @@ RULES:
       res.json({
         vegetarianStatus,
         veganStatus,
-        summary: String(parsed.summary || '').trim().slice(0, 240),
+        allergenStatus,
+        allergenFindings,
+        summary: trimAtWordBoundary(parsed.summary, 520),
         findings,
         checkedAt: new Date().toISOString(),
       });
@@ -3521,6 +3665,1959 @@ RULES:
         detail: message,
       });
     }
+  });
+
+  // ============================================================================
+  // GEMINI AI (FREE TIER): PARSE WHATSAPP / TEXT MESSAGES & SCREENSHOTS TO LIST
+  // ============================================================================
+  const SHOP_IMPORT_ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+  const MAX_SHOP_SCREENSHOT_COUNT = 3;
+  const MAX_SHOP_SCREENSHOT_BYTES = 5 * 1024 * 1024; // 5 MB decoded per image
+
+  function sanitizeShopImportTriggers(raw: unknown): Array<{ name: string; keywords: string[] }> {
+    const list: unknown[] = Array.isArray(raw) ? raw : [];
+    return list
+      .filter(
+        (t: unknown): t is { name?: unknown; kind?: unknown; keywords?: unknown } =>
+          Boolean(t) && typeof t === 'object'
+      )
+      .slice(0, 20)
+      .map((t) => {
+        const name = String(t.name || '').trim().slice(0, 60);
+        const keywords = Array.isArray(t.keywords)
+          ? t.keywords
+              .filter((k: unknown): k is string => typeof k === 'string')
+              .map((k: string) => k.trim().slice(0, 40))
+              .filter(Boolean)
+              .slice(0, 10)
+          : [];
+        return { name, keywords };
+      })
+      .filter((t) => t.name.length > 0);
+  }
+
+  const SHOP_IMPORT_RESPONSE_SCHEMA = {
+    type: Type.OBJECT,
+    properties: {
+      items: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            name: { type: Type.STRING },
+            correctedFrom: { type: Type.STRING },
+            quantityCount: { type: Type.INTEGER },
+            packSize: { type: Type.STRING },
+            note: { type: Type.STRING },
+            matchedTriggers: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+            allergenWarning: { type: Type.STRING },
+          },
+          required: [
+            'name',
+            'correctedFrom',
+            'quantityCount',
+            'packSize',
+            'note',
+            'matchedTriggers',
+            'allergenWarning',
+          ],
+        },
+      },
+    },
+    required: ['items'],
+  };
+
+  function buildShopImportRules(triggerSummary: string, mode: 'text' | 'screenshot'): string {
+    const ignoreLine =
+      mode === 'screenshot'
+        ? '1. Ignore all phone and chat app interface elements: status bar clock, battery, signal, header contact/group name, message timestamps, read receipts/ticks, reply input bars, reaction emojis, wallpapers, avatars, greetings ("Hey can you grab..."), and sign-offs ("thanks x"). Also skip items that are clearly crossed out (strikethrough) or already ticked off (e.g. checked boxes / green ticks meaning already bought).'
+        : '1. Ignore chat timestamps (e.g. "[12:40] Sam:", "04/12, 12:40 - Alex:"), greetings ("Hey can you grab..."), emojis, sign-offs ("thanks x"), and unrelated chatter. Skip items clearly crossed out (~milk~) or marked already bought (✓ / [x]).';
+
+    return `ACTIVE USER ALLERGEN / INTOLERANCE TRIGGERS TO CHECK AGAINST:
+${triggerSummary || '- None specified'}
+
+RULES:
+${ignoreLine}
+2. Fix everyday spelling mistakes, typos, phonetic misspellings, and common UK text shorthand (e.g. "oat mlk" -> "Oat milk", "pasat" -> "Pasta", "bannas" -> "Bananas", "chiken brest" -> "Chicken breast", "tomatos" -> "Tomatoes", "hot cros buns" -> "Hot cross buns", "loo rol" -> "Toilet roll", "semiskim" -> "Semi-skimmed milk", "spag" -> "Spaghetti", "brocoli" -> "Broccoli", "yoghut" -> "Yoghurt"). NEVER alter intentional real brand names (e.g. Biscoff, Lurpak, Weetabix, Marmite, Hovis, Quorn, Oatly, Alpro) or deliberate product varieties/cultural foods.
+3. For each distinct shopping item:
+   - "name": clean, properly spelled UK supermarket item name (e.g. "Oat milk", "Hot cross buns", "Coriander", "Toilet roll"). Capitalise the first letter.
+   - "correctedFrom": if you fixed a genuine typo or expanded shorthand in the item name, put the original short misspelled fragment here (e.g. "bannas" or "oat mlk", max 60 chars). If only capitalisation, punctuation, or quantity/pack-size removal changed, return "".
+   - "quantityCount": integer count to buy (default 1, e.g. "2 oat milks" -> 2, "x3" -> 3, max 99). Put weight/volume in "packSize" instead (e.g. "500g pasta" -> quantityCount: 1, packSize: "500g").
+   - "packSize": weight, volume, or pack size if mentioned (e.g. "1L", "500g", "6 pack", "4 pints"), else "".
+   - "note": any shopper note from the message (e.g. "unsweetened", "if on offer", "organic", "brand X"), else "".
+   - "matchedTriggers": array of user trigger names from the active trigger list if this item directly OR commonly/typically contains that trigger in standard UK recipes/products (e.g. "hot cross buns" normally contain cinnamon/mixed spice -> ["Cinnamon"] if Cinnamon is active; "gingerbread"/"Biscoff"/"mince pies"/"chai"/"garam masala" -> ["Cinnamon"]; "pesto" -> Dairy/Nuts; "soy sauce" -> Soya/Gluten). Empty [] if safe.
+   - "allergenWarning": short plain-English warning under 110 chars explaining why it may contain the trigger (e.g. "Normally contains cinnamon / mixed spice — check label."), else "".
+4. Merge exact duplicates (same item & packSize) by summing quantityCount (max 99). Return at most 50 items.`;
+  }
+
+  function normalizeParsedShopItems(
+    rawItems: unknown[],
+    parsedTriggers: Array<{ name: string; keywords: string[] }>
+  ) {
+    const allowedTriggerMap = new Map<string, string>();
+    for (const t of parsedTriggers) {
+      allowedTriggerMap.set(t.name.toLowerCase(), t.name);
+    }
+
+    return rawItems
+      .filter(
+        (item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object'
+      )
+      .slice(0, 50)
+      .map((item) => {
+        const name = trimAtWordBoundary(item.name, 140);
+        const rawCorrected = trimAtWordBoundary(item.correctedFrom, 60);
+        const correctedFrom =
+          rawCorrected &&
+          rawCorrected.toLowerCase().replace(/\s+/g, ' ') !==
+            name.toLowerCase().replace(/\s+/g, ' ')
+            ? rawCorrected
+            : '';
+        const qtyRaw = Number(item.quantityCount);
+        const quantityCount = Number.isFinite(qtyRaw)
+          ? Math.min(99, Math.max(1, Math.round(qtyRaw)))
+          : 1;
+        const matchedTriggers =
+          parsedTriggers.length === 0 || !Array.isArray(item.matchedTriggers)
+            ? []
+            : [
+                ...new Set(
+                  item.matchedTriggers
+                    .filter((m): m is string => typeof m === 'string')
+                    .map((m) => {
+                      const clean = m.trim().slice(0, 60);
+                      return allowedTriggerMap.get(clean.toLowerCase()) || clean;
+                    })
+                    .filter(Boolean)
+                ),
+              ].slice(0, 6);
+        return {
+          name,
+          correctedFrom,
+          quantityCount,
+          packSize: trimAtWordBoundary(item.packSize, 50),
+          note: trimAtWordBoundary(item.note, 160),
+          matchedTriggers,
+          allergenWarning:
+            matchedTriggers.length > 0
+              ? trimAtWordBoundary(item.allergenWarning, 140)
+              : '',
+        };
+      })
+      .filter((item) => item.name.length > 0);
+  }
+
+  function parseValidatedShopImage(
+    entry: unknown
+  ): { mimeType: string; data: string } | { error: string; status: number } {
+    if (!entry || typeof entry !== 'object') {
+      return { error: 'Each screenshot must be a valid image object.', status: 400 };
+    }
+    const rawInput = (entry as { imageBase64?: unknown }).imageBase64;
+    const rawMime = (entry as { mimeType?: unknown }).mimeType;
+    if (typeof rawInput !== 'string' || !rawInput.trim()) {
+      return { error: 'Screenshot data is missing or empty.', status: 400 };
+    }
+
+    const trimmed = rawInput.trim();
+    let detectedMime = typeof rawMime === 'string' ? rawMime.trim().toLowerCase() : '';
+    let base64Body = trimmed;
+
+    if (trimmed.startsWith('data:')) {
+      const dataUrlMatch = trimmed.match(/^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([\s\S]+)$/i);
+      if (!dataUrlMatch) {
+        return { error: 'Unsupported screenshot format. Please use JPEG, PNG, or WebP.', status: 400 };
+      }
+      detectedMime = dataUrlMatch[1].toLowerCase();
+      base64Body = dataUrlMatch[2];
+    }
+
+    if (detectedMime === 'image/jpg') {
+      detectedMime = 'image/jpeg';
+    }
+    if (!SHOP_IMPORT_ALLOWED_IMAGE_MIMES.has(detectedMime)) {
+      return {
+        error: 'Unsupported image type. Please upload JPEG, PNG, or WebP screenshots.',
+        status: 400,
+      };
+    }
+
+    const compactBase64 = base64Body.replace(/\s+/g, '');
+    if (compactBase64.length < 32 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compactBase64)) {
+      return { error: 'One of the selected screenshots could not be read.', status: 400 };
+    }
+
+    const approxDecodedBytes = Math.floor((compactBase64.length * 3) / 4);
+    if (approxDecodedBytes > MAX_SHOP_SCREENSHOT_BYTES) {
+      return {
+        error: 'One screenshot is too large (max 5 MB per image). Try cropping or picking a smaller photo.',
+        status: 413,
+      };
+    }
+
+    return { mimeType: detectedMime, data: compactBase64 };
+  }
+
+  app.post('/api/shop/parse-message', async (req, res) => {
+    const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    if (rawText.length < 2) {
+      res.status(400).json({ error: 'Please enter or paste a message containing shopping items.' });
+      return;
+    }
+    const text = rawText.slice(0, 4000);
+
+    const parsedTriggers = sanitizeShopImportTriggers(req.body?.triggers);
+    const triggerSummary = parsedTriggers
+      .map((t) => `- ${t.name}${t.keywords.length > 0 ? ` (${t.keywords.join(', ')})` : ''}`)
+      .join('\n');
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({ error: 'AI message parser is unavailable right now.' });
+      return;
+    }
+
+    try {
+      const prompt = `You are a helpful UK supermarket shopping assistant. Extract every distinct shopping item from the message or quick list below (such as WhatsApp, SMS, Notes, or rapidly typed text with typos).
+
+MESSAGE:
+"""
+${text}
+"""
+
+${buildShopImportRules(triggerSummary, 'text')}`;
+
+      const response = await withTimeoutPromise(
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: prompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: SHOP_IMPORT_RESPONSE_SCHEMA,
+          },
+        }),
+        22_000,
+        'gemini-4-hydrogen (shop-parse-message)'
+      );
+
+      const parsed = JSON.parse((response.text || '{}').trim()) as { items?: unknown[] };
+      const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
+      const items = normalizeParsedShopItems(rawItems, parsedTriggers);
+
+      res.json({ items });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'Failed to parse shopping message';
+      res.status(502).json({
+        error: 'Could not parse that message with AI right now. Try Quick Split instead.',
+        detail,
+      });
+    }
+  });
+
+  app.post('/api/shop/parse-screenshot', async (req, res) => {
+    const rawImages: unknown = req.body?.images;
+    if (!Array.isArray(rawImages) || rawImages.length === 0) {
+      res.status(400).json({ error: 'Please select at least 1 screenshot or photo of a list.' });
+      return;
+    }
+    if (rawImages.length > MAX_SHOP_SCREENSHOT_COUNT) {
+      res.status(400).json({
+        error: `Please upload up to ${MAX_SHOP_SCREENSHOT_COUNT} screenshots at a time.`,
+      });
+      return;
+    }
+
+    const validatedImages: Array<{ mimeType: string; data: string }> = [];
+    for (const entry of rawImages) {
+      const checked = parseValidatedShopImage(entry);
+      if ('error' in checked) {
+        res.status(checked.status).json({ error: checked.error });
+        return;
+      }
+      validatedImages.push(checked);
+    }
+
+    const parsedTriggers = sanitizeShopImportTriggers(req.body?.triggers);
+    const triggerSummary = parsedTriggers
+      .map((t) => `- ${t.name}${t.keywords.length > 0 ? ` (${t.keywords.join(', ')})` : ''}`)
+      .join('\n');
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({ error: 'AI screenshot reader is unavailable right now.' });
+      return;
+    }
+
+    try {
+      const prompt = `You are a helpful UK supermarket shopping assistant. Read the attached ${
+        validatedImages.length === 1 ? 'image' : `${validatedImages.length} images`
+      } (which may be WhatsApp/SMS chat screenshots, notes app lists, scrolling screenshots, or handwritten paper shopping lists) and extract every distinct shopping item across all images.
+
+${buildShopImportRules(triggerSummary, 'screenshot')}`;
+
+      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [
+        ...validatedImages.map((img) => ({
+          inlineData: {
+            mimeType: img.mimeType,
+            data: img.data,
+          },
+        })),
+        { text: prompt },
+      ];
+
+      const response = await withTimeoutPromise(
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: { parts },
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: SHOP_IMPORT_RESPONSE_SCHEMA,
+          },
+        }),
+        28_000,
+        'gemini-4-hydrogen (shop-parse-screenshot)'
+      );
+
+      const parsed = JSON.parse((response.text || '{}').trim()) as { items?: unknown[] };
+      const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
+      const items = normalizeParsedShopItems(rawItems, parsedTriggers);
+
+      res.json({ items });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'Failed to read shopping screenshot';
+      res.status(502).json({
+        error: 'Could not read that screenshot right now. Please try a clearer image or paste the text.',
+        detail,
+      });
+    }
+  });
+
+  // ============================================================================
+  // UPGRADED RECIPE DISH PHOTO SEARCH (Google Search Grounding + Open Fallback)
+  // ============================================================================
+  type WebPhotoSourceKind = 'saved_page' | 'recipe_site' | 'open_photo' | 'pasted_url';
+
+  interface StoredWebPhotoCandidate {
+    token: string;
+    imageUrl: string;
+    pageUrl?: string;
+    refererUrl?: string;
+    title: string;
+    sourceDomain: string;
+    sourceKind: WebPhotoSourceKind;
+    expiresAt: number;
+  }
+
+  interface PublicWebPhotoCandidate {
+    token: string;
+    previewUrl: string;
+    title: string;
+    sourceDomain: string;
+    sourceKind: WebPhotoSourceKind;
+    pageUrl?: string;
+  }
+
+  const WEB_PHOTO_CACHE_TTL_MS = 20 * 60 * 1000; // 20 minutes
+  const MAX_WEB_PHOTO_TOKENS = 600;
+  const MAX_WEB_PHOTO_BYTES = 4_000_000; // 4 MB
+  const webPhotoCandidateCache = new Map<string, StoredWebPhotoCandidate>();
+  const webPhotoUrlToToken = new Map<string, string>();
+  const publicDnsCache = new Map<string, { ok: boolean; expiresAt: number }>();
+
+  const NON_LINKABLE_SOURCE_HOSTS = new Set([
+    'commons.wikimedia.org',
+    'upload.wikimedia.org',
+    'en.wikipedia.org',
+    'www.wikipedia.org',
+    'www.themealdb.com',
+    'themealdb.com',
+    'vertexaisearch.cloud.google.com',
+    'www.google.com',
+    'google.com',
+    'www.google.co.uk',
+    'google.co.uk',
+    'www.pinterest.com',
+    'www.pinterest.co.uk',
+    'pinterest.com',
+    'pin.it',
+    'www.facebook.com',
+    'facebook.com',
+    'm.facebook.com',
+    'www.instagram.com',
+    'instagram.com',
+    'www.tiktok.com',
+    'tiktok.com',
+    'www.youtube.com',
+    'youtube.com',
+    'youtu.be',
+  ]);
+
+  const SKIP_SEARCH_DOMAINS = [
+    'reddit.com',
+    'quora.com',
+    'twitter.com',
+    'x.com',
+    'tiktok.com',
+    'facebook.com',
+    'instagram.com',
+    'amazon.co.uk',
+    'amazon.com',
+    'ebay.co.uk',
+    'ebay.com',
+    'youtube.com',
+    'youtu.be',
+  ];
+
+  const JUNK_IMAGE_URL_PATTERN =
+    /(?:^|[\/_.\-?])(logo|icon|favicon|sprite|avatar|author|headshot|profile|placeholder|default[-_]?image|blank|spacer|pixel|tracking|beacon|badge|rating|star|pinterest|pinit|facebook|twitter|instagram|share[-_]?btn|ad[-_]?banner|advert|subscribe|newsletter|print[-_]?icon|loading|spinner)(?:[\/_.\-?=&]|$)|\.(?:svg|ico|cur)(?:[?#]|$)/i;
+
+  const BROWSER_HTML_HEADERS: Record<string, string> = {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'en-GB,en;q=0.9',
+  };
+
+  function isPrivateOrReservedIpv4(ip: string): boolean {
+    const parts = ip.split('.').map((p) => Number(p));
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return true;
+    }
+    const [a, b, c] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a === 169 && b === 254) return true; // Link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // Private RFC1918
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+    if (a === 192 && b === 168) return true; // Private RFC1918
+    if (a === 198 && (b === 18 || b === 19)) return true; // Benchmark
+    if (a === 198 && b === 51 && c === 100) return true;
+    if (a === 203 && b === 0 && c === 113) return true;
+    if (a >= 224) return true; // Multicast & reserved
+    return false;
+  }
+
+  function isPrivateOrReservedIp(ip: string): boolean {
+    const trimmed = ip.trim().toLowerCase();
+    const version = net.isIP(trimmed);
+    if (version === 4) return isPrivateOrReservedIpv4(trimmed);
+    if (version === 6) {
+      if (trimmed === '::' || trimmed === '::1') return true;
+      if (trimmed.startsWith('::ffff:')) {
+        const mapped = trimmed.slice('::ffff:'.length);
+        if (net.isIP(mapped) === 4) return isPrivateOrReservedIpv4(mapped);
+        return true;
+      }
+      const firstHextet = parseInt(trimmed.split(':')[0] || '0', 16);
+      if (Number.isNaN(firstHextet)) return true;
+      if ((firstHextet & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+      if ((firstHextet & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+      if ((firstHextet & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
+      if ((firstHextet & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+      if (firstHextet === 0) return true;
+      return false;
+    }
+    return true;
+  }
+
+  async function isHostnamePublicRoutable(hostname: string): Promise<boolean> {
+    const key = hostname.toLowerCase();
+    const now = Date.now();
+    const cached = publicDnsCache.get(key);
+    if (cached && cached.expiresAt > now) return cached.ok;
+
+    if (publicDnsCache.size > 400) {
+      for (const [k, v] of publicDnsCache) {
+        if (v.expiresAt <= now) publicDnsCache.delete(k);
+      }
+      if (publicDnsCache.size > 400) publicDnsCache.clear();
+    }
+
+    try {
+      const records = await withTimeoutPromise(
+        dns.lookup(key, { all: true, verbatim: true }),
+        2_500,
+        'dns.lookup'
+      );
+      const ok =
+        Array.isArray(records) &&
+        records.length > 0 &&
+        records.every((rec) => !isPrivateOrReservedIp(rec.address));
+      publicDnsCache.set(key, { ok, expiresAt: now + 5 * 60 * 1000 });
+      return ok;
+    } catch {
+      publicDnsCache.set(key, { ok: false, expiresAt: now + 30 * 1000 });
+      return false;
+    }
+  }
+
+  async function validatePublicWebUrl(rawUrl: string, requireHttps = false): Promise<URL | null> {
+    const parsed = isSafePublicRecipeUrl(rawUrl);
+    if (!parsed) return null;
+    if (requireHttps && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.port && parsed.port !== '443' && !(parsed.port === '80' && !requireHttps)) {
+      return null;
+    }
+    const routable = await isHostnamePublicRoutable(parsed.hostname);
+    return routable ? parsed : null;
+  }
+
+  async function safeFetchPublic(
+    rawUrl: string,
+    opts: {
+      timeoutMs: number;
+      headers?: Record<string, string>;
+      requireHttps?: boolean;
+      maxRedirects?: number;
+      method?: 'GET' | 'HEAD';
+    }
+  ): Promise<{ response: globalThis.Response; finalUrl: URL } | null> {
+    const maxRedirects = opts.maxRedirects ?? 5;
+    let current = await validatePublicWebUrl(rawUrl, Boolean(opts.requireHttps));
+    if (!current) return null;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+    try {
+      for (let hop = 0; hop <= maxRedirects; hop++) {
+        const resp = await fetch(current.toString(), {
+          method: opts.method || 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: opts.headers,
+        });
+
+        if (resp.status >= 300 && resp.status < 400) {
+          const location = resp.headers.get('location');
+          try {
+            await resp.body?.cancel();
+          } catch {
+            // ignore cancellation errors
+          }
+          if (!location || hop === maxRedirects) return null;
+          let nextRaw: string;
+          try {
+            nextRaw = new URL(location, current.toString()).toString();
+          } catch {
+            return null;
+          }
+          const nextSafe = await validatePublicWebUrl(nextRaw, Boolean(opts.requireHttps));
+          if (!nextSafe) return null;
+          current = nextSafe;
+          continue;
+        }
+
+        return { response: resp, finalUrl: current };
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function readResponseBufferCapped(
+    resp: globalThis.Response,
+    maxBytes: number
+  ): Promise<Buffer | null> {
+    const declaredLen = Number(resp.headers.get('content-length') || '0');
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      try {
+        await resp.body?.cancel();
+      } catch {
+        // ignore
+      }
+      return null;
+    }
+    if (!resp.body) {
+      const ab = await resp.arrayBuffer();
+      if (ab.byteLength === 0 || ab.byteLength > maxBytes) return null;
+      return Buffer.from(ab);
+    }
+    const reader = resp.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore
+          }
+          return null;
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } catch {
+      return null;
+    }
+    if (total === 0) return null;
+    return Buffer.concat(chunks, total);
+  }
+
+  async function readResponseHtmlPrefix(
+    resp: globalThis.Response,
+    maxBytes: number
+  ): Promise<string> {
+    if (!resp.body) {
+      const txt = await resp.text().catch(() => '');
+      return txt.slice(0, maxBytes);
+    }
+    const reader = resp.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const remaining = maxBytes - total;
+        if (value.byteLength >= remaining) {
+          chunks.push(Buffer.from(value.subarray(0, remaining)));
+          total = maxBytes;
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore
+          }
+          break;
+        }
+        chunks.push(Buffer.from(value));
+        total += value.byteLength;
+      }
+    } catch {
+      // Return whatever prefix we successfully decoded
+    }
+    return total > 0 ? Buffer.concat(chunks, total).toString('utf8') : '';
+  }
+
+  function detectBitmapMime(buf: Buffer): string | null {
+    if (buf.length < 12) return null;
+    // JPEG: FF D8 FF
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    ) {
+      return 'image/png';
+    }
+    // WebP: RIFF....WEBP
+    if (
+      buf[0] === 0x52 &&
+      buf[1] === 0x49 &&
+      buf[2] === 0x46 &&
+      buf[3] === 0x46 &&
+      buf[8] === 0x57 &&
+      buf[9] === 0x45 &&
+      buf[10] === 0x42 &&
+      buf[11] === 0x50
+    ) {
+      return 'image/webp';
+    }
+    // GIF: GIF87a or GIF89a
+    if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) {
+      return 'image/gif';
+    }
+    return null;
+  }
+
+  function cleanDisplayDomain(rawUrl: string): string {
+    try {
+      return new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, '');
+    } catch {
+      return 'web';
+    }
+  }
+
+  function sanitizeCanonicalSourceUrl(rawUrl: string | undefined): string | undefined {
+    if (!rawUrl) return undefined;
+    const parsed = isSafePublicRecipeUrl(rawUrl);
+    if (!parsed) return undefined;
+    const host = parsed.hostname.toLowerCase();
+    if (NON_LINKABLE_SOURCE_HOSTS.has(host)) return undefined;
+    if (host.endsWith('.googleusercontent.com') || host.endsWith('.gstatic.com')) return undefined;
+    parsed.protocol = 'https:';
+    parsed.hash = '';
+    const stripParams = [
+      'utm_source',
+      'utm_medium',
+      'utm_campaign',
+      'utm_term',
+      'utm_content',
+      'fbclid',
+      'gclid',
+      'mc_cid',
+      'mc_eid',
+      'ref',
+      'srsltid',
+    ];
+    for (const p of stripParams) parsed.searchParams.delete(p);
+    const cleaned = parsed.toString();
+    return cleaned.length <= 500 ? cleaned : undefined;
+  }
+
+  function normalizeImageDedupeKey(rawUrl: string): string {
+    try {
+      const u = new URL(rawUrl);
+      return `${u.hostname.toLowerCase()}${u.pathname}`.replace(/\/preview$/i, '');
+    } catch {
+      return rawUrl.trim().toLowerCase();
+    }
+  }
+
+  function isLikelyDishImageUrl(url: string): boolean {
+    if (!url || url.length > 600) return false;
+    if (JUNK_IMAGE_URL_PATTERN.test(url)) return false;
+    // Skip obviously tiny resize parameters like ?w=80 or /50x50/
+    const tinyPath = url.match(/\/(\d{1,3})x(\d{1,3})\//);
+    if (tinyPath && (Number(tinyPath[1]) < 180 || Number(tinyPath[2]) < 180)) return false;
+    return true;
+  }
+
+  function resolveCandidateImageUrl(raw: unknown, baseUrl?: string): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const cleaned = decodeHtmlEntities(raw).trim();
+    if (!cleaned || cleaned.startsWith('data:') || cleaned.startsWith('blob:')) return undefined;
+    try {
+      const candidate = cleaned.startsWith('//')
+        ? `https:${cleaned}`
+        : baseUrl
+          ? new URL(cleaned, baseUrl).toString()
+          : cleaned;
+      const safe = isSafePublicRecipeUrl(candidate);
+      if (!safe) return undefined;
+      if (safe.protocol === 'http:') safe.protocol = 'https:';
+      if (safe.protocol !== 'https:') return undefined;
+      const finalStr = safe.toString();
+      if (finalStr.length > 600 || !isLikelyDishImageUrl(finalStr)) return undefined;
+      return finalStr;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function extractAllSchemaNodeImages(node: Record<string, unknown>, baseUrl?: string): string[] {
+    const scored: Array<{ url: string; score: number }> = [];
+    const seen = new Set<string>();
+
+    const pushUrl = (raw: unknown, widthHint?: number, heightHint?: number) => {
+      const resolved = resolveCandidateImageUrl(raw, baseUrl);
+      if (!resolved) return;
+      const key = normalizeImageDedupeKey(resolved);
+      if (seen.has(key)) return;
+      seen.add(key);
+      let score = 0;
+      if (widthHint && widthHint >= 400) score += Math.min(widthHint, 1600);
+      if (widthHint && heightHint && widthHint > 0 && heightHint > 0) {
+        const ratio = widthHint / heightHint;
+        // Prefer 4:3 / 16:9 / 1:1 hero shots over ultra-tall or skinny strips
+        if (ratio >= 0.85 && ratio <= 1.85) score += 600;
+      }
+      scored.push({ url: resolved, score });
+    };
+
+    const walk = (val: unknown) => {
+      if (!val) return;
+      if (typeof val === 'string') {
+        pushUrl(val);
+        return;
+      }
+      if (Array.isArray(val)) {
+        for (const item of val) walk(item);
+        return;
+      }
+      if (typeof val === 'object') {
+        const obj = val as Record<string, unknown>;
+        const w = typeof obj.width === 'number' ? obj.width : Number(obj.width) || undefined;
+        const h = typeof obj.height === 'number' ? obj.height : Number(obj.height) || undefined;
+        const rawUrl = obj.url || obj.contentUrl || obj['@id'];
+        if (typeof rawUrl === 'string') {
+          pushUrl(rawUrl, w, h);
+        } else {
+          walk(rawUrl);
+        }
+      }
+    };
+
+    walk(node.image);
+    walk(node.thumbnailUrl);
+    scored.sort((a, b) => b.score - a.score);
+    return scored.map((s) => s.url);
+  }
+
+  function extractDishImagesFromHtml(
+    html: string,
+    pageUrl: string,
+    opts?: { includeBodyImgs?: boolean; maxImages?: number; fallbackTitle?: string }
+  ): {
+    canonicalUrl: string;
+    title: string;
+    hasRecipeSchema: boolean;
+    images: string[];
+  } {
+    const maxImages = opts?.maxImages ?? 2;
+    const includeBodyImgs = Boolean(opts?.includeBodyImgs);
+
+    // Canonical URL
+    let canonicalUrl = pageUrl;
+    const canonicalMatch = html.match(
+      /<link\s+[^>]*rel\s*=\s*["']canonical["'][^>]*href\s*=\s*["']([^"']+)["'][^>]*>/i
+    ) || html.match(
+      /<link\s+[^>]*href\s*=\s*["']([^"']+)["'][^>]*rel\s*=\s*["']canonical["'][^>]*>/i
+    );
+    if (canonicalMatch?.[1]) {
+      try {
+        const resolvedCanon = new URL(decodeHtmlEntities(canonicalMatch[1].trim()), pageUrl);
+        const origHost = new URL(pageUrl).hostname.toLowerCase().replace(/^www\./, '');
+        const canonHost = resolvedCanon.hostname.toLowerCase().replace(/^www\./, '');
+        if (
+          isSafePublicRecipeUrl(resolvedCanon.toString()) &&
+          (canonHost === origHost || canonHost.endsWith(`.${origHost}`) || origHost.endsWith(`.${canonHost}`))
+        ) {
+          canonicalUrl = resolvedCanon.toString();
+        }
+      } catch {
+        // keep pageUrl
+      }
+    }
+
+    const schemaNodes = extractSchemaOrgRecipeNodes(html);
+    const hasRecipeSchema = schemaNodes.length > 0;
+
+    // Title priority: Schema Recipe.name -> og:title -> <title> -> fallback
+    let title = '';
+    for (const node of schemaNodes) {
+      if (typeof node.name === 'string' && node.name.trim().length >= 2) {
+        title = decodeHtmlEntities(node.name).trim();
+        break;
+      }
+    }
+    if (!title) {
+      const ogTitle =
+        html.match(/<meta\s+[^>]*property\s*=\s*["']og:title["'][^>]*content\s*=\s*["']([^"']+)["'][^>]*>/i) ||
+        html.match(/<meta\s+[^>]*content\s*=\s*["']([^"']+)["'][^>]*property\s*=\s*["']og:title["'][^>]*>/i);
+      if (ogTitle?.[1]) title = decodeHtmlEntities(ogTitle[1]).trim();
+    }
+    if (!title) {
+      const titleTag = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      if (titleTag?.[1]) title = decodeHtmlEntities(titleTag[1].replace(/\s+/g, ' ')).trim();
+    }
+    if (!title && opts?.fallbackTitle) {
+      title = opts.fallbackTitle.trim();
+    }
+    // Trim common site-name suffixes ("Lemon Drizzle Cake | BBC Good Food")
+    title = title
+      .replace(/\s+(?:\||—|–|-)\s+[^|—–-]{2,45}$/, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 95);
+
+    const images: string[] = [];
+    const seen = new Set<string>();
+    const addImg = (raw: string | undefined) => {
+      if (!raw || images.length >= maxImages) return;
+      const key = normalizeImageDedupeKey(raw);
+      if (seen.has(key)) return;
+      seen.add(key);
+      images.push(raw);
+    };
+
+    for (const node of schemaNodes) {
+      for (const img of extractAllSchemaNodeImages(node, canonicalUrl)) {
+        addImg(img);
+        if (images.length >= maxImages) break;
+      }
+    }
+
+    // OpenGraph / Twitter meta images
+    const metaTags = html.match(/<meta\s+[^>]*>/gi) || [];
+    const metaByKey = new Map<string, string[]>();
+    const preferredMeta = ['og:image:secure_url', 'og:image', 'twitter:image', 'twitter:image:src'];
+    for (const tag of metaTags) {
+      const keyMatch = tag.match(/\b(?:property|name)\s*=\s*["']([^"']+)["']/i);
+      const contentMatch = tag.match(/\bcontent\s*=\s*["']([^"']+)["']/i);
+      if (!keyMatch || !contentMatch) continue;
+      const key = keyMatch[1].trim().toLowerCase();
+      if (!preferredMeta.includes(key)) continue;
+      const resolved = resolveCandidateImageUrl(contentMatch[1], canonicalUrl);
+      if (!resolved) continue;
+      const list = metaByKey.get(key) || [];
+      list.push(resolved);
+      metaByKey.set(key, list);
+    }
+    for (const key of preferredMeta) {
+      for (const img of metaByKey.get(key) || []) {
+        addImg(img);
+      }
+    }
+
+    // For explicit pasted URLs, also collect large <img> tags from page content
+    if (includeBodyImgs && images.length < maxImages) {
+      const bodyOnly = html
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<(?:header|nav|footer)[\s\S]*?<\/(?:header|nav|footer)>/gi, ' ');
+      const imgTags = bodyOnly.match(/<img\s+[^>]*>/gi) || [];
+      for (const tag of imgTags.slice(0, 120)) {
+        if (images.length >= maxImages) break;
+        const widthAttr = tag.match(/\bwidth\s*=\s*["']?(\d{1,4})/i);
+        const heightAttr = tag.match(/\bheight\s*=\s*["']?(\d{1,4})/i);
+        const w = widthAttr ? Number(widthAttr[1]) : 0;
+        const h = heightAttr ? Number(heightAttr[1]) : 0;
+        if ((w > 0 && w < 220) || (h > 0 && h < 160)) continue;
+
+        let chosenSrc: string | undefined;
+        const srcsetMatch = tag.match(/\b(?:data-srcset|srcset)\s*=\s*["']([^"']+)["']/i);
+        if (srcsetMatch?.[1]) {
+          // Pick largest width candidate up to ~1200w
+          const entries = srcsetMatch[1]
+            .split(',')
+            .map((part) => part.trim().split(/\s+/))
+            .filter((p) => p[0])
+            .map((p) => ({
+              url: p[0],
+              width: p[1] && p[1].endsWith('w') ? parseInt(p[1], 10) || 0 : 0,
+            }))
+            .sort((a, b) => b.width - a.width);
+          const ideal = entries.find((e) => e.width >= 400 && e.width <= 1400) || entries[0];
+          if (ideal) chosenSrc = ideal.url;
+        }
+        if (!chosenSrc) {
+          const srcMatch =
+            tag.match(/\b(?:data-lazy-src|data-src|data-original|src)\s*=\s*["']([^"']+)["']/i);
+          if (srcMatch?.[1]) chosenSrc = srcMatch[1];
+        }
+        const resolved = resolveCandidateImageUrl(chosenSrc, canonicalUrl);
+        if (resolved) addImg(resolved);
+      }
+    }
+
+    return {
+      canonicalUrl,
+      title: title || cleanDisplayDomain(canonicalUrl),
+      hasRecipeSchema,
+      images,
+    };
+  }
+
+  function registerWebPhotoCandidate(entry: {
+    imageUrl: string;
+    pageUrl?: string;
+    refererUrl?: string;
+    title: string;
+    sourceDomain: string;
+    sourceKind: WebPhotoSourceKind;
+  }): PublicWebPhotoCandidate {
+    const now = Date.now();
+    // Prune expired / oldest entries when hitting cap
+    if (webPhotoCandidateCache.size >= MAX_WEB_PHOTO_TOKENS) {
+      for (const [tok, val] of webPhotoCandidateCache) {
+        if (val.expiresAt <= now) {
+          webPhotoCandidateCache.delete(tok);
+          webPhotoUrlToToken.delete(`${val.imageUrl}|${val.pageUrl || ''}`);
+        }
+      }
+      while (webPhotoCandidateCache.size >= MAX_WEB_PHOTO_TOKENS) {
+        const oldestKey = webPhotoCandidateCache.keys().next().value;
+        if (!oldestKey) break;
+        const oldVal = webPhotoCandidateCache.get(oldestKey);
+        webPhotoCandidateCache.delete(oldestKey);
+        if (oldVal) webPhotoUrlToToken.delete(`${oldVal.imageUrl}|${oldVal.pageUrl || ''}`);
+      }
+    }
+
+    const dedupeKey = `${entry.imageUrl}|${entry.pageUrl || ''}`;
+    const existingTok = webPhotoUrlToToken.get(dedupeKey);
+    if (existingTok) {
+      const existing = webPhotoCandidateCache.get(existingTok);
+      if (existing && existing.expiresAt > now) {
+        existing.expiresAt = now + WEB_PHOTO_CACHE_TTL_MS;
+        return {
+          token: existing.token,
+          previewUrl: `/api/recipes/photo-preview?token=${encodeURIComponent(existing.token)}`,
+          title: entry.title || existing.title,
+          sourceDomain: entry.sourceDomain || existing.sourceDomain,
+          sourceKind: existing.sourceKind,
+          ...(existing.pageUrl ? { pageUrl: existing.pageUrl } : {}),
+        };
+      }
+    }
+
+    const token = crypto.randomBytes(12).toString('base64url');
+    const cleanPageUrl =
+      entry.sourceKind === 'recipe_site' || entry.sourceKind === 'saved_page'
+        ? sanitizeCanonicalSourceUrl(entry.pageUrl)
+        : undefined;
+
+    const stored: StoredWebPhotoCandidate = {
+      token,
+      imageUrl: entry.imageUrl,
+      pageUrl: cleanPageUrl,
+      refererUrl: entry.refererUrl || cleanPageUrl,
+      title: entry.title.slice(0, 95),
+      sourceDomain: entry.sourceDomain.slice(0, 70),
+      sourceKind: entry.sourceKind,
+      expiresAt: now + WEB_PHOTO_CACHE_TTL_MS,
+    };
+    webPhotoCandidateCache.set(token, stored);
+    webPhotoUrlToToken.set(dedupeKey, token);
+
+    return {
+      token,
+      previewUrl: `/api/recipes/photo-preview?token=${encodeURIComponent(token)}`,
+      title: stored.title,
+      sourceDomain: stored.sourceDomain,
+      sourceKind: stored.sourceKind,
+      ...(stored.pageUrl ? { pageUrl: stored.pageUrl } : {}),
+    };
+  }
+
+  async function downloadVerifiedBitmap(
+    imageUrl: string,
+    refererUrl?: string,
+    timeoutMs = 7_500
+  ): Promise<{ buffer: Buffer; mimeType: string } | null> {
+    const attempt = async (sendReferer: boolean) => {
+      const headers: Record<string, string> = {
+        'User-Agent': BROWSER_HTML_HEADERS['User-Agent'],
+        Accept: 'image/jpeg,image/png,image/webp;q=0.9,*/*;q=0.1',
+        'Accept-Language': 'en-GB,en;q=0.9',
+      };
+      if (sendReferer && refererUrl) {
+        try {
+          headers.Referer = `${new URL(refererUrl).origin}/`;
+        } catch {
+          // skip invalid referer
+        }
+      }
+      const fetched = await safeFetchPublic(imageUrl, {
+        timeoutMs,
+        headers,
+        requireHttps: true,
+        maxRedirects: 5,
+      });
+      if (!fetched) return null;
+      if (!fetched.response.ok) {
+        try {
+          await fetched.response.body?.cancel();
+        } catch {
+          // ignore
+        }
+        return { status: fetched.response.status, buffer: null, mimeType: null };
+      }
+      const rawCt = String(fetched.response.headers.get('content-type') || '')
+        .toLowerCase()
+        .split(';')[0]
+        .trim();
+      if (rawCt && (!rawCt.startsWith('image/') || rawCt.includes('svg'))) {
+        try {
+          await fetched.response.body?.cancel();
+        } catch {
+          // ignore
+        }
+        return null;
+      }
+      const buf = await readResponseBufferCapped(fetched.response, MAX_WEB_PHOTO_BYTES);
+      if (!buf) return null;
+      const magicMime = detectBitmapMime(buf);
+      if (!magicMime) return null;
+      return { status: fetched.response.status, buffer: buf, mimeType: magicMime };
+    };
+
+    const first = await attempt(Boolean(refererUrl));
+    if (first?.buffer && first.mimeType) {
+      return { buffer: first.buffer, mimeType: first.mimeType };
+    }
+    // Retry once with toggled Referer when a CDN responds 403/401
+    if (refererUrl && first && (first.status === 403 || first.status === 401)) {
+      const retry = await attempt(false);
+      if (retry?.buffer && retry.mimeType) {
+        return { buffer: retry.buffer, mimeType: retry.mimeType };
+      }
+    }
+    return null;
+  }
+
+  function buildSuggestedBroadQuery(raw: string): string | undefined {
+    const cleaned = raw
+      .replace(/\b(bbc\s+good\s+food|good\s+food|pinch\s+of\s+nom|bored\s+of\s+lunch|recipetin\s+eats|allrecipes|sally'?s\s+baking|jamie\s+oliver|mary\s+berry|nigella|gordon\s+ramsay|delia|tesco|sainsbury'?s|waitrose|asda|morrisons|m&s|aldi|lidl|mob\s+kitchen)\b/gi, ' ')
+      .replace(/\(([^)]{1,30})\)/g, ' ')
+      .replace(/\b(recipe|recipes|uk|copycat|cinnamon[- ]?free|gluten[- ]?free|dairy[- ]?free|air\s+fryer|slow\s+cooker|instant\s+pot|best\s+ever|ultimate|homemade|mam'?s|mum'?s|nan'?s)\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned.length >= 3 && cleaned.toLowerCase() !== raw.trim().toLowerCase()) {
+      return cleaned.slice(0, 70);
+    }
+    const words = raw.trim().split(/\s+/).filter(Boolean);
+    if (words.length >= 4) {
+      return words.slice(-3).join(' ').slice(0, 70);
+    }
+    return undefined;
+  }
+
+  app.get('/api/recipes/web-photos', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q : '';
+    const exactQuery = rawQuery.replace(/\s+/g, ' ').trim().slice(0, 140);
+    if (exactQuery.length < 2) {
+      res.status(400).json({ error: 'Please enter a dish name to search photos.' });
+      return;
+    }
+
+    const rawIngredients =
+      typeof req.query.ingredients === 'string' ? req.query.ingredients : '';
+    const ingredientHints = rawIngredients
+      .split(',')
+      .map((s) => s.replace(/\s+/g, ' ').trim())
+      .filter((s) => s.length >= 2 && s.length <= 40)
+      .slice(0, 4);
+
+    const rawSourceUrl =
+      typeof req.query.sourceUrl === 'string' ? req.query.sourceUrl.trim().slice(0, 500) : '';
+
+    const fetchPageCandidates = async (
+      targetUrl: string,
+      sourceKind: 'saved_page' | 'recipe_site',
+      fallbackTitle?: string,
+      maxImages = 1
+    ): Promise<Array<{
+      imageUrl: string;
+      pageUrl?: string;
+      refererUrl: string;
+      title: string;
+      sourceDomain: string;
+      sourceKind: WebPhotoSourceKind;
+      hasRecipeSchema: boolean;
+    }>> => {
+      const fetched = await safeFetchPublic(targetUrl, {
+        timeoutMs: 4_800,
+        headers: BROWSER_HTML_HEADERS,
+        requireHttps: false,
+        maxRedirects: 5,
+      });
+      if (!fetched || !fetched.response.ok) {
+        try {
+          await fetched?.response.body?.cancel();
+        } catch {
+          // ignore
+        }
+        return [];
+      }
+      const ct = String(fetched.response.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('text/html') && !ct.includes('application/xhtml')) {
+        try {
+          await fetched.response.body?.cancel();
+        } catch {
+          // ignore
+        }
+        return [];
+      }
+      const finalStr = fetched.finalUrl.toString();
+      const finalHost = fetched.finalUrl.hostname.toLowerCase();
+      if (
+        sourceKind === 'recipe_site' &&
+        SKIP_SEARCH_DOMAINS.some((d) => finalHost === d || finalHost.endsWith(`.${d}`))
+      ) {
+        try {
+          await fetched.response.body?.cancel();
+        } catch {
+          // ignore
+        }
+        return [];
+      }
+
+      const html = await readResponseHtmlPrefix(fetched.response, 550_000);
+      if (html.length < 200) return [];
+
+      const extracted = extractDishImagesFromHtml(html, finalStr, {
+        includeBodyImgs: false,
+        maxImages,
+        fallbackTitle,
+      });
+      if (extracted.images.length === 0) return [];
+
+      const canonHost = cleanDisplayDomain(extracted.canonicalUrl);
+      const isWikiOrOpen =
+        canonHost.endsWith('wikipedia.org') || canonHost.endsWith('wikimedia.org');
+      const effectiveKind: WebPhotoSourceKind =
+        sourceKind === 'saved_page'
+          ? 'saved_page'
+          : isWikiOrOpen
+            ? 'open_photo'
+            : 'recipe_site';
+
+      return extracted.images.map((imageUrl) => ({
+        imageUrl,
+        pageUrl: effectiveKind === 'open_photo' ? undefined : extracted.canonicalUrl,
+        refererUrl: extracted.canonicalUrl,
+        title: extracted.title || fallbackTitle || exactQuery,
+        sourceDomain: isWikiOrOpen ? 'Wikipedia' : canonHost,
+        sourceKind: effectiveKind,
+        hasRecipeSchema: extracted.hasRecipeSchema,
+      }));
+    };
+
+    const discoverViaGoogleSearch = async (): Promise<Array<{ uri: string; title: string }>> => {
+      const ai = getGeminiClient();
+      if (!ai) return [];
+
+      const searchLine =
+        ingredientHints.length > 0
+          ? `${exactQuery} (key ingredients: ${ingredientHints.join(', ')})`
+          : exactQuery;
+
+      const prompt = `Find 8 to 10 distinct public recipe webpages on Google Search that closely match this exact dish: "${searchLine}".
+Prioritise exact title, chef, brand, or website matches (including UK recipe sites if relevant, such as BBC Good Food, Pinch of Nom, Bored of Lunch, RecipeTin Eats, Delicious, Olive, supermarket recipe pages, or the exact author mentioned).
+List the matching recipe titles briefly in plain text.`;
+
+      const runGrounded = async (model: string, useLowThinking: boolean, timeoutMs: number) =>
+        withTimeoutPromise(
+          ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              tools: [{ googleSearch: {} }],
+              ...(useLowThinking
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : {}),
+            },
+          }),
+          timeoutMs,
+          `web-photos:${model}`
+        );
+
+      let response;
+      try {
+        response = await runGrounded('gemini-4-hydrogen', true, 7_500);
+      } catch {
+        try {
+          response = await runGrounded('gemini-3.1-flash-lite', false, 7_500);
+        } catch {
+          return [];
+        }
+      }
+
+      const chunks = response?.candidates?.[0]?.groundingMetadata?.groundingChunks;
+      if (!Array.isArray(chunks)) return [];
+
+      const seenUris = new Set<string>();
+      const hits: Array<{ uri: string; title: string }> = [];
+      for (const chunk of chunks) {
+        const web = (chunk as { web?: { uri?: string; title?: string } })?.web;
+        const uri = typeof web?.uri === 'string' ? web.uri.trim() : '';
+        if (!uri || seenUris.has(uri)) continue;
+        const parsed = isSafePublicRecipeUrl(uri);
+        if (!parsed) continue;
+        const host = parsed.hostname.toLowerCase();
+        if (SKIP_SEARCH_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`))) continue;
+        seenUris.add(uri);
+        hits.push({
+          uri: parsed.toString(),
+          title: typeof web?.title === 'string' ? web.title.trim().slice(0, 95) : exactQuery,
+        });
+        if (hits.length >= 10) break;
+      }
+      return hits;
+    };
+
+    const searchMealDbExact = async (term: string) => {
+      const fetched = await safeFetchPublic(
+        `https://www.themealdb.com/api/json/v1/1/search.php?s=${encodeURIComponent(term)}`,
+        {
+          timeoutMs: 4_500,
+          headers: { 'User-Agent': 'aistudio-build', Accept: 'application/json' },
+          requireHttps: true,
+        }
+      );
+      if (!fetched || !fetched.response.ok) return [];
+      const json = (await fetched.response.json().catch(() => null)) as {
+        meals?: Array<{ strMeal?: string; strMealThumb?: string }> | null;
+      } | null;
+      const meals = Array.isArray(json?.meals) ? json.meals : [];
+      const out: Array<{
+        imageUrl: string;
+        title: string;
+        sourceDomain: string;
+        sourceKind: WebPhotoSourceKind;
+      }> = [];
+      for (const m of meals.slice(0, 4)) {
+        const rawUrl = String(m.strMealThumb || '').trim();
+        const safe = isSafePublicRecipeUrl(rawUrl);
+        if (!safe || safe.protocol !== 'https:') continue;
+        out.push({
+          imageUrl: safe.toString(),
+          title: String(m.strMeal || term).trim().slice(0, 90),
+          sourceDomain: 'TheMealDB',
+          sourceKind: 'open_photo',
+        });
+      }
+      return out;
+    };
+
+    const searchWikimediaExact = async (term: string) => {
+      const apiUrl = new URL('https://commons.wikimedia.org/w/api.php');
+      apiUrl.searchParams.set('action', 'query');
+      apiUrl.searchParams.set('generator', 'search');
+      apiUrl.searchParams.set('gsrnamespace', '6');
+      apiUrl.searchParams.set('gsrlimit', '12');
+      apiUrl.searchParams.set('gsrsearch', `${term} filetype:bitmap`);
+      apiUrl.searchParams.set('prop', 'imageinfo');
+      apiUrl.searchParams.set('iiprop', 'url|mime|size');
+      apiUrl.searchParams.set('iiurlwidth', '640');
+      apiUrl.searchParams.set('format', 'json');
+
+      const fetched = await safeFetchPublic(apiUrl.toString(), {
+        timeoutMs: 5_000,
+        headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+        requireHttps: true,
+      });
+      if (!fetched || !fetched.response.ok) return [];
+      const json = (await fetched.response.json().catch(() => null)) as {
+        query?: {
+          pages?: Record<
+            string,
+            {
+              title?: string;
+              imageinfo?: Array<{
+                url?: string;
+                thumburl?: string;
+                mime?: string;
+                width?: number;
+                height?: number;
+              }>;
+            }
+          >;
+        };
+      } | null;
+      const pages = json?.query?.pages ? Object.values(json.query.pages) : [];
+      const queryTokens = term
+        .toLowerCase()
+        .split(/\s+/)
+        .map((w) => w.replace(/[^a-z0-9]/g, ''))
+        .filter((w) => w.length >= 3);
+
+      const scored: Array<{
+        imageUrl: string;
+        title: string;
+        score: number;
+      }> = [];
+
+      for (const page of pages) {
+        const info = page.imageinfo?.[0];
+        if (!info) continue;
+        const mime = String(info.mime || '').toLowerCase();
+        if (mime !== 'image/jpeg' && mime !== 'image/png' && mime !== 'image/webp') continue;
+        const rawThumb = String(info.thumburl || info.url || '').trim();
+        const safe = isSafePublicRecipeUrl(rawThumb);
+        if (!safe || safe.hostname.toLowerCase() !== 'upload.wikimedia.org') continue;
+        const titleClean = String(page.title || term)
+          .replace(/^File:/i, '')
+          .replace(/\.(jpe?g|png|webp)$/i, '')
+          .replace(/[_]+/g, ' ')
+          .trim();
+        if (
+          /\b(logo|icon|map|flag|diagram|nutrition|barcode|screenshot|poster|advert|menu|sign|coat of arms|portrait|building|statue|stamp|book cover)\b/i.test(
+            titleClean
+          )
+        ) {
+          continue;
+        }
+        const lower = titleClean.toLowerCase();
+        let score = 0;
+        for (const tok of queryTokens) {
+          if (lower.includes(tok)) score += 2;
+        }
+        if (queryTokens.length >= 2 && score === 0) continue;
+        scored.push({
+          imageUrl: safe.toString(),
+          title: titleClean.slice(0, 90) || term,
+          score,
+        });
+      }
+
+      scored.sort((a, b) => b.score - a.score);
+      return scored.slice(0, 6).map((item) => ({
+        imageUrl: item.imageUrl,
+        title: item.title,
+        sourceDomain: 'Wikimedia Commons',
+        sourceKind: 'open_photo' as WebPhotoSourceKind,
+      }));
+    };
+
+    const searchOpenverse = async (term: string) => {
+      const apiUrl = new URL('https://api.openverse.org/v1/images/');
+      apiUrl.searchParams.set('q', term);
+      apiUrl.searchParams.set('page_size', '8');
+      apiUrl.searchParams.set('mature', 'false');
+      apiUrl.searchParams.set('extension', 'jpg,png,webp');
+
+      const fetched = await safeFetchPublic(apiUrl.toString(), {
+        timeoutMs: 4_800,
+        headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+        requireHttps: true,
+      });
+      if (!fetched || !fetched.response.ok) return [];
+      const json = (await fetched.response.json().catch(() => null)) as {
+        results?: Array<{
+          title?: string;
+          url?: string;
+          thumbnail?: string;
+          source?: string;
+          width?: number;
+          height?: number;
+        }>;
+      } | null;
+      const rows = Array.isArray(json?.results) ? json.results : [];
+      const out: Array<{
+        imageUrl: string;
+        title: string;
+        sourceDomain: string;
+        sourceKind: WebPhotoSourceKind;
+      }> = [];
+      for (const row of rows) {
+        if ((row.width && row.width < 260) || (row.height && row.height < 180)) continue;
+        const candidateUrl = resolveCandidateImageUrl(row.url || row.thumbnail);
+        if (!candidateUrl) continue;
+        const titleClean = String(row.title || term).replace(/\s+/g, ' ').trim();
+        if (
+          /\b(logo|icon|map|flag|diagram|nutrition|barcode|screenshot|poster|advert|menu|sign|book cover|portrait)\b/i.test(
+            titleClean
+          )
+        ) {
+          continue;
+        }
+        const sourceName =
+          row.source === 'flickr'
+            ? 'Openverse · Flickr'
+            : row.source === 'wikimedia'
+              ? 'Wikimedia Commons'
+              : 'Openverse';
+        out.push({
+          imageUrl: candidateUrl,
+          title: titleClean.slice(0, 90) || term,
+          sourceDomain: sourceName,
+          sourceKind: 'open_photo',
+        });
+        if (out.length >= 6) break;
+      }
+      return out;
+    };
+
+    // Fast parallel discovery across popular UK & home-cooking recipe websites
+    // Honors explicit site mentions (e.g. "BBC Good Food", "Pinch of Nom", "Bored of Lunch", "RecipeTin Eats")
+    // and keeps real recipe photos & canonical links fast even if Google grounding hits temporary high demand.
+    const searchDirectRecipeSites = async (
+      query: string,
+      maxPerSite = 2
+    ): Promise<Array<{ uri: string; title: string; priority: number }>> => {
+      const lower = query.toLowerCase();
+      const siteDefs: Array<{
+        id: string;
+        mentionPattern: RegExp;
+        buildSearchUrl: (q: string) => string;
+        extractUrls: (html: string) => string[];
+      }> = [
+        {
+          id: 'bbcgoodfood',
+          mentionPattern: /\b(bbc\s+good\s+food|bbcgoodfood|good\s+food)\b/gi,
+          buildSearchUrl: (q) =>
+            `https://www.bbcgoodfood.com/search?q=${encodeURIComponent(q)}`,
+          extractUrls: (html) => {
+            const fullMatches =
+              html.match(/https:\/\/www\.bbcgoodfood\.com\/recipes\/[a-z0-9][a-z0-9-]+/gi) || [];
+            const body = html.replace(
+              /<(?:header|nav|footer)[\s\S]*?<\/(?:header|nav|footer)>/gi,
+              ' '
+            );
+            const relMatches = (
+              body.match(/href=["'](\/recipes\/[a-z0-9][a-z0-9-]+)["']/gi) || []
+            ).map((m) => `https://www.bbcgoodfood.com${m.replace(/^href=["']|["']$/gi, '')}`);
+            return [...fullMatches, ...relMatches].filter(
+              (u) => !/\/recipes\/(category|collection|occasion|cuisine|amp)\b/i.test(u)
+            );
+          },
+        },
+        {
+          id: 'bbcfood',
+          mentionPattern: /\b(bbc\s+food|bbc\.co\.uk\/food)\b/gi,
+          buildSearchUrl: (q) =>
+            `https://www.bbc.co.uk/food/search?q=${encodeURIComponent(q)}`,
+          extractUrls: (html) => {
+            const body = html
+              .replace(/<(?:header|nav|footer)[\s\S]*?<\/(?:header|nav|footer)>/gi, ' ');
+            const matches = body.match(/href=["'](\/food\/recipes\/[a-z0-9_]+)["']/gi) || [];
+            return matches
+              .map((m) => m.replace(/^href=["']|["']$/gi, ''))
+              .map((p) => `https://www.bbc.co.uk${p}`);
+          },
+        },
+        {
+          id: 'pinchofnom',
+          mentionPattern: /\b(pinch\s+of\s+nom|pinchofnom)\b/gi,
+          buildSearchUrl: (q) => `https://pinchofnom.com/?s=${encodeURIComponent(q)}`,
+          extractUrls: (html) => {
+            const body = html
+              .replace(/<(?:header|nav|footer)[\s\S]*?<\/(?:header|nav|footer)>/gi, ' ');
+            return body.match(/https:\/\/pinchofnom\.com\/recipes\/[a-z0-9-]+\//gi) || [];
+          },
+        },
+        {
+          id: 'boredoflunch',
+          mentionPattern: /\b(bored\s+of\s+lunch|boredoflunch)\b/gi,
+          buildSearchUrl: (q) => `https://boredoflunch.com/?s=${encodeURIComponent(q)}`,
+          extractUrls: (html) => {
+            const body = html
+              .replace(/<(?:header|nav|footer)[\s\S]*?<\/(?:header|nav|footer)>/gi, ' ');
+            return body.match(/https:\/\/boredoflunch\.com\/recipes\/[a-z0-9-]+\//gi) || [];
+          },
+        },
+        {
+          id: 'recipetineats',
+          mentionPattern: /\b(recipetin\s*eats|recipe\s+tin\s+eats|nagi)\b/gi,
+          buildSearchUrl: (q) =>
+            `https://www.recipetineats.com/?s=${encodeURIComponent(q)}`,
+          extractUrls: (html) => {
+            const found: string[] = [];
+            const rx =
+              /<h2[^>]*class=["'][^"']*entry-title[^"']*["'][^>]*>\s*<a[^>]*href=["'](https:\/\/www\.recipetineats\.com\/[a-z0-9-]+\/)["']/gi;
+            let m: RegExpExecArray | null;
+            while ((m = rx.exec(html)) !== null) {
+              if (m[1]) found.push(m[1]);
+            }
+            return found;
+          },
+        },
+      ];
+
+      const explicitIds = new Set<string>();
+      for (const s of siteDefs) {
+        s.mentionPattern.lastIndex = 0;
+        if (s.mentionPattern.test(lower)) explicitIds.add(s.id);
+      }
+
+      const activeSites =
+        explicitIds.size > 0
+          ? siteDefs.filter((s) => explicitIds.has(s.id))
+          : siteDefs.slice(0, 4); // BBC Good Food, BBC Food, Pinch of Nom, Bored of Lunch + RecipeTin below
+
+      const targetSites = explicitIds.size > 0 ? activeSites : siteDefs;
+
+      const results = await Promise.all(
+        targetSites.map(async (site) => {
+          const isExplicit = explicitIds.has(site.id);
+          const siteQuery = isExplicit
+            ? query.replace(site.mentionPattern, ' ').replace(/\s+/g, ' ').trim() || query
+            : query;
+          const queryWords = siteQuery
+            .toLowerCase()
+            .split(/\s+/)
+            .map((w) => w.replace(/[^a-z0-9]/g, ''))
+            .filter((w) => w.length >= 3 && w !== 'recipe' && w !== 'recipes' && w !== 'with');
+
+          const fetched = await safeFetchPublic(site.buildSearchUrl(siteQuery), {
+            timeoutMs: 4_200,
+            headers: BROWSER_HTML_HEADERS,
+            requireHttps: true,
+            maxRedirects: 3,
+          });
+          if (!fetched || !fetched.response.ok) {
+            try {
+              await fetched?.response.body?.cancel();
+            } catch {
+              // ignore
+            }
+            return [];
+          }
+          const html = await readResponseHtmlPrefix(fetched.response, 420_000);
+          const rawUrls = [...new Set(site.extractUrls(html))];
+          const limit = isExplicit ? Math.max(maxPerSite, 4) : maxPerSite;
+
+          const ranked = rawUrls
+            .map((uri) => {
+              const slug = uri.toLowerCase();
+              let score = 0;
+              for (const w of queryWords) {
+                if (slug.includes(w)) score += 2;
+              }
+              return { uri, score };
+            })
+            .filter((item) => queryWords.length === 0 || item.score > 0 || isExplicit)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, limit);
+
+          return ranked.map((item) => ({
+            uri: item.uri,
+            title: siteQuery,
+            priority: (isExplicit ? 20 : 0) + item.score,
+          }));
+        })
+      );
+
+      return results.flat().sort((a, b) => b.priority - a.priority);
+    };
+
+    try {
+      const savedPageTask = rawSourceUrl
+        ? fetchPageCandidates(rawSourceUrl, 'saved_page', exactQuery, 2)
+        : Promise.resolve([]);
+
+      const directSitesQuery =
+        ingredientHints.length > 0
+          ? `${exactQuery} ${ingredientHints.slice(0, 2).join(' ')}`.slice(0, 140)
+          : exactQuery;
+
+      const [savedPageHits, groundingHits, directSiteHits] = await Promise.all([
+        savedPageTask,
+        discoverViaGoogleSearch(),
+        searchDirectRecipeSites(directSitesQuery, 2),
+      ]);
+
+      // Combine Google Search grounding hits + direct recipe site hits (deduped by URL)
+      const seenPageUris = new Set<string>();
+      const pagesToInspect: Array<{ uri: string; title: string; priority: number }> = [];
+      for (const hit of groundingHits) {
+        const key = hit.uri.toLowerCase();
+        if (seenPageUris.has(key)) continue;
+        seenPageUris.add(key);
+        pagesToInspect.push({ uri: hit.uri, title: hit.title, priority: 15 });
+      }
+      for (const hit of directSiteHits) {
+        const key = hit.uri.toLowerCase();
+        if (seenPageUris.has(key)) continue;
+        seenPageUris.add(key);
+        pagesToInspect.push(hit);
+      }
+      pagesToInspect.sort((a, b) => b.priority - a.priority);
+
+      // Fetch discovered recipe webpages in parallel
+      const pageResultsNested = await Promise.all(
+        pagesToInspect.slice(0, 10).map((hit) =>
+          fetchPageCandidates(hit.uri, 'recipe_site', hit.title, 1)
+        )
+      );
+
+      // Rank structured Schema.org Recipe pages and query-token title matches ahead of loose hits
+      const queryTokensForRank = exactQuery
+        .toLowerCase()
+        .split(/\s+/)
+        .map((w) => w.replace(/[^a-z0-9]/g, ''))
+        .filter((w) => w.length >= 3 && w !== 'recipe' && w !== 'recipes');
+
+      const scoreSiteHit = (h: { title: string; sourceDomain: string; hasRecipeSchema: boolean }) => {
+        const hay = `${h.title} ${h.sourceDomain}`.toLowerCase();
+        let s = h.hasRecipeSchema ? 5 : 0;
+        for (const tok of queryTokensForRank) {
+          if (hay.includes(tok)) s += 3;
+        }
+        return s;
+      };
+
+      const flatSiteHits = pageResultsNested
+        .flat()
+        .sort((a, b) => scoreSiteHit(b) - scoreSiteHit(a));
+
+      const seenImg = new Set<string>();
+      const domainCounts = new Map<string, number>();
+      const recipeSitePhotos: PublicWebPhotoCandidate[] = [];
+      const openPhotos: PublicWebPhotoCandidate[] = [];
+
+      // Allow up to 4 per domain if user explicitly named that site, otherwise diversify (up to 2)
+      const explicitDomainMatch =
+        /\b(bbc\s+good\s+food|bbc\s+food|pinch\s+of\s+nom|bored\s+of\s+lunch|recipetin|recipe\s+tin)\b/i.test(
+          exactQuery
+        );
+
+      for (const hit of [...savedPageHits, ...flatSiteHits]) {
+        const imgKey = normalizeImageDedupeKey(hit.imageUrl);
+        if (seenImg.has(imgKey)) continue;
+        const count = domainCounts.get(hit.sourceDomain) || 0;
+        const maxPerDomain =
+          hit.sourceKind === 'saved_page' ? 2 : explicitDomainMatch ? 4 : 2;
+        if (count >= maxPerDomain) continue;
+
+        seenImg.add(imgKey);
+        domainCounts.set(hit.sourceDomain, count + 1);
+        const registered = registerWebPhotoCandidate({
+          imageUrl: hit.imageUrl,
+          pageUrl: hit.pageUrl,
+          refererUrl: hit.refererUrl,
+          title: hit.title,
+          sourceDomain: hit.sourceDomain,
+          sourceKind: hit.sourceKind,
+        });
+        if (hit.sourceKind === 'open_photo') {
+          openPhotos.push(registered);
+        } else {
+          recipeSitePhotos.push(registered);
+        }
+        if (recipeSitePhotos.length >= 10) break;
+      }
+
+      // Open-photo fallback ONLY when recipe website matches yield fewer than 6 photos
+      // Uses exact query (zero silent word-stripping or last-2-words fallback)
+      if (recipeSitePhotos.length < 6) {
+        const [openverseHits, mealExact, wikiExact] = await Promise.all([
+          searchOpenverse(exactQuery),
+          searchMealDbExact(exactQuery),
+          searchWikimediaExact(exactQuery),
+        ]);
+        for (const item of [...openverseHits, ...mealExact, ...wikiExact]) {
+          if (recipeSitePhotos.length + openPhotos.length >= 12) break;
+          const imgKey = normalizeImageDedupeKey(item.imageUrl);
+          if (seenImg.has(imgKey)) continue;
+          seenImg.add(imgKey);
+          openPhotos.push(
+            registerWebPhotoCandidate({
+              imageUrl: item.imageUrl,
+              title: item.title,
+              sourceDomain: item.sourceDomain,
+              sourceKind: 'open_photo',
+            })
+          );
+        }
+      }
+
+      const combined = [...recipeSitePhotos, ...openPhotos].slice(0, 12);
+      const suggestedBroadQuery =
+        combined.length < 3 ? buildSuggestedBroadQuery(exactQuery) : undefined;
+
+      res.json({
+        query: exactQuery,
+        googleMatchedCount: recipeSitePhotos.length,
+        fallbackCount: openPhotos.length,
+        usedGoogleSearch: Boolean(getGeminiClient()),
+        ...(suggestedBroadQuery ? { suggestedBroadQuery } : {}),
+        photos: combined,
+      });
+    } catch {
+      res.status(502).json({ error: 'Could not search web recipe photos right now.' });
+    }
+  });
+
+  // Safe token-backed thumbnail preview proxy (prevents hotlink breakage without open-proxy abuse)
+  app.get('/api/recipes/photo-preview', async (req, res) => {
+    const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    if (!token || !/^[A-Za-z0-9_-]{8,64}$/.test(token)) {
+      res.status(400).end();
+      return;
+    }
+    const stored = webPhotoCandidateCache.get(token);
+    if (!stored || stored.expiresAt <= Date.now()) {
+      webPhotoCandidateCache.delete(token);
+      res.status(404).end();
+      return;
+    }
+
+    const result = await downloadVerifiedBitmap(stored.imageUrl, stored.refererUrl, 6_500);
+    if (!result) {
+      res.status(502).end();
+      return;
+    }
+
+    res.setHeader('Content-Type', result.mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'");
+    res.setHeader('Cache-Control', 'private, max-age=900');
+    res.send(result.buffer);
+  });
+
+  // Manual backup: inspect a user-pasted direct image URL OR full recipe webpage URL
+  app.post('/api/recipes/inspect-photo-url', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim().slice(0, 1000) : '';
+    if (!rawUrl) {
+      res.status(400).json({ error: 'Paste a public image link or recipe webpage URL first.' });
+      return;
+    }
+
+    const initialSafe = await validatePublicWebUrl(rawUrl, false);
+    if (!initialSafe) {
+      res.status(400).json({
+        error: 'Please enter a valid public web address starting with https://.',
+      });
+      return;
+    }
+
+    const fetched = await safeFetchPublic(initialSafe.toString(), {
+      timeoutMs: 8_500,
+      headers: {
+        'User-Agent': BROWSER_HTML_HEADERS['User-Agent'],
+        Accept: 'image/jpeg,image/png,image/webp,text/html,application/xhtml+xml;q=0.9,*/*;q=0.1',
+        'Accept-Language': 'en-GB,en;q=0.9',
+      },
+      requireHttps: false,
+      maxRedirects: 5,
+    });
+
+    if (!fetched || !fetched.response.ok) {
+      try {
+        await fetched?.response.body?.cancel();
+      } catch {
+        // ignore
+      }
+      const statusNote = fetched ? ` (HTTP ${fetched.response.status})` : '';
+      res.status(502).json({
+        error: `That website blocked automatic loading${statusNote}. Try saving the image to your device or picking another link.`,
+      });
+      return;
+    }
+
+    const finalStr = fetched.finalUrl.toString();
+    const domain = cleanDisplayDomain(finalStr);
+    const ct = String(fetched.response.headers.get('content-type') || '')
+      .toLowerCase()
+      .split(';')[0]
+      .trim();
+
+    if (ct.startsWith('image/')) {
+      if (ct.includes('svg')) {
+        try {
+          await fetched.response.body?.cancel();
+        } catch {
+          // ignore
+        }
+        res.status(415).json({ error: 'SVG icons cannot be used as dish photos. Please paste a JPG, PNG, or WebP photo link.' });
+        return;
+      }
+      const buf = await readResponseBufferCapped(fetched.response, MAX_WEB_PHOTO_BYTES);
+      if (!buf) {
+        res.status(413).json({ error: 'That image is empty or larger than 4 MB.' });
+        return;
+      }
+      const magicMime = detectBitmapMime(buf);
+      if (!magicMime) {
+        res.status(415).json({ error: 'That link did not return a valid JPG, PNG, or WebP photo.' });
+        return;
+      }
+      const httpsImgUrl = finalStr.replace(/^http:\/\//i, 'https://');
+      const candidate = registerWebPhotoCandidate({
+        imageUrl: httpsImgUrl,
+        title: `Pasted photo (${domain})`,
+        sourceDomain: domain,
+        sourceKind: 'pasted_url',
+      });
+      res.json({
+        kind: 'image',
+        photos: [candidate],
+        mimeType: magicMime,
+        imageBase64: `data:${magicMime};base64,${buf.toString('base64')}`,
+      });
+      return;
+    }
+
+    if (ct.includes('text/html') || ct.includes('application/xhtml') || ct === '') {
+      const html = await readResponseHtmlPrefix(fetched.response, 800_000);
+      const extracted = extractDishImagesFromHtml(html, finalStr, {
+        includeBodyImgs: true,
+        maxImages: 12,
+      });
+      if (extracted.images.length === 0) {
+        res.status(404).json({
+          error: 'No dish photos were found on that webpage. Try copying the direct image address instead.',
+        });
+        return;
+      }
+      const cleanPage = sanitizeCanonicalSourceUrl(extracted.canonicalUrl);
+      const photos = extracted.images.map((imageUrl, idx) =>
+        registerWebPhotoCandidate({
+          imageUrl,
+          pageUrl: cleanPage,
+          refererUrl: extracted.canonicalUrl,
+          title: idx === 0 ? extracted.title : `${extracted.title} (${idx + 1})`,
+          sourceDomain: cleanDisplayDomain(extracted.canonicalUrl),
+          sourceKind: cleanPage ? 'recipe_site' : 'pasted_url',
+        })
+      );
+      res.json({
+        kind: 'page',
+        pageTitle: extracted.title,
+        ...(cleanPage ? { pageUrl: cleanPage } : {}),
+        photos,
+      });
+      return;
+    }
+
+    try {
+      await fetched.response.body?.cancel();
+    } catch {
+      // ignore
+    }
+    res.status(415).json({
+      error: 'Unsupported link type. Paste a recipe webpage link or a direct JPG/PNG/WebP image URL.',
+    });
+  });
+
+  app.post('/api/recipes/fetch-photo', async (req, res) => {
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim().slice(0, 1000) : '';
+
+    let targetImageUrl = '';
+    let refererUrl: string | undefined;
+    let pageUrl: string | undefined;
+    let sourceDomain: string | undefined;
+
+    if (token) {
+      if (!/^[A-Za-z0-9_-]{8,64}$/.test(token)) {
+        res.status(400).json({ error: 'Invalid photo selection.' });
+        return;
+      }
+      const stored = webPhotoCandidateCache.get(token);
+      if (!stored || stored.expiresAt <= Date.now()) {
+        webPhotoCandidateCache.delete(token);
+        res.status(410).json({ error: 'That photo search expired. Tap Search to refresh results.' });
+        return;
+      }
+      targetImageUrl = stored.imageUrl;
+      refererUrl = stored.refererUrl;
+      pageUrl = stored.pageUrl;
+      sourceDomain = stored.sourceDomain;
+    } else if (rawUrl) {
+      const safe = await validatePublicWebUrl(rawUrl, true);
+      if (!safe) {
+        res.status(400).json({ error: 'Please provide a valid public https:// photo link.' });
+        return;
+      }
+      targetImageUrl = safe.toString();
+      sourceDomain = cleanDisplayDomain(targetImageUrl);
+    } else {
+      res.status(400).json({ error: 'Missing photo selection.' });
+      return;
+    }
+
+    const result = await downloadVerifiedBitmap(targetImageUrl, refererUrl, 8_500);
+    if (!result) {
+      res.status(502).json({
+        error:
+          'That website blocked automatic photo download. Try another match or save the photo from Google Images.',
+      });
+      return;
+    }
+
+    res.json({
+      mimeType: result.mimeType,
+      imageBase64: `data:${result.mimeType};base64,${result.buffer.toString('base64')}`,
+      ...(pageUrl ? { pageUrl } : {}),
+      ...(sourceDomain ? { sourceDomain } : {}),
+    });
   });
 
   // ============================================================================
@@ -3661,10 +5758,11 @@ RULES:
      * Fahrenheit temperatures -> Celsius & UK fan equivalent in 'steps' (e.g. "350°F" -> "180°C (160°C fan)", "400°F" -> "200°C (180°C fan)"), and summarize in 'originalTemperatureNote' if converted. Note: standard UK notations like "180C/fan160C/gas 4" can be tidied to "180°C (160°C fan / gas 4)" with isUkConverted = false.
    - Convert US/foreign ingredient names into UK supermarket equivalents in 'item' (and in 'steps'):
      * cilantro -> fresh coriander, zucchini -> courgette, eggplant -> aubergine, arugula -> rocket, scallions -> spring onions, bell pepper -> pepper, all-purpose flour -> plain flour, powdered/confectioners sugar -> icing sugar, granulated sugar -> caster sugar (for baking) or granulated sugar, heavy cream -> double cream, half-and-half -> single cream, cornstarch -> cornflour, baking soda -> bicarbonate of soda, shrimp -> prawns, ground beef -> beef mince, graham crackers -> digestive biscuits, golden raisins -> sultanas, broiler -> grill.
-   - Set 'originalItem' and 'originalAmount' to the source text before conversion.
-   - Set 'isUkConverted' = true whenever measurement or ingredient name was converted from US/non-UK to UK, and set 'ukEquivalentNote' concisely (e.g. "UK swap for zucchini (1 cup ≈ 125g)"). If already standard UK, set 'isUkConverted' = false and 'ukEquivalentNote' = "".
-   - Set 'hasNonUkOrigin' = true if any unit, temperature, or ingredient name was converted from US/non-UK to UK.
-   - Preserve the source steps verbatim (trimmed cleanly) in 'originalSteps' whenever 'hasNonUkOrigin' is true, otherwise return [].
+   - Set 'originalItem' and 'originalAmount' ONLY when the item or amount actually changed during conversion.
+   - NEVER set 'isUkConverted' = true or write explanatory notes (like "UK term for cornstarch" or "British name for zucchini") when the source recipe ALREADY uses British ingredient names (e.g. cornflour, courgette, swede, plain flour, self-raising flour, caster sugar, double cream, spring onions, bicarbonate of soda) or metric amounts (g, kg, ml, l, tbsp, tsp, °C). If already standard UK, set 'isUkConverted' = false, 'ukEquivalentNote' = "", 'originalItem' = "", and 'originalAmount' = "".
+   - Set 'isUkConverted' = true ONLY when a measurement or ingredient name was genuinely changed from US/non-UK to UK, and write 'ukEquivalentNote' as the source conversion (e.g. "Converted from zucchini" or "Metric for 1 cup"), never "UK term for ...".
+   - Set 'hasNonUkOrigin' = true ONLY if at least one unit, temperature, or ingredient name was actually changed from US/non-UK to UK.
+   - Preserve the source steps verbatim (trimmed cleanly) in 'originalSteps' ONLY when at least one step changed, otherwise return [].
 5. VEGETARIAN ALTERNATIVES (keep original recipe ingredients intact so allergy checks stay truthful!):
    - Refer to everything as vegetarian (never label swaps as "vegan" or "plant-based").
    - Do NOT silently remove allergens from the imported recipe's own 'item' list — keep the real recipe ingredients so the user sees accurate allergy warnings.
@@ -3706,7 +5804,7 @@ ${triggerText}
     if (/\b(smoothie|milkshake|latte|chai|juice|cocktail|mocktail|lemonade|hot chocolate)\b/.test(hay)) {
       return 'Drinks & Smoothies';
     }
-    if (/\b(cake|cupcake|brownie|cookie|biscuit|shortbread|tart|crumble|pudding|cheesecake|muffin|scone|flapjack|frosting|icing|dessert|pavlova)\b/.test(hay)) {
+    if (/\b(cake|cupcake|brownie|blondie|cookie|biscuit|shortbread|tart|crumble|pudding|cheesecake|muffin|scone|flapjack|frosting|icing|dessert|pavlova|fudge|truffle|toffee|caramel|rocky road|traybake|meringue|marzipan)\b/.test(hay)) {
       return 'Baking & Desserts';
     }
     if (/\b(pancake|waffle|porridge|overnight oats|granola|omelette|frittata|breakfast|brunch|shakshuka)\b/.test(hay)) {
@@ -3737,13 +5835,48 @@ ${triggerText}
     return 'all';
   }
 
+  const SERVER_UNICODE_FRACTION_MAP: Record<string, string> = {
+    '½': '1/2',
+    '¼': '1/4',
+    '¾': '3/4',
+    '⅓': '1/3',
+    '⅔': '2/3',
+    '⅛': '1/8',
+    '⅜': '3/8',
+    '⅝': '5/8',
+    '⅞': '7/8',
+  };
+
+  function normalizeServerConversionCompareText(raw: unknown): string {
+    if (typeof raw !== 'string') return '';
+    let text = raw.trim().toLowerCase();
+    if (!text) return '';
+    text = text.replace(/[½¼¾⅓⅔⅛⅜⅝⅞]/g, (ch) => ` ${SERVER_UNICODE_FRACTION_MAP[ch] || ch} `);
+    return text
+      .replace(/×/g, 'x')
+      .replace(/\s+/g, ' ')
+      .replace(/[.,;:!?]+$/g, '')
+      .trim();
+  }
+
+  function isGlossOnlyServerConversionNote(note: string): boolean {
+    const cleaned = normalizeServerConversionCompareText(note);
+    if (!cleaned) return false;
+    return (
+      /^(?:uk\s+|british\s+)?(?:term|word|name)\s+for\b/i.test(cleaned) ||
+      /\bis\s+(?:the\s+)?(?:uk|british)\s+(?:term|word|name|spelling)\s+for\b/i.test(cleaned) ||
+      /^(?:already\s+(?:uk|metric)|same\s+(?:as|in\s+uk))\b/i.test(cleaned)
+    );
+  }
+
   function sanitizeImportedRecipeResponse(
     raw: Record<string, unknown>,
     source: 'url' | 'ocr',
     sourceUrl?: string,
     mergeMeta?: {
       id?: string;
-      bookStatus?: 'favourite' | 'try_later';
+      bookStatus?: 'saved' | 'favourite' | 'try_later';
+      rating?: number;
       savedAt?: string;
       notes?: string;
     }
@@ -3765,23 +5898,44 @@ ${triggerText}
     const rawIngs = Array.isArray(raw.ingredients) ? raw.ingredients : [];
     const ingredients = rawIngs
       .filter((i: unknown): i is RawImportedIng => Boolean(i) && typeof i === 'object')
-      .map((ing: RawImportedIng) => ({
-        item: String(ing.item || '').trim().slice(0, 180),
-        amount: String(ing.amount || '').trim().slice(0, 60),
-        section:
-          String(ing.section || '')
-            .replace(/:+$/, '')
-            .trim()
-            .slice(0, 80) || undefined,
-        variation: normalizeVariationValue(ing.variation),
-        originalItem: String(ing.originalItem || '').trim().slice(0, 180) || undefined,
-        originalAmount: String(ing.originalAmount || '').trim().slice(0, 60) || undefined,
-        ukEquivalentNote: String(ing.ukEquivalentNote || '').trim().slice(0, 140) || undefined,
-        isUkConverted: Boolean(ing.isUkConverted),
-        isPlantBased: Boolean(ing.isPlantBased),
-        vegetarianSwap: String(ing.vegetarianSwap || '').trim().slice(0, 140),
-        veganSwap: String(ing.veganSwap || '').trim().slice(0, 140),
-      }))
+      .map((ing: RawImportedIng) => {
+        const cleanItem = String(ing.item || '').trim().slice(0, 180);
+        const cleanAmount = String(ing.amount || '').trim().slice(0, 60);
+        const rawOrigItem = String(ing.originalItem || '').trim().slice(0, 180);
+        const rawOrigAmount = String(ing.originalAmount || '').trim().slice(0, 60);
+        const rawNote = String(ing.ukEquivalentNote || '').trim().slice(0, 140);
+
+        const curItemNorm = normalizeServerConversionCompareText(cleanItem);
+        const origItemNorm = normalizeServerConversionCompareText(rawOrigItem);
+        const curAmountNorm = normalizeServerConversionCompareText(cleanAmount);
+        const origAmountNorm = normalizeServerConversionCompareText(rawOrigAmount);
+
+        const hasItemDiff = Boolean(origItemNorm) && origItemNorm !== curItemNorm;
+        const hasAmountDiff = Boolean(origAmountNorm) && origAmountNorm !== curAmountNorm;
+        const isNoOpConversion =
+          (Boolean(origItemNorm || origAmountNorm) && !hasItemDiff && !hasAmountDiff) ||
+          (isGlossOnlyServerConversionNote(rawNote) && !hasItemDiff && !hasAmountDiff);
+
+        const isMeaningfulUkConverted = Boolean(ing.isUkConverted) && !isNoOpConversion;
+
+        return {
+          item: cleanItem,
+          amount: cleanAmount,
+          section:
+            String(ing.section || '')
+              .replace(/:+$/, '')
+              .trim()
+              .slice(0, 80) || undefined,
+          variation: normalizeVariationValue(ing.variation),
+          originalItem: isMeaningfulUkConverted && rawOrigItem ? rawOrigItem : undefined,
+          originalAmount: isMeaningfulUkConverted && rawOrigAmount ? rawOrigAmount : undefined,
+          ukEquivalentNote: isMeaningfulUkConverted && rawNote ? rawNote : undefined,
+          isUkConverted: isMeaningfulUkConverted,
+          isPlantBased: Boolean(ing.isPlantBased),
+          vegetarianSwap: String(ing.vegetarianSwap || '').trim().slice(0, 140),
+          veganSwap: String(ing.veganSwap || '').trim().slice(0, 140),
+        };
+      })
       .filter((ing) => {
         if (!ing.item) return false;
         // Strip stray section headers mistakenly emitted as ingredients (e.g. "For the frosting:")
@@ -3811,6 +5965,18 @@ ${triggerText}
       .filter((s: string) => s.length > 0)
       .slice(0, 30);
 
+    const curStepsNorm = steps.map((s) => normalizeServerConversionCompareText(s));
+    const origStepsNorm = originalSteps.map((s) => normalizeServerConversionCompareText(s));
+    const hasRealStepDiff =
+      origStepsNorm.length > 0 &&
+      (origStepsNorm.length !== curStepsNorm.length ||
+        origStepsNorm.some((s, idx) => s !== curStepsNorm[idx]));
+
+    const rawTempNote = String(raw.originalTemperatureNote || '').trim().slice(0, 140) || undefined;
+    const hasRealTempConv = Boolean(rawTempNote && /\b\d+\s*°?\s*F\b/i.test(rawTempNote));
+    const hasMeaningfulOrigin =
+      ingredients.some((i) => i.isUkConverted) || hasRealStepDiff || hasRealTempConv;
+
     const prep = Number(raw.prepTimeMinutes);
     const cook = Number(raw.cookTimeMinutes);
     const servings = Number(raw.servings);
@@ -3834,59 +6000,243 @@ ${triggerText}
         steps.length > 0 && stepVariations.some((v) => v !== 'all')
           ? stepVariations
           : undefined,
-      originalSteps: originalSteps.length > 0 ? originalSteps : undefined,
-      hasNonUkOrigin: Boolean(raw.hasNonUkOrigin),
-      originalTemperatureNote:
-        String(raw.originalTemperatureNote || '').trim().slice(0, 140) || undefined,
+      originalSteps: hasRealStepDiff ? originalSteps : undefined,
+      hasNonUkOrigin: hasMeaningfulOrigin,
+      originalTemperatureNote: hasMeaningfulOrigin ? rawTempNote : undefined,
       source,
       sourceUrl,
-      bookStatus: mergeMeta?.bookStatus || ('try_later' as const),
+      bookStatus: mergeMeta?.bookStatus || ('saved' as const),
+      rating:
+        typeof mergeMeta?.rating === 'number' &&
+        Number.isFinite(mergeMeta.rating) &&
+        Math.round(mergeMeta.rating) >= 1 &&
+        Math.round(mergeMeta.rating) <= 5
+          ? Math.round(mergeMeta.rating)
+          : undefined,
       notes: mergeMeta?.notes,
       savedAt: mergeMeta?.savedAt || nowIso,
       updatedAt: nowIso,
     };
   }
 
+  function parseGeminiJsonSafe(rawText: string | undefined): Record<string, unknown> {
+    const trimmed = String(rawText || '').trim();
+    if (!trimmed) return {};
+    try {
+      const direct = JSON.parse(trimmed);
+      return direct && typeof direct === 'object' && !Array.isArray(direct)
+        ? (direct as Record<string, unknown>)
+        : {};
+    } catch {
+      const unfenced = trimmed
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+      try {
+        const parsed = JSON.parse(unfenced);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : {};
+      } catch {
+        const firstBrace = unfenced.indexOf('{');
+        const lastBrace = unfenced.lastIndexOf('}');
+        if (firstBrace !== -1 && lastBrace > firstBrace) {
+          const sliced = JSON.parse(unfenced.slice(firstBrace, lastBrace + 1));
+          return sliced && typeof sliced === 'object' && !Array.isArray(sliced)
+            ? (sliced as Record<string, unknown>)
+            : {};
+        }
+        throw new Error('Received incomplete structured recipe response.');
+      }
+    }
+  }
+
+  function classifyGeminiOcrError(
+    err: unknown,
+    context: 'recipe' | 'label'
+  ): { status: number; error: string; detail: string } {
+    const detail = err instanceof Error ? err.message : String(err || 'OCR failed');
+    const lower = detail.toLowerCase();
+    if (lower.includes('timed out') || lower.includes('timeout') || lower.includes('deadline')) {
+      return {
+        status: 504,
+        error:
+          context === 'recipe'
+            ? 'Scanning took longer than expected. Tap Try Again or switch on AI Deep Scan for styled recipe cards.'
+            : 'Label scanning timed out. Please try again with a closer photo.',
+        detail,
+      };
+    }
+    if (
+      lower.includes('429') ||
+      lower.includes('resource_exhausted') ||
+      lower.includes('quota') ||
+      lower.includes('rate limit')
+    ) {
+      return {
+        status: 429,
+        error: 'The scanner is busy right now. Wait a few seconds and tap Try Again.',
+        detail,
+      };
+    }
+    if (
+      lower.includes('unsupported mime') ||
+      lower.includes('invalid image') ||
+      lower.includes('unable to process input image') ||
+      lower.includes('corrupt')
+    ) {
+      return {
+        status: 400,
+        error: 'That image format could not be read. Try saving or taking a JPEG, PNG, WebP, or PDF.',
+        detail,
+      };
+    }
+    return {
+      status: 502,
+      error:
+        context === 'recipe'
+          ? 'Could not extract the recipe from those files right now. Tap Try Again or try AI Deep Scan.'
+          : 'Could not read the packaging label from that photo. Please try a clearer close-up.',
+      detail,
+    };
+  }
+
+  async function withTimeoutPromise<T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    label: string
+  ): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`${label} timed out after ${timeoutMs}ms`)),
+            timeoutMs
+          );
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async function generateImportedRecipeWithFallback(
     ai: GoogleGenAI,
     contents: unknown,
-    systemInstruction: string
+    systemInstruction: string,
+    options?: { primaryTimeoutMs?: number; fallbackTimeoutMs?: number }
   ) {
-    const runModel = async (model: string, thinkingLevel: ThinkingLevel, timeoutMs: number) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        return await Promise.race([
-          ai.models.generateContent({
-            model,
-            contents: contents as Parameters<typeof ai.models.generateContent>[0]['contents'],
-            config: {
-              systemInstruction,
-              thinkingConfig: { thinkingLevel },
-              responseMimeType: 'application/json',
-              responseSchema: importedRecipeSchema,
-            },
-          }),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(
-              () => reject(new Error(`${model} timed out after ${timeoutMs}ms`)),
-              timeoutMs
-            );
-          }),
-        ]);
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-    };
+    const primaryTimeoutMs = options?.primaryTimeoutMs ?? 32_000;
+    const fallbackTimeoutMs = options?.fallbackTimeoutMs ?? 26_000;
+
+    const runModel = (model: string, thinkingLevel: ThinkingLevel, timeoutMs: number) =>
+      withTimeoutPromise(
+        ai.models.generateContent({
+          model,
+          contents: contents as Parameters<typeof ai.models.generateContent>[0]['contents'],
+          config: {
+            systemInstruction,
+            thinkingConfig: { thinkingLevel },
+            responseMimeType: 'application/json',
+            responseSchema: importedRecipeSchema,
+          },
+        }),
+        timeoutMs,
+        model
+      );
 
     try {
-      return await runModel('gemini-3.1-flash-lite', ThinkingLevel.LOW, 14000);
+      return await runModel('gemini-4-hydrogen', ThinkingLevel.LOW, primaryTimeoutMs);
     } catch (primaryErr) {
-      console.warn(
-        'Recipe import primary model failed, trying fallback:',
-        primaryErr instanceof Error ? primaryErr.message : primaryErr
-      );
-      return await runModel('gemini-4-hydrogen', ThinkingLevel.LOW, 14000);
+      const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      console.warn('Recipe import primary model failed, trying fallback:', msg);
+      if (/\b429\b|resource_exhausted|quota/i.test(msg)) {
+        // Brief pause before lite fallback on rate-limit spikes
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      return await runModel('gemini-3.1-flash-lite', ThinkingLevel.LOW, fallbackTimeoutMs);
     }
+  }
+
+  async function runTwoStepRecipeAgentOcr(
+    ai: GoogleGenAI,
+    sourceParts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>,
+    extraContextBlocks: string[],
+    conversionInstruction: string,
+    fileCount: number
+  ): Promise<Record<string, unknown>> {
+    // Pass 1: Pure verbatim visual reading without strict JSON schema pressure
+    // Handles pastel/low-contrast backgrounds, white-on-pink graphics, inverted B&W photos,
+    // two-column social cards, handwriting, and watermarked titles reliably.
+    const transcribePrompt = `Perform a careful, complete verbatim transcription of all recipe text visible across the ${fileCount} provided file(s)/image(s).
+
+VISUAL READING RULES:
+- Read ALL columns carefully (for example, side-by-side 2-column recipe cards with INGREDIENTS on the left and method bullets on the right).
+- Handle low-contrast styled graphics (such as white or cream text on pastel pink/coloured backgrounds), dark-mode screenshots, and inverted high-contrast black-and-white images.
+- If a small watermark, sticker, or baker's logo slightly overlaps a letter in a display title (e.g. "JAMMIE DODGER FUDGE" or "BATTENBERG FUDGE"), read the full word naturally without dropping letters.
+- Preserve every exact weight, number, fraction, tin size, chill/bake time, and preparation note (e.g. "chopped into small chunks", "for swirling", "topping").
+- Ignore phone status bars, browser buttons, and decorative social-media icons.
+- If NO recipe text is visible anywhere, respond strictly with: NO_RECIPE_TEXT
+
+Output clean plain text grouped under:
+TITLE:
+SERVINGS / TIMES:
+INGREDIENTS:
+- ...
+METHOD:
+1. ...
+NOTES:`;
+
+    const runTranscribe = (model: string, timeoutMs: number) =>
+      withTimeoutPromise(
+        ai.models.generateContent({
+          model,
+          contents: {
+            parts: [...sourceParts, { text: transcribePrompt }],
+          },
+          config: {
+            systemInstruction:
+              'You are a specialist visual recipe transcription agent. Read styled, low-contrast, inverted, handwritten, and multi-column recipe images verbatim with high precision. Never invent ingredients or steps that are not visible.',
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        }),
+        timeoutMs,
+        `${model} (transcribe)`
+      );
+
+    let transcribeResponse;
+    try {
+      transcribeResponse = await runTranscribe('gemini-4-hydrogen', 26_000);
+    } catch (transcribeErr) {
+      console.warn(
+        '[import-ocr] deep transcribe primary failed, trying lite fallback:',
+        transcribeErr instanceof Error ? transcribeErr.message : transcribeErr
+      );
+      transcribeResponse = await runTranscribe('gemini-3.1-flash-lite', 22_000);
+    }
+
+    const transcript = String(transcribeResponse.text || '').trim();
+    if (!transcript || transcript === 'NO_RECIPE_TEXT' || transcript.length < 18) {
+      return { ingredients: [], steps: [] };
+    }
+
+    // Pass 2: Verify, merge (if appending), convert US->UK units, and output strict recipe JSON
+    const verifyBlocks = [
+      ...extraContextBlocks,
+      `VERIFIED VISUAL TRANSCRIPTION FROM ${fileCount} FILE(S):\n${transcript.slice(0, 28_000)}`,
+      `Convert the verified transcription above into a complete, structured recipe JSON. Double-check that EVERY transcribed ingredient, exact amount, tin size, and method step is preserved (do not omit short bullet points or final chill/slice lines). Localize any US/foreign units or names for a UK kitchen without fabricating unstated ingredients.\n\n${conversionInstruction}`,
+    ];
+
+    const structuredResponse = await generateImportedRecipeWithFallback(
+      ai,
+      verifyBlocks.join('\n\n'),
+      'You are a precise recipe verification and UK culinary structuring agent. Preserve every ingredient, quantity, and method step from the provided visual transcription accurately.',
+      { primaryTimeoutMs: 24_000, fallbackTimeoutMs: 20_000 }
+    );
+
+    return parseGeminiJsonSafe(structuredResponse.text);
   }
 
   function isSafePublicRecipeUrl(rawUrl: string): URL | null {
@@ -3954,11 +6304,83 @@ ${triggerText}
     return found;
   }
 
-  function extractRecipeContextFromHtml(html: string): {
+  function resolveSafePublicHttpsImageUrl(raw: unknown, baseUrl?: string): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const cleaned = decodeHtmlEntities(raw).trim();
+    if (!cleaned || cleaned.startsWith('data:')) return undefined;
+    try {
+      const candidate = cleaned.startsWith('//')
+        ? `https:${cleaned}`
+        : baseUrl
+          ? new URL(cleaned, baseUrl).toString()
+          : cleaned;
+      const safe = isSafePublicRecipeUrl(candidate);
+      if (!safe || safe.protocol !== 'https:') return undefined;
+      const finalUrl = safe.toString();
+      if (finalUrl.length > 500) return undefined;
+      return finalUrl;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function extractSchemaNodeImageUrl(node: Record<string, unknown>, baseUrl?: string): string | undefined {
+    const inspect = (val: unknown): string | undefined => {
+      if (!val) return undefined;
+      if (typeof val === 'string') return resolveSafePublicHttpsImageUrl(val, baseUrl);
+      if (Array.isArray(val)) {
+        for (const item of val) {
+          const found = inspect(item);
+          if (found) return found;
+        }
+        return undefined;
+      }
+      if (typeof val === 'object') {
+        const obj = val as Record<string, unknown>;
+        return inspect(obj.url) || inspect(obj.contentUrl) || inspect(obj['@id']);
+      }
+      return undefined;
+    };
+    return inspect(node.image) || inspect(node.thumbnailUrl);
+  }
+
+  function extractMetaImageUrlFromHtml(html: string, baseUrl?: string): string | undefined {
+    const metaTags = html.match(/<meta\s+[^>]*>/gi) || [];
+    const preferredKeys = ['og:image:secure_url', 'og:image', 'twitter:image', 'twitter:image:src'];
+    const foundByKey = new Map<string, string>();
+    for (const tag of metaTags) {
+      const keyMatch = tag.match(/\b(?:property|name)\s*=\s*["']([^"']+)["']/i);
+      const contentMatch = tag.match(/\bcontent\s*=\s*["']([^"']+)["']/i);
+      if (!keyMatch || !contentMatch) continue;
+      const key = keyMatch[1].trim().toLowerCase();
+      if (!preferredKeys.includes(key) || foundByKey.has(key)) continue;
+      const resolved = resolveSafePublicHttpsImageUrl(contentMatch[1], baseUrl);
+      if (resolved) foundByKey.set(key, resolved);
+    }
+    for (const key of preferredKeys) {
+      const hit = foundByKey.get(key);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+
+  function extractRecipeContextFromHtml(
+    html: string,
+    baseUrl?: string
+  ): {
     contextText: string;
     schemaNodes: Record<string, unknown>[];
+    coverPhotoUrl?: string;
   } {
     const schemaNodes = extractSchemaOrgRecipeNodes(html);
+    let coverPhotoUrl: string | undefined;
+    for (const node of schemaNodes) {
+      coverPhotoUrl = extractSchemaNodeImageUrl(node, baseUrl);
+      if (coverPhotoUrl) break;
+    }
+    if (!coverPhotoUrl) {
+      coverPhotoUrl = extractMetaImageUrlFromHtml(html, baseUrl);
+    }
 
     const stripped = html
       .replace(/<script[\s\S]*?<\/script>/gi, ' ')
@@ -3988,12 +6410,14 @@ ${triggerText}
           ? `SCHEMA.ORG RECIPE JSON-LD:\n${schemaText}\n\nWEBPAGE RECIPE TEXT EXCERPT:\n${visibleSlice}`
           : `SCHEMA.ORG RECIPE JSON-LD:\n${schemaText}`,
         schemaNodes,
+        coverPhotoUrl,
       };
     }
 
     return {
       contextText: `WEBPAGE TEXT:\n${decoded.slice(0, 16000)}`,
       schemaNodes: [],
+      coverPhotoUrl,
     };
   }
 
@@ -4105,7 +6529,7 @@ ${triggerText}
         amount = isLiquid ? `${Math.round(cups * 240)}ml` : `${Math.round(cups * 125)}g`;
         isUkConverted = true;
         hasNonUkOrigin = true;
-        notes.push(`UK metric for ${originalAmount}`);
+        notes.push(`Metric for ${originalAmount}`);
       }
 
       const ozMatch = originalAmount.match(/^(\d+(?:\.\d+)?)\s*oz$/i);
@@ -4113,7 +6537,7 @@ ${triggerText}
         amount = `${Math.round(parseFloat(ozMatch[1]) * 28.35)}g`;
         isUkConverted = true;
         hasNonUkOrigin = true;
-        notes.push(`UK metric for ${originalAmount}`);
+        notes.push(`Metric for ${originalAmount}`);
       }
 
       const lbMatch = originalAmount.match(/^(\d+(?:\.\d+)?)\s*lbs?$/i);
@@ -4121,7 +6545,7 @@ ${triggerText}
         amount = `${Math.round(parseFloat(lbMatch[1]) * 454)}g`;
         isUkConverted = true;
         hasNonUkOrigin = true;
-        notes.push(`UK metric for ${originalAmount}`);
+        notes.push(`Metric for ${originalAmount}`);
       }
 
       const itemSwaps: Array<[RegExp, string]> = [
@@ -4142,7 +6566,7 @@ ${triggerText}
           item = item.replace(re, rep);
           isUkConverted = true;
           hasNonUkOrigin = true;
-          notes.push(`UK swap for ${originalItem}`);
+          notes.push(`Converted from ${originalItem}`);
         }
       }
 
@@ -4365,9 +6789,10 @@ ${triggerText}
         clearTimeout(timer);
       }
 
-      const extracted = extractRecipeContextFromHtml(html);
+      const extracted = extractRecipeContextFromHtml(html, validUrl.toString());
       contextText = extracted.contextText;
       schemaNodes = extracted.schemaNodes;
+      const autoPhotoUrl = extracted.coverPhotoUrl;
 
       if (contextText.length < 40) {
         res.status(422).json({
@@ -4393,10 +6818,10 @@ ${buildUkConversionInstruction(triggers)}`;
             'You are a precise recipe extractor and UK culinary converter. Never invent steps or ingredients not present in the source recipe.'
           );
 
-          const parsed = JSON.parse(response.text || '{}') as Record<string, unknown>;
+          const parsed = parseGeminiJsonSafe(response.text);
           const recipe = sanitizeImportedRecipeResponse(parsed, 'url', validUrl.toString());
           if (recipe.ingredients.length > 0 && recipe.steps.length > 0) {
-            res.json({ recipe });
+            res.json({ recipe: autoPhotoUrl ? { ...recipe, photoUrl: autoPhotoUrl } : recipe });
             return;
           }
         } catch (aiErr) {
@@ -4410,7 +6835,10 @@ ${buildUkConversionInstruction(triggers)}`;
       for (const node of schemaNodes) {
         const fallbackRecipe = parseSchemaOrgRecipeFallback(node, validUrl.toString());
         if (fallbackRecipe) {
-          res.json({ recipe: fallbackRecipe });
+          const nodePhoto = extractSchemaNodeImageUrl(node, validUrl.toString()) || autoPhotoUrl;
+          res.json({
+            recipe: nodePhoto ? { ...fallbackRecipe, photoUrl: nodePhoto } : fallbackRecipe,
+          });
           return;
         }
       }
@@ -4467,7 +6895,7 @@ ${buildUkConversionInstruction(triggers)}`;
     }
 
     const rawFilesList: IncomingImportFile[] = Array.isArray(req.body?.files)
-      ? (req.body.files as IncomingImportFile[]).slice(0, 6)
+      ? (req.body.files as IncomingImportFile[]).slice(0, 15)
       : [
           {
             imageBase64: req.body?.imageBase64,
@@ -4653,15 +7081,15 @@ ${buildUkConversionInstruction(triggers)}`;
           cookTimeMinutes: existingRaw.cookTimeMinutes,
           servings: existingRaw.servings,
           ingredients: Array.isArray(existingRaw.ingredients)
-            ? existingRaw.ingredients.slice(0, 35)
+            ? existingRaw.ingredients.slice(0, 90)
             : [],
-          steps: Array.isArray(existingRaw.steps) ? existingRaw.steps.slice(0, 30) : [],
+          steps: Array.isArray(existingRaw.steps) ? existingRaw.steps.slice(0, 75) : [],
           stepVariations: Array.isArray(existingRaw.stepVariations)
-            ? existingRaw.stepVariations.slice(0, 30)
+            ? existingRaw.stepVariations.slice(0, 50)
             : [],
         };
         instructionBlocks.push(
-          `EXISTING SAVED RECIPE TO MERGE INTO:\n${JSON.stringify(compactExisting).slice(0, 16000)}\n\nMERGE RULES:\n- Combine the existing recipe above with all newly provided source file(s)/image(s) into ONE complete recipe.\n- Keep existing ingredients and steps intact (unless the new page completes/fixes missing pieces); append newly discovered ingredients or method steps cleanly without duplicating items already present.\n- Keep the existing title unless it was generic (e.g. "Imported Recipe" or "Saved Recipe") and a clear title is visible in the new files.`
+          `EXISTING SAVED RECIPE TO MERGE INTO:\n${JSON.stringify(compactExisting).slice(0, 32000)}\n\nMERGE RULES:\n- Combine the existing recipe above with all newly provided source file(s)/image(s) into ONE complete recipe.\n- Keep ALL existing ingredients and steps intact (unless the new page completes/fixes missing pieces); append newly discovered ingredients or method steps cleanly in order without duplicating items already present.\n- Keep the existing title unless it was generic (e.g. "Imported Recipe" or "Saved Recipe") and a clear title is visible in the new files.`
         );
       }
 
@@ -4671,25 +7099,92 @@ ${buildUkConversionInstruction(triggers)}`;
         );
       }
 
-      instructionBlocks.push(
-        `Read ONLY the recipe content visibly present across the ${normalizedFiles.length} provided file(s)/image(s). Combine multi-page or split-tab screenshots (such as Ingredients on image 1 and Directions on image 2) into a single cohesive recipe, and localize US/foreign measurements and ingredient names for a UK kitchen. If no readable recipe text is visible at all, return empty ingredients [] and empty steps [] without guessing or inventing anything.\n\n${conversionInstruction}`
-      );
+      const requestedMode = req.body?.mode === 'deep' ? 'deep' : 'auto';
+      const baseContextBlocks = [...instructionBlocks];
+      const ocrStartedAt = Date.now();
+      let usedDeepAgent = requestedMode === 'deep';
+      let parsed: Record<string, unknown> = {};
 
-      parts.push({ text: instructionBlocks.join('\n\n') });
+      const visualReadingHints =
+        'Read ALL columns carefully (including side-by-side 2-column social-media recipe cards with ingredients on the left and method bullets on the right), low-contrast pastel graphics (e.g. white text on pink/coloured backgrounds), dark-mode screenshots, inverted high-contrast black-and-white images, decorative display fonts, and small circular logos/watermarks overlapping header letters.';
 
-      const response = await generateImportedRecipeWithFallback(
-        ai,
-        { parts },
-        'You are a strict verbatim recipe OCR & document reader and UK culinary converter. Combine multi-part screenshots and PDFs faithfully, transcribe only text visibly present in the source images/documents (or existing recipe being merged), and NEVER fabricate a recipe.'
-      );
+      if (requestedMode === 'deep') {
+        parsed = await runTwoStepRecipeAgentOcr(
+          ai,
+          parts,
+          baseContextBlocks,
+          conversionInstruction,
+          normalizedFiles.length
+        );
+      } else {
+        instructionBlocks.push(
+          `Read ONLY the recipe content visibly present across the ${normalizedFiles.length} provided file(s)/image(s). ${visualReadingHints} Combine multi-page or split-tab screenshots (such as Ingredients on image 1 and Directions on image 2) into a single cohesive recipe, and localize US/foreign measurements and ingredient names for a UK kitchen. If no readable recipe text is visible at all, return empty ingredients [] and empty steps [] without guessing or inventing anything.\n\n${conversionInstruction}`
+        );
 
-      const parsed = JSON.parse(response.text || '{}') as Record<string, unknown>;
+        const directParts = [...parts, { text: instructionBlocks.join('\n\n') }];
+        let directErr: unknown = null;
+
+        try {
+          const response = await generateImportedRecipeWithFallback(
+            ai,
+            { parts: directParts },
+            'You are a strict verbatim recipe OCR & document reader and UK culinary converter. Handle styled pastel cards, inverted B&W images, 2-column layouts, and multi-part screenshots faithfully. Transcribe only text visibly present in the source images/documents (or existing recipe being merged), and NEVER fabricate a recipe.',
+            { primaryTimeoutMs: 26_000, fallbackTimeoutMs: 20_000 }
+          );
+          parsed = parseGeminiJsonSafe(response.text);
+        } catch (err) {
+          directErr = err;
+          console.warn(
+            `[import-ocr] direct scan failed after ${Date.now() - ocrStartedAt}ms:`,
+            err instanceof Error ? err.message : err
+          );
+        }
+
+        const directIngCount = Array.isArray(parsed.ingredients) ? parsed.ingredients.length : 0;
+        const directStepCount = Array.isArray(parsed.steps) ? parsed.steps.length : 0;
+        const isQuotaErr =
+          directErr instanceof Error && /\b429\b|resource_exhausted|quota/i.test(directErr.message);
+        const shouldEscalateToDeep =
+          !isQuotaErr &&
+          Date.now() - ocrStartedAt < 26_000 &&
+          ((directIngCount === 0 && directStepCount === 0) || Boolean(directErr));
+
+        if (shouldEscalateToDeep) {
+          usedDeepAgent = true;
+          try {
+            parsed = await runTwoStepRecipeAgentOcr(
+              ai,
+              parts,
+              baseContextBlocks,
+              conversionInstruction,
+              normalizedFiles.length
+            );
+          } catch (deepErr) {
+            if (directErr) throw deepErr;
+            console.warn(
+              '[import-ocr] deep agent retry failed:',
+              deepErr instanceof Error ? deepErr.message : deepErr
+            );
+          }
+        } else if (directErr) {
+          throw directErr;
+        }
+      }
       const mergeMeta = existingRaw
         ? {
             id: typeof existingRaw.id === 'string' ? existingRaw.id : undefined,
-            bookStatus: (existingRaw.bookStatus === 'favourite' ? 'favourite' : 'try_later') as
-              | 'favourite'
-              | 'try_later',
+            bookStatus: (existingRaw.bookStatus === 'favourite'
+              ? 'favourite'
+              : existingRaw.bookStatus === 'try_later'
+                ? 'try_later'
+                : 'saved') as 'saved' | 'favourite' | 'try_later',
+            rating:
+              typeof existingRaw.rating === 'number' &&
+              Number.isFinite(existingRaw.rating) &&
+              Math.round(existingRaw.rating) >= 1 &&
+              Math.round(existingRaw.rating) <= 5
+                ? Math.round(existingRaw.rating)
+                : undefined,
             savedAt: typeof existingRaw.savedAt === 'string' ? existingRaw.savedAt : undefined,
             notes: typeof existingRaw.notes === 'string' ? existingRaw.notes : undefined,
           }
@@ -4721,19 +7216,645 @@ ${buildUkConversionInstruction(triggers)}`;
 
       if (recipe.ingredients.length === 0 && recipe.steps.length === 0) {
         res.status(422).json({
-          error: 'Could not read a recipe from those files. Please try clearer photos, screenshots, or a PDF.',
+          error: usedDeepAgent
+            ? 'Could not find readable recipe text in those files. Try a sharper photo or crop closer to the ingredients and method.'
+            : 'Could not read a recipe from those files. Try AI Deep Scan or upload clearer photos.',
         });
         return;
       }
 
-      res.json({ recipe });
+      res.json({
+        recipe,
+        scanMode: usedDeepAgent ? 'deep' : 'direct',
+      });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Recipe import failed';
-      res.status(502).json({
-        error: 'Could not extract the recipe from those files right now. Please try again in a moment.',
-        detail: message,
+      const classified = classifyGeminiOcrError(err, 'recipe');
+      console.error(`[import-ocr] error (${classified.status}):`, classified.detail);
+      res.status(classified.status).json({
+        error: classified.error,
+        detail: classified.detail,
       });
     }
+  });
+
+  // ============================================================================
+  // PAPRIKA RECIPE IMPORTER (.paprikarecipe single & .paprikarecipes ZIP bundle)
+  // ============================================================================
+  const MAX_PAPRIKA_ENTRIES = 50;
+  const MAX_PAPRIKA_ENTRY_BYTES = 12 * 1024 * 1024;
+  const MAX_PAPRIKA_TOTAL_BYTES = 60 * 1024 * 1024;
+  const MAX_PAPRIKA_PHOTO_B64_CHARS = 4_000_000;
+
+  interface UnpackedPaprikaRecipe {
+    name: string;
+    description: string;
+    ingredients: string;
+    directions: string;
+    notes: string;
+    prepTime: string;
+    cookTime: string;
+    totalTime: string;
+    servings: string;
+    categories: string[];
+    source: string;
+    sourceUrl?: string;
+    imageUrl?: string;
+    photoDataBase64?: string;
+    photoMimeType?: string;
+    onFavorites: boolean;
+    rating: number;
+  }
+
+  function gunzipBounded(compressed: Buffer, maxBytes = MAX_PAPRIKA_ENTRY_BYTES): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+      const gunzip = zlib.createGunzip();
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let settled = false;
+
+      const finish = (err?: Error | null) => {
+        if (settled) return;
+        settled = true;
+        if (err) {
+          gunzip.destroy();
+          reject(err);
+        } else {
+          resolve(Buffer.concat(chunks, total));
+        }
+      };
+
+      gunzip.on('data', (chunk: Buffer) => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          finish(new Error('Paprika recipe file exceeds maximum extracted size.'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      gunzip.on('end', () => finish(null));
+      gunzip.on('error', (err) => finish(err));
+      gunzip.end(compressed);
+    });
+  }
+
+  async function extractZipEntriesBounded(
+    buf: Buffer
+  ): Promise<Array<{ name: string; data: Buffer }>> {
+    const entries: Array<{ name: string; data: Buffer }> = [];
+    let totalExtracted = 0;
+
+    // Locate End of Central Directory (EOCD: PK\x05\x06) searching backwards up to 65KB + 22 bytes
+    const minEocdOffset = Math.max(0, buf.length - 65_557);
+    let eocdOffset = -1;
+    for (let i = buf.length - 22; i >= minEocdOffset; i--) {
+      if (buf.readUInt32LE(i) === 0x06054b50) {
+        eocdOffset = i;
+        break;
+      }
+    }
+
+    if (eocdOffset !== -1) {
+      const cdEntryCount = buf.readUInt16LE(eocdOffset + 10);
+      const cdSize = buf.readUInt32LE(eocdOffset + 12);
+      const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+      let ptr = cdOffset;
+      const cdEnd = Math.min(buf.length, cdOffset + cdSize);
+
+      for (let idx = 0; idx < cdEntryCount && ptr + 46 <= cdEnd; idx++) {
+        if (buf.readUInt32LE(ptr) !== 0x02014b50) break;
+        const method = buf.readUInt16LE(ptr + 10);
+        const compressedSize = buf.readUInt32LE(ptr + 20);
+        const uncompressedSize = buf.readUInt32LE(ptr + 24);
+        const nameLen = buf.readUInt16LE(ptr + 28);
+        const extraLen = buf.readUInt16LE(ptr + 30);
+        const commentLen = buf.readUInt16LE(ptr + 32);
+        const localHeaderOffset = buf.readUInt32LE(ptr + 42);
+        const entryName = buf.subarray(ptr + 46, ptr + 46 + nameLen).toString('utf8');
+        ptr += 46 + nameLen + extraLen + commentLen;
+
+        if (
+          !entryName ||
+          entryName.endsWith('/') ||
+          entryName.includes('__MACOSX') ||
+          entryName.split('/').some((seg) => seg.startsWith('._') || seg === '..')
+        ) {
+          continue;
+        }
+        if (entries.length >= MAX_PAPRIKA_ENTRIES) break;
+        if (uncompressedSize > MAX_PAPRIKA_ENTRY_BYTES) continue;
+        if (localHeaderOffset + 30 > buf.length) continue;
+        if (buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) continue;
+
+        const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+        const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+        const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+        const dataEnd = dataStart + compressedSize;
+        if (dataEnd > buf.length) continue;
+
+        const slice = buf.subarray(dataStart, dataEnd);
+        let data: Buffer;
+        if (method === 0) {
+          if (slice.length > MAX_PAPRIKA_ENTRY_BYTES) continue;
+          data = Buffer.from(slice);
+        } else if (method === 8) {
+          try {
+            data = await inflateRawBounded(slice, MAX_PAPRIKA_ENTRY_BYTES);
+          } catch {
+            continue;
+          }
+        } else {
+          continue;
+        }
+
+        totalExtracted += data.length;
+        if (totalExtracted > MAX_PAPRIKA_TOTAL_BYTES) {
+          throw new Error('Archive exceeds maximum extracted size (60 MB).');
+        }
+        entries.push({ name: entryName, data });
+      }
+      return entries;
+    }
+
+    // Fallback: sequential local file headers (when no data descriptor)
+    let offset = 0;
+    while (offset + 30 <= buf.length && entries.length < MAX_PAPRIKA_ENTRIES) {
+      if (buf.readUInt32LE(offset) !== 0x04034b50) break;
+      const flags = buf.readUInt16LE(offset + 6);
+      const method = buf.readUInt16LE(offset + 8);
+      const compressedSize = buf.readUInt32LE(offset + 18);
+      const nameLen = buf.readUInt16LE(offset + 26);
+      const extraLen = buf.readUInt16LE(offset + 28);
+      const entryName = buf.subarray(offset + 30, offset + 30 + nameLen).toString('utf8');
+      const dataStart = offset + 30 + nameLen + extraLen;
+      if ((flags & 0x08) !== 0 || compressedSize === 0 || dataStart + compressedSize > buf.length) {
+        break;
+      }
+      const slice = buf.subarray(dataStart, dataStart + compressedSize);
+      offset = dataStart + compressedSize;
+
+      if (
+        !entryName ||
+        entryName.endsWith('/') ||
+        entryName.includes('__MACOSX') ||
+        entryName.split('/').some((seg) => seg.startsWith('._') || seg === '..')
+      ) {
+        continue;
+      }
+
+      let data: Buffer;
+      if (method === 0) {
+        if (slice.length > MAX_PAPRIKA_ENTRY_BYTES) continue;
+        data = Buffer.from(slice);
+      } else if (method === 8) {
+        try {
+          data = await inflateRawBounded(slice, MAX_PAPRIKA_ENTRY_BYTES);
+        } catch {
+          continue;
+        }
+      } else {
+        continue;
+      }
+
+      totalExtracted += data.length;
+      if (totalExtracted > MAX_PAPRIKA_TOTAL_BYTES) {
+        throw new Error('Archive exceeds maximum extracted size (60 MB).');
+      }
+      entries.push({ name: entryName, data });
+    }
+    return entries;
+  }
+
+  function detectImageMimeFromBase64(b64: string): string {
+    const clean = b64.slice(0, 24);
+    if (clean.startsWith('iVBORw0KGgo')) return 'image/png';
+    if (clean.startsWith('UklGR')) return 'image/webp';
+    return 'image/jpeg';
+  }
+
+  function normalizePaprikaJsonObject(
+    raw: Record<string, unknown>,
+    fallbackName: string
+  ): UnpackedPaprikaRecipe | null {
+    const name = String(raw.name || raw.title || fallbackName || '')
+      .replace(/\.paprikarecipe$/i, '')
+      .trim()
+      .slice(0, 120);
+    const ingredients = String(raw.ingredients || '').trim().slice(0, 16_000);
+    const directions = String(raw.directions || '').trim().slice(0, 20_000);
+    if (!name && !ingredients && !directions) return null;
+    if (!ingredients && !directions) return null;
+
+    const rawSourceUrl = String(raw.source_url || '').trim();
+    const safeSourceUrl = rawSourceUrl ? isSafePublicRecipeUrl(rawSourceUrl)?.toString() : undefined;
+    const safeImageUrl = resolveSafePublicHttpsImageUrl(raw.image_url, safeSourceUrl);
+
+    let photoDataBase64: string | undefined;
+    let photoMimeType: string | undefined;
+    const candidatePhoto =
+      typeof raw.photo_data === 'string' && raw.photo_data.trim().length > 32
+        ? raw.photo_data.trim()
+        : Array.isArray(raw.photos)
+          ? raw.photos
+              .map((p) =>
+                p && typeof p === 'object' && typeof (p as Record<string, unknown>).data === 'string'
+                  ? String((p as Record<string, unknown>).data).trim()
+                  : ''
+              )
+              .find((d) => d.length > 32)
+          : undefined;
+
+    if (candidatePhoto) {
+      const stripped = candidatePhoto.replace(/^data:image\/[a-z0-9+.-]+;base64,/i, '').replace(/\s+/g, '');
+      if (
+        stripped.length >= 32 &&
+        stripped.length <= MAX_PAPRIKA_PHOTO_B64_CHARS &&
+        /^[A-Za-z0-9+/=]+$/.test(stripped)
+      ) {
+        photoDataBase64 = stripped;
+        photoMimeType = detectImageMimeFromBase64(stripped);
+      }
+    }
+
+    const categories = Array.isArray(raw.categories)
+      ? raw.categories
+          .map((c) => String(c || '').trim())
+          .filter(Boolean)
+          .slice(0, 12)
+      : [];
+
+    const ratingNum = Number(raw.rating);
+    return {
+      name: name || 'Imported Paprika Recipe',
+      description: String(raw.description || '').trim().slice(0, 800),
+      ingredients,
+      directions,
+      notes: String(raw.notes || '').trim().slice(0, 2000),
+      prepTime: String(raw.prep_time || '').trim().slice(0, 60),
+      cookTime: String(raw.cook_time || '').trim().slice(0, 60),
+      totalTime: String(raw.total_time || '').trim().slice(0, 60),
+      servings: String(raw.servings || '').trim().slice(0, 60),
+      categories,
+      source: String(raw.source || '').trim().slice(0, 120),
+      sourceUrl: safeSourceUrl,
+      imageUrl: safeImageUrl,
+      photoDataBase64,
+      photoMimeType,
+      onFavorites: Boolean(raw.on_favorites),
+      rating: Number.isFinite(ratingNum) ? Math.max(0, Math.min(5, ratingNum)) : 0,
+    };
+  }
+
+  async function decodeSinglePaprikaBuffer(
+    buf: Buffer,
+    fallbackName: string
+  ): Promise<UnpackedPaprikaRecipe | null> {
+    if (buf.length < 4) return null;
+    let jsonBuf = buf;
+    // Gzip magic bytes 0x1F 0x8B
+    if (buf[0] === 0x1f && buf[1] === 0x8b) {
+      jsonBuf = await gunzipBounded(buf, MAX_PAPRIKA_ENTRY_BYTES);
+    }
+    const text = jsonBuf.toString('utf8').replace(/^\uFEFF/, '').trim();
+    if (!text.startsWith('{')) return null;
+    const parsed = JSON.parse(text) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return normalizePaprikaJsonObject(parsed as Record<string, unknown>, fallbackName);
+  }
+
+  function parseHumanTimeToMinutes(raw: string): number | null {
+    const text = raw.trim().toLowerCase();
+    if (!text) return null;
+    let total = 0;
+    let matched = false;
+    const hrMatches = text.matchAll(/(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b/g);
+    for (const m of hrMatches) {
+      total += Math.round(parseFloat(m[1]) * 60);
+      matched = true;
+    }
+    const minMatches = text.matchAll(/(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m)\b/g);
+    for (const m of minMatches) {
+      total += Math.round(parseFloat(m[1]));
+      matched = true;
+    }
+    if (!matched) {
+      const bare = parseInt(text.replace(/[^\d]/g, ''), 10);
+      if (Number.isFinite(bare) && bare >= 0 && bare <= 480) return bare;
+      return null;
+    }
+    return total;
+  }
+
+  function buildDeterministicPaprikaFallback(
+    entry: UnpackedPaprikaRecipe,
+    bookStatus: 'saved' | 'favourite' | 'try_later'
+  ) {
+    let currentSection = '';
+    const ingredients: Array<{
+      item: string;
+      amount: string;
+      section?: string;
+      variation: 'all';
+      isPlantBased: boolean;
+      vegetarianSwap: string;
+      veganSwap: string;
+      isUkConverted: boolean;
+    }> = [];
+
+    const rawLines = entry.ingredients
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^[-*•]\s*/, '').trim())
+      .filter(Boolean);
+
+    for (const line of rawLines) {
+      if (ingredients.length >= 35) break;
+      if ((line.endsWith(':') && line.length <= 60) || (/^for the\s+/i.test(line) && line.length <= 45)) {
+        currentSection = line.replace(/:+$/, '').trim();
+        continue;
+      }
+      const amtMatch = line.match(
+        /^((?:\d+\s+)?\d+\/\d+|\d+(?:[.,]\d+)?(?:\s*[-–]\s*\d+(?:[.,]\d+)?)?|[½¼¾⅓⅔⅛⅜⅝⅞]+)\s*(kg|g|mg|ml|l|litres?|liters?|tbsp|tsp|tablespoons?|teaspoons?|cups?|oz|lb|lbs|cloves?|cans?|tins?|slices?|pinch(?:es)?|bunch(?:es)?|packs?|packets?)?\b\.?\s*(.+)$/i
+      );
+      let amount = '';
+      let item = line;
+      if (amtMatch && amtMatch[3].trim().length > 0) {
+        amount = [amtMatch[1], amtMatch[2]].filter(Boolean).join(' ').trim();
+        item = amtMatch[3].trim();
+      }
+      const isMeat = /\b(beef|pork|chicken|turkey|lamb|bacon|ham|sausage|mince|salmon|tuna|cod|prawn|shrimp|fish|anchov|gelatine?|gelatin|duck|steak|chorizo|pepperoni|salami|lard|suet)\b/i.test(
+        item
+      );
+      ingredients.push({
+        item: item.slice(0, 120),
+        amount: amount.slice(0, 60),
+        section: currentSection || undefined,
+        variation: 'all',
+        isPlantBased: !isMeat,
+        vegetarianSwap: isMeat ? 'Vegetarian alternative' : 'Already vegetarian',
+        veganSwap: isMeat ? 'Vegetarian alternative' : 'Already vegetarian',
+        isUkConverted: false,
+      });
+    }
+
+    const steps = entry.directions
+      .split(/\r?\n+/)
+      .map((s) => s.replace(/^\d+[.)]\s*/, '').trim())
+      .filter(Boolean)
+      .slice(0, 30);
+
+    const prep = parseHumanTimeToMinutes(entry.prepTime) ?? 15;
+    const cook =
+      parseHumanTimeToMinutes(entry.cookTime) ??
+      (parseHumanTimeToMinutes(entry.totalTime) !== null
+        ? Math.max(0, (parseHumanTimeToMinutes(entry.totalTime) || 0) - prep)
+        : 20);
+    const servNum = parseInt(entry.servings.replace(/[^\d]/g, ''), 10);
+
+    const noteParts = [
+      entry.notes.trim(),
+      entry.source && !entry.notes.toLowerCase().includes(entry.source.toLowerCase())
+        ? `Source: ${entry.source}`
+        : '',
+    ].filter(Boolean);
+    const combinedNotes = noteParts.join(' — ').slice(0, 400) || undefined;
+
+    const base = sanitizeImportedRecipeResponse(
+      {
+        title: entry.name,
+        summary: entry.description.slice(0, 240),
+        prepTimeMinutes: prep,
+        cookTimeMinutes: cook,
+        servings: Number.isFinite(servNum) && servNum >= 1 ? servNum : 4,
+        category: entry.categories[0] || '',
+        hasNonUkOrigin: false,
+        originalTemperatureNote: '',
+        ingredients,
+        steps,
+        originalSteps: [],
+      },
+      'ocr',
+      entry.sourceUrl,
+      {
+        bookStatus,
+        rating:
+          typeof entry.rating === 'number' &&
+          Number.isFinite(entry.rating) &&
+          Math.round(entry.rating) >= 1 &&
+          Math.round(entry.rating) <= 5
+            ? Math.round(entry.rating)
+            : undefined,
+        notes: combinedNotes,
+      }
+    );
+
+    return {
+      ...base,
+      source: entry.sourceUrl ? ('url' as const) : ('custom' as const),
+      photoUrl: entry.imageUrl,
+    };
+  }
+
+  app.post('/api/recipes/paprika/unpack', async (req, res) => {
+    const rawBase64 = String(req.body?.fileBase64 || '').trim();
+    const fileName = String(req.body?.fileName || 'export.paprikarecipe').trim().slice(0, 180);
+
+    if (!rawBase64) {
+      res.status(400).json({ error: 'Please select a .paprikarecipe or .paprikarecipes file.' });
+      return;
+    }
+
+    const parsedData = parseBase64DataInput(rawBase64, '');
+    if (!parsedData.base64Data || parsedData.base64Data.length > 26_000_000) {
+      res.status(413).json({
+        error: 'That Paprika file is too large (max ~19 MB). Try exporting a smaller category batch from Paprika.',
+      });
+      return;
+    }
+
+    try {
+      const buf = Buffer.from(parsedData.base64Data, 'base64');
+      if (buf.length < 4) {
+        res.status(400).json({ error: 'That Paprika file looks empty or unreadable.' });
+        return;
+      }
+
+      const recipes: UnpackedPaprikaRecipe[] = [];
+      let truncated = false;
+
+      // ZIP archive magic bytes: PK\x03\x04 (.paprikarecipes)
+      const isZip = buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04;
+      if (isZip) {
+        const zipEntries = await extractZipEntriesBounded(buf);
+        if (zipEntries.length >= MAX_PAPRIKA_ENTRIES) {
+          truncated = true;
+        }
+        for (const zEntry of zipEntries) {
+          const baseName = zEntry.name.split('/').pop() || zEntry.name;
+          if (!/\.paprikarecipe$/i.test(baseName) && !/\.json$/i.test(baseName)) {
+            continue;
+          }
+          try {
+            const decoded = await decodeSinglePaprikaBuffer(zEntry.data, baseName);
+            if (decoded) recipes.push(decoded);
+          } catch {
+            // Skip malformed individual archive entry so valid recipes still unpack
+          }
+        }
+      } else {
+        const single = await decodeSinglePaprikaBuffer(buf, fileName);
+        if (single) recipes.push(single);
+      }
+
+      if (recipes.length === 0) {
+        res.status(422).json({
+          error:
+            'No readable recipes were found in that file. Make sure it is a valid .paprikarecipe or .paprikarecipes export.',
+        });
+        return;
+      }
+
+      res.json({
+        recipes,
+        truncated,
+        maxPerImport: MAX_PAPRIKA_ENTRIES,
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'Failed to unpack Paprika file';
+      console.error('[paprika/unpack] error:', detail);
+      res.status(422).json({
+        error: 'Could not read that Paprika file. Please make sure it is an unmodified .paprikarecipe or .paprikarecipes export.',
+        detail,
+      });
+    }
+  });
+
+  app.post('/api/recipes/paprika/convert', async (req, res) => {
+    const rawEntry =
+      req.body?.entry && typeof req.body.entry === 'object'
+        ? (req.body.entry as Record<string, unknown>)
+        : null;
+    if (!rawEntry) {
+      res.status(400).json({ error: 'Missing Paprika recipe data.' });
+      return;
+    }
+
+    const entry = normalizePaprikaJsonObject(
+      {
+        name: rawEntry.name,
+        description: rawEntry.description,
+        ingredients: rawEntry.ingredients,
+        directions: rawEntry.directions,
+        notes: rawEntry.notes,
+        prep_time: rawEntry.prepTime,
+        cook_time: rawEntry.cookTime,
+        total_time: rawEntry.totalTime,
+        servings: rawEntry.servings,
+        categories: rawEntry.categories,
+        source: rawEntry.source,
+        source_url: rawEntry.sourceUrl,
+        image_url: rawEntry.imageUrl,
+        on_favorites: rawEntry.onFavorites,
+        rating: rawEntry.rating,
+      },
+      'Imported Paprika Recipe'
+    );
+
+    if (!entry) {
+      res.status(422).json({ error: 'That Paprika recipe has no readable ingredients or directions.' });
+      return;
+    }
+
+    const defaultStatus: 'saved' | 'favourite' | 'try_later' =
+      req.body?.defaultBookStatus === 'favourite'
+        ? 'favourite'
+        : req.body?.defaultBookStatus === 'try_later'
+          ? 'try_later'
+          : 'saved';
+    const targetBookStatus: 'saved' | 'favourite' | 'try_later' = entry.onFavorites
+      ? 'favourite'
+      : defaultStatus;
+    const importedRating =
+      typeof entry.rating === 'number' &&
+      Number.isFinite(entry.rating) &&
+      Math.round(entry.rating) >= 1 &&
+      Math.round(entry.rating) <= 5
+        ? Math.round(entry.rating)
+        : undefined;
+
+    const noteParts = [
+      entry.notes.trim(),
+      entry.source && !entry.notes.toLowerCase().includes(entry.source.toLowerCase())
+        ? `Source: ${entry.source}`
+        : '',
+    ].filter(Boolean);
+    const combinedNotes = noteParts.join(' — ').slice(0, 400) || undefined;
+
+    const triggers = parseTriggerInputs(req.body?.triggers);
+    const ai = getGeminiClient();
+
+    if (ai) {
+      try {
+        const prompt = `Convert and structure this Paprika recipe export for a UK kitchen without inventing any ingredients or steps.
+
+TITLE: ${entry.name}
+DESCRIPTION: ${entry.description || '(none)'}
+CATEGORIES HINT: ${entry.categories.join(', ') || '(none)'}
+PREP TIME: ${entry.prepTime || '(not specified)'}
+COOK TIME: ${entry.cookTime || '(not specified)'}
+TOTAL TIME: ${entry.totalTime || '(not specified)'}
+SERVINGS: ${entry.servings || '(not specified)'}
+
+INGREDIENTS:
+${entry.ingredients}
+
+DIRECTIONS:
+${entry.directions}
+
+${entry.notes ? `NOTES:\n${entry.notes.slice(0, 1200)}\n` : ''}
+${buildUkConversionInstruction(triggers)}`;
+
+        const response = await generateImportedRecipeWithFallback(
+          ai,
+          prompt,
+          'You are a precise recipe importer and UK culinary converter. Preserve every ingredient, quantity, sub-heading, preparation note, and direction from the Paprika export faithfully, converting US/non-UK measurements and ingredient names to UK equivalents and suggesting allergen-safe vegetarian swaps.',
+          { primaryTimeoutMs: 32_000, fallbackTimeoutMs: 24_000 }
+        );
+
+        const parsed = parseGeminiJsonSafe(response.text);
+        const sanitized = sanitizeImportedRecipeResponse(
+          parsed,
+          entry.sourceUrl ? 'url' : 'ocr',
+          entry.sourceUrl,
+          { bookStatus: targetBookStatus, rating: importedRating, notes: combinedNotes }
+        );
+
+        if (sanitized.ingredients.length > 0 || sanitized.steps.length > 0) {
+          res.json({
+            recipe: {
+              ...sanitized,
+              title: sanitized.title && !/^imported recipe$/i.test(sanitized.title)
+                ? sanitized.title
+                : entry.name,
+              source: entry.sourceUrl ? ('url' as const) : ('custom' as const),
+              photoUrl: entry.imageUrl,
+            },
+            usedAi: true,
+          });
+          return;
+        }
+      } catch (aiErr) {
+        console.warn(
+          `[paprika/convert] AI failed for "${entry.name}", using local fallback:`,
+          aiErr instanceof Error ? aiErr.message : aiErr
+        );
+      }
+    }
+
+    // Automatic deterministic fallback so no recipe in a batch is ever lost
+    const fallback = buildDeterministicPaprikaFallback(entry, targetBookStatus);
+    res.json({
+      recipe: fallback,
+      usedAi: false,
+    });
   });
 
   // ============================================================================
@@ -4811,33 +7932,37 @@ ${buildUkConversionInstruction(triggers)}`;
       ],
     };
 
-    const runOcr = (model: string, thinkingLevel: ThinkingLevel) =>
-      ai.models.generateContent({
-        model,
-        contents,
-        config: {
-          systemInstruction:
-            'Fast verbatim packaging OCR for food, cosmetic/skincare INCI, oral-care, and supplement labels. Extract visible metadata, barcode digits, ingredients, and food nutrition strictly from visible pixels.',
-          thinkingConfig: { thinkingLevel },
-          responseMimeType: 'application/json',
-          responseSchema: ocrSchema,
-        },
-      });
+    const runOcr = (model: string, thinkingLevel: ThinkingLevel, timeoutMs: number) =>
+      withTimeoutPromise(
+        ai.models.generateContent({
+          model,
+          contents,
+          config: {
+            systemInstruction:
+              'Fast verbatim packaging OCR for food, cosmetic/skincare INCI, oral-care, and supplement labels. Extract visible metadata, barcode digits, ingredients, and food nutrition strictly from visible pixels.',
+            thinkingConfig: { thinkingLevel },
+            responseMimeType: 'application/json',
+            responseSchema: ocrSchema,
+          },
+        }),
+        timeoutMs,
+        model
+      );
 
     try {
       let response;
       const t0 = Date.now();
       try {
-        response = await runOcr('gemini-3.1-flash-lite', ThinkingLevel.MINIMAL);
+        response = await runOcr('gemini-3.1-flash-lite', ThinkingLevel.MINIMAL, 20_000);
       } catch (primaryErr) {
         console.warn(
           `OCR primary model failed after ${Date.now() - t0}ms:`,
           primaryErr instanceof Error ? primaryErr.message : primaryErr
         );
-        response = await runOcr('gemini-4-hydrogen', ThinkingLevel.LOW);
+        response = await runOcr('gemini-4-hydrogen', ThinkingLevel.LOW, 28_000);
       }
 
-      const parsed = JSON.parse(response.text || '{}') as Record<string, unknown>;
+      const parsed = parseGeminiJsonSafe(response.text);
       const toOcrNum = (v: unknown): number | null => {
         if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 10000) return null;
         return Math.round(v * 100) / 100;
@@ -4879,10 +8004,11 @@ ${buildUkConversionInstruction(triggers)}`;
           : null,
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'OCR failed';
-      res.status(502).json({
-        error: 'Could not read the packaging label from that photo. Please try a clearer close-up.',
-        detail: message,
+      const classified = classifyGeminiOcrError(err, 'label');
+      console.error(`[ocr-ingredients] error (${classified.status}):`, classified.detail);
+      res.status(classified.status).json({
+        error: classified.error,
+        detail: classified.detail,
       });
     }
   });
@@ -5613,6 +8739,7 @@ ${buildUkConversionInstruction(triggers)}`;
     }
     return `${base} AND countries_tags:"en:united-kingdom"`;
   }
+
 
   app.post('/api/cache-shop-products', async (req, res) => {
     const targetStoreSlug =

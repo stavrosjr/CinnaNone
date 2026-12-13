@@ -21,6 +21,7 @@ import {
 } from './allergenEngine';
 import { APP_VERSION } from './appVersion';
 import { db, handleFirestoreError, OperationType } from './firebase';
+import { sanitizeRecipePhotoUrl } from './imageUtils';
 import { classifyRecipeCategory, normalizeRecipeCategory } from './recipeUtils';
 import { sortHistoryNewestFirst } from './storage';
 import type {
@@ -1107,7 +1108,19 @@ export async function upsertRecipeToCloud(
       prepTimeMinutes: prepTime,
       cookTimeMinutes: cookTime,
       servings,
-      bookStatus: recipe.bookStatus === 'try_later' ? 'try_later' : 'favourite',
+      bookStatus:
+        recipe.bookStatus === 'favourite'
+          ? 'favourite'
+          : recipe.bookStatus === 'try_later'
+            ? 'try_later'
+            : 'saved',
+      rating:
+        typeof recipe.rating === 'number' &&
+        Number.isFinite(recipe.rating) &&
+        Math.round(recipe.rating) >= 1 &&
+        Math.round(recipe.rating) <= 5
+          ? Math.round(recipe.rating)
+          : 0,
       category: normalizeRecipeCategory(recipe.category) || classifyRecipeCategory(recipe),
       source:
         recipe.source === 'custom' ||
@@ -1240,7 +1253,18 @@ export function subscribeToRecipeBook(
             }));
 
           const bookStatus: RecipeBookStatus =
-            data.bookStatus === 'try_later' ? 'try_later' : 'favourite';
+            data.bookStatus === 'favourite'
+              ? 'favourite'
+              : data.bookStatus === 'try_later'
+                ? 'try_later'
+                : 'saved';
+          const rating =
+            typeof data.rating === 'number' &&
+            Number.isFinite(data.rating) &&
+            Math.round(data.rating) >= 1 &&
+            Math.round(data.rating) <= 5
+              ? Math.round(data.rating)
+              : undefined;
           const source: SavedRecipeSource =
             data.source === 'custom' ||
             data.source === 'url' ||
@@ -1280,6 +1304,7 @@ export function subscribeToRecipeBook(
                 ? data.originalSteps.map(String)
                 : undefined,
             bookStatus,
+            rating,
             category: normalizeRecipeCategory(data.category),
             source,
             sourceUrl: data.sourceUrl ? String(data.sourceUrl) : undefined,
@@ -1324,10 +1349,23 @@ function generateShareId(): string {
   return token;
 }
 
+function normalizePhotoUrlForCloudShare(raw: unknown): string {
+  const safe = sanitizeRecipePhotoUrl(raw);
+  if (!safe) return '';
+  if (/^data:image\//i.test(safe)) {
+    return safe.replace(
+      /^data:image\/(jpeg|jpg|png|webp);base64,/i,
+      (_, mime: string) => `data:image/${mime.toLowerCase()};base64,`
+    );
+  }
+  return safe;
+}
+
 export async function publishSharedRecipeToCloud(
   uid: string,
   recipe: SavedRecipe | (import('../types/allergen').RecipeSuggestion & Partial<SavedRecipe>),
-  existingShareId?: string
+  existingShareId?: string,
+  options?: { includePhoto?: boolean }
 ): Promise<string> {
   const shareId = existingShareId ? sanitizeId(existingShareId) : generateShareId();
   const path = `sharedRecipes/${shareId}`;
@@ -1345,6 +1383,9 @@ export async function publishSharedRecipeToCloud(
       ? Math.min(24, Math.max(1, Math.round(recipe.servings)))
       : 2;
 
+    const includePhoto = options?.includePhoto !== false;
+    const photoUrl = includePhoto ? normalizePhotoUrlForCloudShare(recipe.photoUrl) : '';
+
     const payloadBase = {
       title: truncate(recipe.title, 120) || 'Shared Recipe',
       summary: truncate(recipe.summary, 240),
@@ -1361,6 +1402,7 @@ export async function publishSharedRecipeToCloud(
         .map((v) => (v === 'meat' || v === 'veg' ? v : 'all')),
       originalSteps: truncateList(recipe.originalSteps, 30, 500),
       notes: truncate(recipe.notes, 400),
+      photoUrl,
     };
 
     if (snap.exists() && snap.data()?.ownerUid === uid) {
@@ -1457,13 +1499,14 @@ export async function fetchSharedRecipeFromCloud(
         Array.isArray(data.originalSteps) && data.originalSteps.length > 0
           ? data.originalSteps.map(String)
           : undefined,
-      bookStatus: 'try_later',
+      bookStatus: 'saved',
       source: 'url',
       hasNonUkOrigin: Boolean(data.hasNonUkOrigin),
       originalTemperatureNote: data.originalTemperatureNote
         ? String(data.originalTemperatureNote)
         : undefined,
       notes: data.notes ? String(data.notes) : undefined,
+      photoUrl: sanitizeRecipePhotoUrl(data.photoUrl),
       savedAt: now,
       updatedAt: now,
     };
@@ -2441,6 +2484,76 @@ export function subscribeToFamilyInvites(
   );
 }
 
+function mapFamilyListItemDoc(
+  cleanListId: string,
+  docId: string,
+  data: Record<string, unknown>
+): FamilyListItem {
+  const quotes = mapPriceQuotesFromDoc(data.priceQuotes);
+  const priceStatus: FamilyListItem['priceStatus'] =
+    quotes.length > 0
+      ? 'loaded'
+      : data.priceCheckedAt
+        ? 'unavailable'
+        : 'idle';
+  const rawAmountStr = String(data.amount || '');
+  const legacyMultMatch = rawAmountStr.match(/^×(\d{1,2})$/);
+  const qtyCount =
+    typeof data.quantityCount === 'number' && data.quantityCount >= 1
+      ? Math.min(99, Math.round(data.quantityCount))
+      : legacyMultMatch
+        ? Math.min(99, Math.max(1, parseInt(legacyMultMatch[1], 10)))
+        : 1;
+  return {
+    listId: String(data.listId || cleanListId),
+    itemId: String(data.itemId || docId),
+    ownerUid: String(data.ownerUid || ''),
+    addedByUid: String(data.addedByUid || ''),
+    addedByName: String(data.addedByName || 'Family Member'),
+    addedByColor: normalizeFamilyColor(data.addedByColor),
+    name: String(data.name || 'Item'),
+    amount: legacyMultMatch ? String(data.matchedPackSize || '') : rawAmountStr,
+    quantityCount: qtyCount,
+    note: String(data.note || ''),
+    recipeTitle: String(data.recipeTitle || ''),
+    checked: Boolean(data.checked),
+    checkedByName: String(data.checkedByName || ''),
+    priceQuotes: quotes.length > 0 ? quotes : undefined,
+    priceCheckedAt: String(data.priceCheckedAt || ''),
+    priceStatus,
+    matchedProductTitle: data.matchedProductTitle
+      ? String(data.matchedProductTitle)
+      : undefined,
+    matchedPackSize: data.matchedPackSize ? String(data.matchedPackSize) : undefined,
+    createdAt: timestampToIso(data.createdAt),
+    updatedAt: timestampToIso(data.updatedAt),
+  };
+}
+
+export async function fetchFamilyListItemsFromCloud(
+  listId: string,
+  uid: string,
+  isOwner: boolean
+): Promise<FamilyListItem[]> {
+  const cleanListId = sanitizeId(listId);
+  const path = `familyLists/${cleanListId}/items`;
+  try {
+    const q = query(
+      collection(db, 'familyLists', cleanListId, 'items'),
+      where(isOwner ? 'ownerUid' : 'addedByUid', '==', uid)
+    );
+    const snapshot = await getDocs(q);
+    return snapshot.docs
+      .map((d) => mapFamilyListItemDoc(cleanListId, d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => {
+        if (a.checked !== b.checked) return a.checked ? 1 : -1;
+        return b.createdAt.localeCompare(a.createdAt);
+      });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
 export function subscribeToFamilyListItems(
   listId: string,
   uid: string,
@@ -2458,48 +2571,7 @@ export function subscribeToFamilyListItems(
     q,
     (snapshot) => {
       const items: FamilyListItem[] = snapshot.docs
-        .map((d) => {
-          const data = d.data();
-          const quotes = mapPriceQuotesFromDoc(data.priceQuotes);
-          const priceStatus: FamilyListItem['priceStatus'] =
-            quotes.length > 0
-              ? 'loaded'
-              : data.priceCheckedAt
-                ? 'unavailable'
-                : 'idle';
-          const rawAmountStr = String(data.amount || '');
-          const legacyMultMatch = rawAmountStr.match(/^×(\d{1,2})$/);
-          const qtyCount =
-            typeof data.quantityCount === 'number' && data.quantityCount >= 1
-              ? Math.min(99, Math.round(data.quantityCount))
-              : legacyMultMatch
-                ? Math.min(99, Math.max(1, parseInt(legacyMultMatch[1], 10)))
-                : 1;
-          return {
-            listId: String(data.listId || cleanListId),
-            itemId: String(data.itemId || d.id),
-            ownerUid: String(data.ownerUid || ''),
-            addedByUid: String(data.addedByUid || ''),
-            addedByName: String(data.addedByName || 'Family Member'),
-            addedByColor: normalizeFamilyColor(data.addedByColor),
-            name: String(data.name || 'Item'),
-            amount: legacyMultMatch ? String(data.matchedPackSize || '') : rawAmountStr,
-            quantityCount: qtyCount,
-            note: String(data.note || ''),
-            recipeTitle: String(data.recipeTitle || ''),
-            checked: Boolean(data.checked),
-            checkedByName: String(data.checkedByName || ''),
-            priceQuotes: quotes.length > 0 ? quotes : undefined,
-            priceCheckedAt: String(data.priceCheckedAt || ''),
-            priceStatus,
-            matchedProductTitle: data.matchedProductTitle
-              ? String(data.matchedProductTitle)
-              : undefined,
-            matchedPackSize: data.matchedPackSize ? String(data.matchedPackSize) : undefined,
-            createdAt: timestampToIso(data.createdAt),
-            updatedAt: timestampToIso(data.updatedAt),
-          };
-        })
+        .map((d) => mapFamilyListItemDoc(cleanListId, d.id, d.data() as Record<string, unknown>))
         .sort((a, b) => {
           if (a.checked !== b.checked) return a.checked ? 1 : -1;
           return b.createdAt.localeCompare(a.createdAt);

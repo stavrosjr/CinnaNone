@@ -768,18 +768,18 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
       {activeScanMode === 'barcode' ? (
         <>
           {/* Camera Viewfinder */}
-          <div className="relative rounded-2xl overflow-hidden bg-gradient-to-br from-[#23312A] via-[#1B2620] to-[#141C18] text-white min-h-[215px] flex flex-col items-center justify-center text-center border border-[#2F4037]">
+          <div className="relative rounded-2xl overflow-hidden bg-gradient-to-br from-[#23312A] via-[#1B2620] to-[#141C18] text-white min-h-[175px] sm:min-h-[205px] flex flex-col items-center justify-center text-center border border-[#2F4037]">
             {cameraActive ? (
               <>
                 <video
                   ref={videoRef}
-                  className="w-full h-[230px] object-cover"
+                  className="w-full h-[195px] sm:h-[225px] object-cover"
                   playsInline
                   muted
                   autoPlay
                 />
-                <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-5">
-                  <div className="w-full max-w-[260px] h-32 relative">
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4">
+                  <div className="w-full max-w-[260px] h-28 relative">
                     <span className="absolute top-0 left-0 w-6 h-6 border-t-[3px] border-l-[3px] border-[#52B788] rounded-tl-lg" />
                     <span className="absolute top-0 right-0 w-6 h-6 border-t-[3px] border-r-[3px] border-[#52B788] rounded-tr-lg" />
                     <span className="absolute bottom-0 left-0 w-6 h-6 border-b-[3px] border-l-[3px] border-[#52B788] rounded-bl-lg" />
@@ -809,18 +809,18 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
                 </div>
               </>
             ) : (
-              <div className="p-5 flex flex-col items-center justify-center w-full">
-                <div className="absolute top-3.5 left-3.5 w-6 h-6 border-t-[3px] border-l-[3px] border-[#52B788] rounded-tl-lg pointer-events-none" />
-                <div className="absolute top-3.5 right-3.5 w-6 h-6 border-t-[3px] border-r-[3px] border-[#52B788] rounded-tr-lg pointer-events-none" />
-                <div className="absolute bottom-3.5 left-3.5 w-6 h-6 border-b-[3px] border-l-[3px] border-[#52B788] rounded-bl-lg pointer-events-none" />
-                <div className="absolute bottom-3.5 right-3.5 w-6 h-6 border-b-[3px] border-r-[3px] border-[#52B788] rounded-br-lg pointer-events-none" />
+              <div className="p-4 flex flex-col items-center justify-center w-full">
+                <div className="absolute top-3 left-3 w-5 h-5 border-t-[3px] border-l-[3px] border-[#52B788] rounded-tl-lg pointer-events-none" />
+                <div className="absolute top-3 right-3 w-5 h-5 border-t-[3px] border-r-[3px] border-[#52B788] rounded-tr-lg pointer-events-none" />
+                <div className="absolute bottom-3 left-3 w-5 h-5 border-b-[3px] border-l-[3px] border-[#52B788] rounded-bl-lg pointer-events-none" />
+                <div className="absolute bottom-3 right-3 w-5 h-5 border-b-[3px] border-r-[3px] border-[#52B788] rounded-br-lg pointer-events-none" />
 
-                <div className="w-11 h-11 rounded-2xl bg-white/10 backdrop-blur-xs flex items-center justify-center mb-2.5 border border-white/15">
-                  <ScanLine className="w-6 h-6 text-[#74C69D]" />
+                <div className="w-10 h-10 rounded-2xl bg-white/10 backdrop-blur-xs flex items-center justify-center mb-2 border border-white/15">
+                  <ScanLine className="w-5 h-5 text-[#74C69D]" />
                 </div>
 
                 <p className="text-sm font-bold tracking-tight">Ready to Scan</p>
-                <p className="text-[11px] text-white/70 max-w-[230px] mt-0.5 mb-4">
+                <p className="text-[11px] text-white/70 max-w-[230px] mt-0.5 mb-3">
                   Point your camera at a barcode, or upload a photo.
                 </p>
 
@@ -915,7 +915,7 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
             <div className="relative rounded-2xl overflow-hidden bg-[#141C18] border border-[#2F4037]">
               <video
                 ref={labelVideoRef}
-                className="w-full h-[220px] object-cover"
+                className="w-full h-[195px] sm:h-[215px] object-cover"
                 playsInline
                 muted
                 autoPlay
@@ -945,7 +945,7 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
               </div>
             </div>
           ) : ocrIngredients ? (
-            <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] px-3 py-2 flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs font-bold text-[#1E2421]">
                 {ocrLoading ? ocrStage || 'Scanning new label...' : 'Label photo active'}
               </div>
@@ -982,9 +982,9 @@ export const BarcodeScanner: React.FC<BarcodeScannerProps> = ({
             <div
               onDragOver={(e) => e.preventDefault()}
               onDrop={handleLabelDrop}
-              className="rounded-2xl bg-[#FAF7F2] border border-dashed border-[#CFC7B8] p-4 flex flex-col items-center text-center space-y-2.5"
+              className="rounded-2xl bg-[#FAF7F2] border border-dashed border-[#CFC7B8] p-3.5 flex flex-col items-center text-center space-y-2"
             >
-              <div className="w-11 h-11 rounded-2xl bg-[#E7F2EC] text-[#146C43] flex items-center justify-center">
+              <div className="w-10 h-10 rounded-2xl bg-[#E7F2EC] text-[#146C43] flex items-center justify-center">
                 {ocrLoading ? (
                   <Loader2 className="w-5 h-5 animate-spin" />
                 ) : (

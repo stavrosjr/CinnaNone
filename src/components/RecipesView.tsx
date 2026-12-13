@@ -19,8 +19,11 @@ import {
   Edit3,
   ExternalLink,
   FileText,
+  FolderOpen,
+  Globe,
   Heart,
   ImagePlus,
+  Images,
   LayoutGrid,
   Leaf,
   Link2,
@@ -32,7 +35,10 @@ import {
   RotateCcw,
   Search,
   Share2,
+  ShoppingBasket,
   SlidersHorizontal,
+  Sparkles,
+  Star,
   Sun,
   Timer,
   Trash2,
@@ -53,18 +59,29 @@ import {
   deleteSharedRecipeFromCloud,
   publishSharedRecipeToCloud,
 } from '../lib/firestoreStore';
-import { prepareImageForOcr } from '../lib/imageUtils';
+import { showActionToast } from '../lib/actionToast';
+import {
+  compressBase64DishPhoto,
+  prepareImageForOcr,
+  prepareRecipeDishPhoto,
+  sanitizeRecipePhotoUrl,
+} from '../lib/imageUtils';
+import { CompactSortButton, type CompactSortOption } from './CompactSortButton';
 import { InAppCameraModal } from './InAppCameraModal';
+import { MassAddPhotosModal } from './MassAddPhotosModal';
 import { formatScaledIngredient } from '../lib/recipeScale';
 import { scrollPageToTop, scrollToElementTop } from '../lib/scrollUtils';
+import { useBackHandler } from '../lib/useBackNavigation';
 import { useWakeLock } from '../lib/useWakeLock';
 import {
   classifyRecipeCategory,
   encodeSharedRecipeUrlParam,
   formatRecipeAsPlainText,
+  hasMeaningfulRecipeConversion,
   isCopycatRecipe,
   isGenericPlaceholderSwap,
   isIngredientAlreadyVegetarian,
+  isMeaningfulIngredientConversion,
   isNaturallyMeatOrFishIngredient,
   isNaturallyVeganIngredient,
   normalizeRecipeCategory,
@@ -73,15 +90,22 @@ import {
   resolveStepEntriesForVariation,
 } from '../lib/recipeUtils';
 import {
+  buildAiDietaryCheckCacheKey,
+  loadAiDietaryCheckCache,
+  loadRecipeSortOrder,
   loadRecipeViewMode,
   loadSharedRecipeIdsMap,
   removeSharedRecipeId,
+  saveRecipeSortOrder,
   saveRecipeViewMode,
   saveSharedRecipeId,
+  type RecipeBookSortOrder,
+  type RecipeBookViewMode,
 } from '../lib/storage';
 import { CookingTimersPanel } from './CookingTimersPanel';
 import { DietaryCheckPanel } from './DietaryCheckPanel';
 import { DietaryFlagToggle } from './DietaryFlagToggle';
+import { ReaderIconAction, RecipeThumbnail } from './RecipeThumbnail';
 import { DietaryTicks } from './StatusBadge';
 import {
   computeEffectiveRemaining,
@@ -90,9 +114,12 @@ import {
 } from '../lib/cookingTimers';
 import {
   RECIPE_CATEGORIES,
+  type AiDietaryCheckResult,
   type CookingTimer,
   type DietaryPreference,
   type DietarySuitability,
+  type FamilyListItem,
+  type JoinedFamilyListRef,
   type MeasurementUnitDefault,
   type PantryMark,
   type ProductType,
@@ -104,11 +131,20 @@ import {
   type RecipeMealFocus,
   type RecipeSuggestion,
   type RecipeVariationOption,
+  type RestockItem,
   type SavedRecipe,
   type ScanHistoryItem,
   type ShoppingListItem,
   type UserProfile,
 } from '../types/allergen';
+
+const MAX_RECIPE_IMPORT_PAGES = 15;
+const OCR_COMBINE_BATCH_SIZE = 3;
+
+function stripPhotoForOcrMerge(recipe: SavedRecipe): Omit<SavedRecipe, 'photoUrl'> {
+  const { photoUrl: _omitPhoto, ...rest } = recipe;
+  return rest;
+}
 
 interface RecipesViewProps {
   activeProfile: UserProfile;
@@ -117,6 +153,13 @@ interface RecipesViewProps {
   shoppingList: ShoppingListItem[];
   checklist: RecipeChecklistItem[];
   onChangeChecklist: React.Dispatch<React.SetStateAction<RecipeChecklistItem[]>>;
+  restockList?: RestockItem[];
+  onUpdateRestockItem?: (itemId: string, patch: Partial<RestockItem>) => void;
+  onRemoveRestockItem?: (itemId: string) => void;
+  activeFamilyList?: JoinedFamilyListRef | null;
+  familyItems?: FamilyListItem[];
+  onUpsertFamilyItem?: (listId: string, item: FamilyListItem) => Promise<void>;
+  onDeleteFamilyItem?: (listId: string, itemId: string) => Promise<void>;
   recipeBook: SavedRecipe[];
   defaultMeasurementUnit: MeasurementUnitDefault;
   onChangeDefaultMeasurementUnit: (unit: MeasurementUnitDefault) => void;
@@ -162,6 +205,45 @@ interface StagedImportFile {
   textContent?: string;
 }
 
+interface UnpackedPaprikaRecipe {
+  name: string;
+  description: string;
+  ingredients: string;
+  directions: string;
+  notes: string;
+  prepTime: string;
+  cookTime: string;
+  totalTime: string;
+  servings: string;
+  categories: string[];
+  source: string;
+  sourceUrl?: string;
+  imageUrl?: string;
+  photoDataBase64?: string;
+  photoMimeType?: string;
+  onFavorites: boolean;
+  rating: number;
+}
+
+interface QueuedPaprikaRecipe extends UnpackedPaprikaRecipe {
+  queueId: string;
+  isDuplicate: boolean;
+  duplicateReason?: 'book' | 'batch';
+  hasEmbeddedPhoto: boolean;
+}
+
+function isPaprikaExportFile(file: File): boolean {
+  const lower = (file.name || '').trim().toLowerCase();
+  return lower.endsWith('.paprikarecipe') || lower.endsWith('.paprikarecipes');
+}
+
+function normalizeRecipeTitleKey(title: string): string {
+  return String(title || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
 interface CustomIngredientDraft {
   amount: string;
   item: string;
@@ -186,8 +268,10 @@ interface CustomRecipeDraft {
   cookTimeMinutes: string;
   servings: string;
   bookStatus: RecipeBookStatus;
+  rating?: number;
   source: SavedRecipe['source'];
   sourceUrl?: string;
+  photoUrl?: string;
   hasNonUkOrigin?: boolean;
   originalTemperatureNote?: string;
   originalSteps?: string[];
@@ -224,7 +308,8 @@ function createEmptyCustomDraft(): CustomRecipeDraft {
     prepTimeMinutes: '10',
     cookTimeMinutes: '20',
     servings: '2',
-    bookStatus: 'favourite',
+    bookStatus: 'saved',
+    rating: undefined,
     source: 'custom',
     notes: '',
     ingredients: [createEmptyIngredientDraft(), createEmptyIngredientDraft()],
@@ -458,7 +543,17 @@ async function prepareRecipeUploadPayload(
     };
   }
 
-  const prepared = await prepareImageForOcr(file, 1500, 0.84, signal);
+  const isImageLike =
+    rawType.startsWith('image/') ||
+    /\.(jpe?g|png|webp|gif|heic|heif|bmp|avif|tiff?)$/i.test(lowerName);
+
+  if (!isImageLike) {
+    throw new Error(
+      `"${file.name}" isn't a supported recipe file. Please choose a photo, PDF, text/Word doc, or Paprika export (.paprikarecipe / .paprikarecipes).`
+    );
+  }
+
+  const prepared = await prepareImageForOcr(file, 1800, 0.9, signal);
   if (!hasNonEmptyDataUrlPayload(prepared.imageBase64)) {
     throw new Error(`Could not read "${file.name}". Please try another photo or screenshot.`);
   }
@@ -513,45 +608,82 @@ interface RecipeSafetyEntry {
   dietaryMismatchReason: string | null;
 }
 
+interface RecipeShopPopupItem {
+  kind: 'family' | 'checklist' | 'restock';
+  id: string;
+  name: string;
+  amount: string;
+  quantityCount: number;
+  checked: boolean;
+  recipeTitle: string;
+  addedByName?: string;
+  canDelete: boolean;
+  rawFamily?: FamilyListItem;
+  rawChecklist?: RecipeChecklistItem;
+  rawRestock?: RestockItem;
+}
+
 const EMPTY_BASKET: string[] = [];
+
+type FindRecipeSortOrder = 'default' | RecipeBookSortOrder;
+
+type RecipeSortOptionItem<T extends string> = CompactSortOption<T>;
+
+const BOOK_SORT_OPTIONS: ReadonlyArray<RecipeSortOptionItem<RecipeBookSortOrder>> = [
+  { value: 'newest', label: 'Newest saved', shortLabel: 'Newest' },
+  { value: 'oldest', label: 'Oldest saved', shortLabel: 'Oldest' },
+  { value: 'highest_rated', label: 'Highest rated', shortLabel: 'Top rated' },
+  { value: 'title_asc', label: 'Name (A–Z)', shortLabel: 'A–Z' },
+  { value: 'title_desc', label: 'Name (Z–A)', shortLabel: 'Z–A' },
+  { value: 'time_asc', label: 'Quickest cook time', shortLabel: 'Quickest' },
+  { value: 'time_desc', label: 'Longest cook time', shortLabel: 'Longest' },
+];
+
+const FIND_SORT_OPTIONS: ReadonlyArray<RecipeSortOptionItem<FindRecipeSortOrder>> = [
+  { value: 'default', label: 'Best match', shortLabel: 'Best match' },
+  { value: 'title_asc', label: 'Name (A–Z)', shortLabel: 'A–Z' },
+  { value: 'title_desc', label: 'Name (Z–A)', shortLabel: 'Z–A' },
+  { value: 'time_asc', label: 'Quickest cook time', shortLabel: 'Quickest' },
+  { value: 'time_desc', label: 'Longest cook time', shortLabel: 'Longest' },
+  { value: 'newest', label: 'Newest saved', shortLabel: 'Newest' },
+  { value: 'oldest', label: 'Oldest saved', shortLabel: 'Oldest' },
+];
+
+function parseSavedTimestampMs(savedAt?: string): number {
+  if (!savedAt) return 0;
+  const parsed = Date.parse(savedAt);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 
 interface ExpandedRecipeBodyProps {
   variant: 'find' | 'book';
   recipe: RecipeSuggestion;
-  activeProfile: UserProfile;
-  recipeDietaryFlag: DietaryPreference;
-  safety?: RecipeSafetyEntry;
   activeMode: RecipeDietarySwapMode;
   addedNotice?: string;
   targetServings: number;
   activeVariation: RecipeVariationOption;
   hasVariations: boolean;
   checklistNameSet: Set<string>;
+  activeShopListLabel: string;
+  recipeListCount: number;
   coveredBasket: string[];
   unitView: MeasurementUnitDefault;
-  savedStatus?: RecipeBookStatus | null;
   isCopycat?: boolean;
-  isAppending?: boolean;
-  confirmRemove?: boolean;
-  onSaveSuggestion: (recipe: RecipeSuggestion, status: RecipeBookStatus) => void;
-  onChangeBookStatus: (recipe: SavedRecipe, nextStatus: RecipeBookStatus) => void;
-  onOpenShare: (recipe: RecipeSuggestion | SavedRecipe) => void;
   onTriggerAppend: (recipeId: string) => void;
-  onEditRecipe: (recipe: SavedRecipe) => void;
-  onToggleConfirmRemove: (recipeId: string) => void;
-  onConfirmDelete: (recipeId: string) => void;
-  onCancelRemove: () => void;
   onUpdateServings: (recipe: RecipeSuggestion, nextServings: number) => void;
   onChangeUnitView: (recipeId: string, unit: MeasurementUnitDefault) => void;
   onChangeVariation: (recipeId: string, variation: RecipeVariationOption) => void;
   onChangeSwapMode: (recipeId: string, mode: RecipeDietarySwapMode) => void;
   onAddNeeded: (recipe: RecipeSuggestion, coverBasket: string[]) => void;
+  onOpenRecipeShopList: (recipe: RecipeSuggestion, coverBasket: string[]) => void;
   onOpenChecklist: () => void;
   onAddSingleToChecklist: (
     name: string,
     amount: string,
     recipeTitle: string,
-    mode: RecipeDietarySwapMode
+    mode: RecipeDietarySwapMode,
+    recipeId?: string
   ) => void;
   cookingTimers?: CookingTimer[];
   timerNowMs?: number;
@@ -570,34 +702,24 @@ interface ExpandedRecipeBodyProps {
 const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
   variant,
   recipe,
-  activeProfile,
-  recipeDietaryFlag,
-  safety,
   activeMode,
   addedNotice,
   targetServings,
   activeVariation,
   hasVariations,
   checklistNameSet,
+  activeShopListLabel,
+  recipeListCount,
   coveredBasket,
   unitView,
-  savedStatus,
   isCopycat = false,
-  isAppending = false,
-  confirmRemove = false,
-  onSaveSuggestion,
-  onChangeBookStatus,
-  onOpenShare,
   onTriggerAppend,
-  onEditRecipe,
-  onToggleConfirmRemove,
-  onConfirmDelete,
-  onCancelRemove,
   onUpdateServings,
   onChangeUnitView,
   onChangeVariation,
   onChangeSwapMode,
   onAddNeeded,
+  onOpenRecipeShopList,
   onOpenChecklist,
   onAddSingleToChecklist,
   cookingTimers = [],
@@ -614,10 +736,13 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
   const hasUkConversion = useMemo(
     () =>
       variant === 'book' &&
-      (Boolean(savedRecipe?.hasNonUkOrigin) ||
-        recipe.ingredients.some((i) => Boolean(i.isUkConverted)) ||
-        Boolean(savedRecipe?.originalSteps && savedRecipe.originalSteps.length > 0)),
-    [variant, savedRecipe, recipe.ingredients]
+      hasMeaningfulRecipeConversion({
+        ingredients: recipe.ingredients,
+        steps: recipe.steps,
+        originalSteps: savedRecipe?.originalSteps,
+        originalTemperatureNote: savedRecipe?.originalTemperatureNote,
+      }),
+    [variant, savedRecipe, recipe.ingredients, recipe.steps]
   );
 
   const showOriginal = unitView === 'original' && hasUkConversion;
@@ -634,16 +759,6 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
   const visibleStepEntries = useMemo(
     () => resolveStepEntriesForVariation(activeSteps, recipe.stepVariations, activeVariation),
     [activeSteps, recipe.stepVariations, activeVariation]
-  );
-
-  const dietaryIngredientsList = useMemo(
-    () =>
-      visibleIngredients.map((i) =>
-        [i.amount, resolveIngredientTextForVariation(i.item, activeVariation, i)]
-          .filter(Boolean)
-          .join(' ')
-      ),
-    [visibleIngredients, activeVariation]
   );
 
   const ingredientRows = useMemo(
@@ -721,435 +836,266 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
     ]
   );
 
+  const missingFromBasketCount = useMemo(() => {
+    if (variant !== 'find' || coveredBasket.length === 0) return 0;
+    return ingredientRows.filter((row) => !row.inBasket).length;
+  }, [variant, coveredBasket.length, ingredientRows]);
+
+  const inBasketCount = useMemo(() => {
+    if (variant !== 'find' || coveredBasket.length === 0) return 0;
+    return ingredientRows.filter((row) => row.inBasket).length;
+  }, [variant, coveredBasket.length, ingredientRows]);
+
   return (
-    <div className="space-y-4">
-      {variant === 'find' ? (
-        <>
-          {safety && recipeDietaryFlag !== 'none' && (
-            <DietaryCheckPanel
-              title={recipe.title}
-              ingredients={dietaryIngredientsList}
-              profile={activeProfile}
-              suitability={safety.dietarySuitability}
-              compact
-            />
-          )}
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => onSaveSuggestion(recipe, 'favourite')}
-              aria-pressed={savedStatus === 'favourite'}
-              title={
-                savedStatus === 'favourite'
-                  ? 'Click again to remove from Favourites'
-                  : 'Save to Favourites'
-              }
-              className={`flex-1 min-h-[44px] px-3 py-1.5 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-                savedStatus === 'favourite'
-                  ? 'bg-[#C85A28]/12 border-[#C85A28]/35 text-[#B04819]'
-                  : 'bg-white hover:bg-[#FAF7F2] border-[#DDD6C9] text-[#1E2421]'
-              }`}
-            >
-              <Heart
-                className={`w-3.5 h-3.5 ${
-                  savedStatus === 'favourite' ? 'fill-[#C85A28] text-[#C85A28]' : ''
-                }`}
-              />
-              <span>{savedStatus === 'favourite' ? 'In Favourites' : 'Favourite'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onSaveSuggestion(recipe, 'try_later')}
-              aria-pressed={savedStatus === 'try_later'}
-              title={
-                savedStatus === 'try_later'
-                  ? 'Click again to remove from Try Later'
-                  : 'Save to Try Later'
-              }
-              className={`flex-1 min-h-[44px] px-3 py-1.5 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-                savedStatus === 'try_later'
-                  ? 'bg-[#E7F2EC] border-[#146C43]/35 text-[#146C43]'
-                  : 'bg-white hover:bg-[#FAF7F2] border-[#DDD6C9] text-[#1E2421]'
-              }`}
-            >
-              <Bookmark
-                className={`w-3.5 h-3.5 ${savedStatus === 'try_later' ? 'fill-[#146C43]' : ''}`}
-              />
-              <span>{savedStatus === 'try_later' ? 'Saved Later' : 'Try Later'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onOpenShare(recipe)}
-              aria-label={`Share ${recipe.title}`}
-              className="min-h-[44px] px-3 py-1.5 rounded-xl border border-[#DDD6C9] bg-white hover:bg-[#EFEAE1] text-[#146C43] text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Share2 className="w-3.5 h-3.5" />
-              <span>Share</span>
-            </button>
-          </div>
-        </>
-      ) : savedRecipe ? (
-        <>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex rounded-xl bg-[#EFEAE1] p-0.5">
-              <button
-                type="button"
-                onClick={() => onChangeBookStatus(savedRecipe, 'favourite')}
-                aria-pressed={savedRecipe.bookStatus === 'favourite'}
-                title={
-                  savedRecipe.bookStatus === 'favourite'
-                    ? 'Click again to remove from Recipe Book'
-                    : 'Move to Favourites'
-                }
-                className={`min-h-[38px] px-2.5 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-colors ${
-                  savedRecipe.bookStatus === 'favourite'
-                    ? 'bg-white text-[#B04819] shadow-2xs'
-                    : 'text-[#646E68]'
-                }`}
-              >
-                <Heart
-                  className={`w-3 h-3 ${
-                    savedRecipe.bookStatus === 'favourite'
-                      ? 'fill-[#C85A28] text-[#C85A28]'
-                      : ''
-                  }`}
-                />
-                Favourite
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeBookStatus(savedRecipe, 'try_later')}
-                aria-pressed={savedRecipe.bookStatus === 'try_later'}
-                title={
-                  savedRecipe.bookStatus === 'try_later'
-                    ? 'Click again to remove from Recipe Book'
-                    : 'Move to Try Later'
-                }
-                className={`min-h-[38px] px-2.5 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-colors ${
-                  savedRecipe.bookStatus === 'try_later'
-                    ? 'bg-white text-[#146C43] shadow-2xs'
-                    : 'text-[#646E68]'
-                }`}
-              >
-                <Bookmark
-                  className={`w-3 h-3 ${
-                    savedRecipe.bookStatus === 'try_later' ? 'fill-[#146C43]' : ''
-                  }`}
-                />
-                Try Later
-              </button>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => onOpenShare(savedRecipe)}
-                aria-label={`Share ${savedRecipe.title}`}
-                title="Share recipe link or copy text"
-                className="min-h-[40px] px-2.5 rounded-xl bg-white hover:bg-[#EFEAE1] border border-[#DDD6C9] flex items-center justify-center gap-1 text-[11px] font-bold text-[#146C43] whitespace-nowrap"
-              >
-                <Share2 className="w-3.5 h-3.5 shrink-0" />
-                <span>Share</span>
-              </button>
-              <button
-                type="button"
-                disabled={isAppending}
-                onClick={() => onTriggerAppend(savedRecipe.id)}
-                aria-label={`Add photo or PDF page to ${savedRecipe.title}`}
-                title="Add another screenshot, photo, or PDF page to this recipe"
-                className="min-h-[40px] px-2.5 rounded-xl bg-white hover:bg-[#EFEAE1] border border-[#DDD6C9] flex items-center justify-center gap-1 text-[11px] font-bold text-[#146C43] disabled:opacity-55 whitespace-nowrap"
-              >
-                {isAppending ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                ) : (
-                  <ImagePlus className="w-3.5 h-3.5 shrink-0" />
-                )}
-                <span>{isAppending ? 'Merging...' : 'Add Page'}</span>
-              </button>
-              {savedRecipe.sourceUrl && (
-                <a
-                  href={savedRecipe.sourceUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  aria-label="Open original recipe webpage"
-                  className="min-w-[40px] min-h-[40px] rounded-xl bg-white hover:bg-[#EFEAE1] border border-[#DDD6C9] flex items-center justify-center text-[#146C43]"
-                >
-                  <ExternalLink className="w-4 h-4" />
-                </a>
-              )}
-              <button
-                type="button"
-                onClick={() => onEditRecipe(savedRecipe)}
-                aria-label={`Edit ${savedRecipe.title}`}
-                className="min-w-[40px] min-h-[40px] rounded-xl bg-white hover:bg-[#EFEAE1] border border-[#DDD6C9] flex items-center justify-center text-[#1E2421]"
-              >
-                <Edit3 className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onToggleConfirmRemove(savedRecipe.id)}
-                aria-label={`Delete ${savedRecipe.title} from Recipe Book`}
-                className="min-w-[40px] min-h-[40px] rounded-xl bg-white hover:bg-[#C85A28]/10 border border-[#DDD6C9] flex items-center justify-center text-[#9E3E14]"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-
-          {confirmRemove && (
-            <div
-              role="alert"
-              className="rounded-2xl bg-[#C85A28]/12 border border-[#C85A28]/30 px-3.5 py-3 flex flex-wrap items-center justify-between gap-2.5"
-            >
-              <span className="text-xs font-semibold text-[#8A320C]">
-                Remove &ldquo;{savedRecipe.title}&rdquo; from your Recipe Book?
+    <div className="md:flex-1 md:min-h-0 md:flex md:flex-col">
+      <div className="md:flex-1 md:min-h-0 md:grid md:grid-cols-12 md:gap-3.5 space-y-3 md:space-y-0">
+        {/* Unified Ingredients Card (Shopping Bar + Scaling/Swaps Controls + Tight Rows) */}
+        <div className="md:col-span-6 lg:col-span-5 md:h-full md:min-h-0 md:flex md:flex-col space-y-1.5">
+          <div className="flex items-center justify-between gap-2 px-0.5 md:shrink-0">
+            <h4 className="text-xs font-extrabold tracking-tight text-[#1E2421]">
+              {variant === 'find'
+                ? activeVariation === 'all'
+                  ? 'Ingredients & Veg Alternatives'
+                  : activeVariation === 'meat'
+                    ? 'Ingredients (Meat)'
+                    : 'Ingredients (Vegetarian)'
+                : 'Ingredients'}
+            </h4>
+            {ingredientRows.length > 0 && (
+              <span className="text-[11px] font-medium text-[#646E68] tabular-nums">
+                {ingredientRows.length} {ingredientRows.length === 1 ? 'item' : 'items'}
               </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => onConfirmDelete(savedRecipe.id)}
-                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[#C85A28] text-white text-xs font-bold hover:brightness-110 whitespace-nowrap"
-                >
-                  Remove
-                </button>
-                <button
-                  type="button"
-                  onClick={onCancelRemove}
-                  className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-[#DDD6C9] text-[#1E2421] text-xs font-semibold hover:bg-[#FAF7F2] whitespace-nowrap"
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
-          )}
-
-          {safety && recipeDietaryFlag !== 'none' && (
-            <DietaryCheckPanel
-              title={savedRecipe.title}
-              ingredients={dietaryIngredientsList}
-              profile={activeProfile}
-              suitability={safety.dietarySuitability}
-              compact
-            />
-          )}
-        </>
-      ) : null}
-
-      <div className="md:grid md:grid-cols-12 md:gap-5 md:items-start space-y-4 md:space-y-0">
-        <div className="md:col-span-5 space-y-3.5">
-          {variant === 'book' && hasUkConversion && (
-            <div className="rounded-2xl bg-[#FFF7ED] border border-[#C85A28]/25 p-3 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-extrabold text-[#9E3E14]">
-                  UK Kitchen Localization
-                </span>
-                <div className="inline-flex rounded-xl bg-white border border-[#C85A28]/20 p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => onChangeUnitView(recipe.id, 'uk')}
-                    className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
-                      !showOriginal
-                        ? 'bg-[#146C43] text-white'
-                        : 'text-[#646E68] hover:text-[#1E2421]'
-                    }`}
-                  >
-                    UK Converted
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onChangeUnitView(recipe.id, 'original')}
-                    className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
-                      showOriginal
-                        ? 'bg-[#C85A28] text-white'
-                        : 'text-[#646E68] hover:text-[#1E2421]'
-                    }`}
-                  >
-                    Original
-                  </button>
-                </div>
-              </div>
-              {savedRecipe?.originalTemperatureNote && (
-                <p className="text-[11px] font-semibold text-[#646E68]">
-                  {savedRecipe.originalTemperatureNote}
-                </p>
-              )}
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-white border border-[#EAE4D9] px-3 py-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <Users className="w-4 h-4 text-[#146C43] shrink-0" />
-              <div className="text-xs font-extrabold text-[#1E2421] tabular-nums">
-                Portions: {targetServings}
-                {isScaled && (
-                  <span className="ml-1.5 text-[11px] font-semibold text-[#146C43]">
-                    ({(targetServings / baseServings).toFixed(2).replace(/\.?0+$/, '')}× of{' '}
-                    {baseServings})
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => onUpdateServings(recipe, targetServings - 1)}
-                disabled={targetServings <= 1}
-                aria-label="Decrease portions"
-                className="min-w-[36px] min-h-[36px] rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] disabled:opacity-40 border border-[#DDD6C9] flex items-center justify-center text-[#1E2421] transition-colors"
-              >
-                <Minus className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onUpdateServings(recipe, targetServings + 1)}
-                disabled={targetServings >= 24}
-                aria-label="Increase portions"
-                className="min-w-[36px] min-h-[36px] rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] disabled:opacity-40 border border-[#DDD6C9] flex items-center justify-center text-[#1E2421] transition-colors"
-              >
-                <Plus className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onUpdateServings(recipe, baseServings * 2)}
-                disabled={baseServings * 2 > 24}
-                className="min-h-[36px] px-2.5 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] disabled:opacity-40 border border-[#DDD6C9] text-[11px] font-bold text-[#1E2421] tabular-nums"
-              >
-                2×
-              </button>
-              {isScaled && (
-                <button
-                  type="button"
-                  onClick={() => onUpdateServings(recipe, baseServings)}
-                  aria-label="Reset portions to original"
-                  className="min-h-[36px] px-2 rounded-xl text-[11px] font-bold text-[#146C43] hover:bg-[#E7F2EC] inline-flex items-center gap-1"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                  Reset
-                </button>
-              )}
-            </div>
-          </div>
-
-          {hasVariations && (
-            <div className="bg-white rounded-2xl border border-[#EAE4D9] p-3 flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-extrabold text-[#1E2421]">Recipe Version:</span>
-              <div
-                role="group"
-                aria-label="Choose Meat or Vegetarian version"
-                className="inline-flex rounded-xl bg-[#EFEAE1] p-0.5"
-              >
-                {(
-                  [
-                    { id: 'all', label: 'All Options' },
-                    { id: 'meat', label: 'Meat' },
-                    { id: 'veg', label: 'Vegetarian' },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    aria-pressed={activeVariation === opt.id}
-                    onClick={() => onChangeVariation(recipe.id, opt.id)}
-                    className={`min-h-[34px] px-3 py-1 rounded-lg text-[11px] font-bold transition-colors ${
-                      activeVariation === opt.id
-                        ? opt.id === 'meat'
-                          ? 'bg-white text-[#9E3E14] shadow-2xs'
-                          : opt.id === 'veg'
-                            ? 'bg-white text-[#146C43] shadow-2xs'
-                            : 'bg-white text-[#1E2421] shadow-2xs'
-                        : 'text-[#646E68] hover:text-[#1E2421]'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          <div className="bg-white rounded-2xl border border-[#EAE4D9] p-3 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-extrabold text-[#1E2421]">
-                {variant === 'find'
-                  ? 'Add needed ingredients as:'
-                  : 'Add ingredients to Shopping List as:'}
-              </span>
-              <div className="inline-flex rounded-xl bg-[#EFEAE1] p-0.5">
-                {(
-                  [
-                    { id: 'standard', label: 'Standard' },
-                    { id: 'vegetarian', label: 'Vegetarian' },
-                  ] as const
-                ).map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => onChangeSwapMode(recipe.id, m.id)}
-                    className={`min-h-[34px] px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors ${
-                      (activeMode === 'vegan' ? 'vegetarian' : activeMode) === m.id
-                        ? 'bg-white text-[#146C43] shadow-2xs'
-                        : 'text-[#646E68] hover:text-[#1E2421]'
-                    }`}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => onAddNeeded(recipe, coveredBasket)}
-              className="w-full min-h-[44px] py-2 px-3 rounded-xl bg-[#E7F2EC] hover:bg-[#D5E9DE] border border-[#146C43]/25 text-[#146C43] text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-colors"
-            >
-              <ListChecks className="w-4 h-4" />
-              <span>
-                {variant === 'find'
-                  ? 'Add Needed Items to Shopping List'
-                  : 'Add Ingredients to Shopping List'}
-              </span>
-            </button>
-
-            {addedNotice && (
-              <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[#146C43]">
-                <span>{addedNotice}</span>
-                <button
-                  type="button"
-                  onClick={onOpenChecklist}
-                  className="font-extrabold underline shrink-0"
-                >
-                  Open List
-                </button>
-              </div>
             )}
           </div>
 
-          {variant === 'book' && isCopycat && savedRecipe?.notes && (
-            <div className="rounded-2xl bg-[#E7F2EC]/80 border border-[#146C43]/25 px-3 py-2.5 text-xs space-y-1">
-              <div className="text-[11px] font-extrabold uppercase tracking-wider text-[#146C43] flex items-center gap-1.5">
-                <Leaf className="w-3.5 h-3.5 shrink-0" />
-                <span>Allergy &amp; Dietary Safe Swaps</span>
-              </div>
-              <p className="text-[#1E2421] leading-relaxed">{savedRecipe.notes}</p>
-            </div>
-          )}
+          <div className="bg-white rounded-2xl border border-[#EAE4D9] overflow-hidden md:flex-1 md:min-h-0 md:flex md:flex-col">
+            {/* Pinned Compact Add All Ingredients & Recipe List Strip */}
+            {ingredientRows.length > 0 && (
+              <div className="bg-[#FAF7F2]/65 border-b border-[#F1ECE3] px-2.5 sm:px-3 py-2 space-y-1.5 md:shrink-0">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="font-medium text-[#646E68] truncate">
+                    Shopping list:{' '}
+                    <strong className="font-bold text-[#146C43]">{activeShopListLabel}</strong>
+                  </span>
+                  {variant === 'find' && inBasketCount > 0 && missingFromBasketCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onAddNeeded(recipe, coveredBasket)}
+                      className="font-bold text-[#146C43] hover:underline shrink-0 tabular-nums"
+                    >
+                      + Missing only ({missingFromBasketCount})
+                    </button>
+                  )}
+                </div>
 
-          {ingredientRows.length > 0 ? (
-            <div className="space-y-2">
-              <h4 className="text-xs font-extrabold uppercase tracking-wider text-[#1E2421]">
-                {variant === 'find'
-                  ? activeVariation === 'all'
-                    ? 'Ingredients & Vegetarian Alternatives'
-                    : activeVariation === 'meat'
-                      ? 'Ingredients (Meat)'
-                      : 'Ingredients (Vegetarian)'
-                  : 'Ingredients'}
-              </h4>
-              <div className="bg-white rounded-2xl border border-[#EAE4D9] divide-y divide-[#F1ECE3] overflow-hidden">
-                {ingredientRows.map(
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onAddNeeded(recipe, EMPTY_BASKET)}
+                    className="flex-1 min-h-[38px] sm:min-h-[40px] py-1.5 px-3 rounded-xl bg-[#146C43] hover:bg-[#198251] active:scale-[0.99] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                  >
+                    <ListChecks className="w-3.5 h-3.5 shrink-0" />
+                    <span>Add All Ingredients</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onOpenRecipeShopList(recipe, coveredBasket)}
+                    className="min-h-[38px] sm:min-h-[40px] py-1.5 px-2.5 rounded-xl bg-white hover:bg-[#EFEAE1] border border-[#DDD6C9] text-[#1E2421] text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap tabular-nums shrink-0"
+                  >
+                    <ShoppingBasket className="w-3.5 h-3.5 text-[#146C43] shrink-0" />
+                    <span>
+                      Recipe List{recipeListCount > 0 ? ` (${recipeListCount})` : ''}
+                    </span>
+                  </button>
+                </div>
+
+                {addedNotice && (
+                  <div
+                    role="status"
+                    className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[#146C43]"
+                  >
+                    <span>{addedNotice}</span>
+                    <button
+                      type="button"
+                      onClick={onOpenChecklist}
+                      className="font-bold underline shrink-0"
+                    >
+                      Open Shop
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Independently Scrollable Controls & Hairline Ingredient Rows on Tablet/Desktop */}
+            <div className="divide-y divide-[#F1ECE3] md:flex-1 md:min-h-0 md:overflow-y-auto md:overscroll-contain">
+              {variant === 'book' && hasUkConversion && (
+                <div className="bg-[#FFF7ED]/70 px-3 py-1.5 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-[#9E3E14]">Units</span>
+                    <div className="inline-flex rounded-lg bg-white border border-[#C85A28]/20 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => onChangeUnitView(recipe.id, 'uk')}
+                        className={`min-h-[26px] px-2.5 rounded-md text-[11px] font-bold transition-colors whitespace-nowrap ${
+                          !showOriginal
+                            ? 'bg-[#146C43] text-white'
+                            : 'text-[#646E68] hover:text-[#1E2421]'
+                        }`}
+                      >
+                        UK
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onChangeUnitView(recipe.id, 'original')}
+                        className={`min-h-[26px] px-2.5 rounded-md text-[11px] font-bold transition-colors whitespace-nowrap ${
+                          showOriginal
+                            ? 'bg-[#C85A28] text-white'
+                            : 'text-[#646E68] hover:text-[#1E2421]'
+                        }`}
+                      >
+                        Original
+                      </button>
+                    </div>
+                  </div>
+                  {savedRecipe?.originalTemperatureNote && (
+                    <p className="text-[11px] font-medium text-[#646E68]">
+                      {savedRecipe.originalTemperatureNote}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 px-3 py-1.5">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Users className="w-3.5 h-3.5 text-[#146C43] shrink-0" />
+                  <div className="text-xs font-bold text-[#1E2421] tabular-nums truncate">
+                    Portions: {targetServings}
+                    {isScaled && (
+                      <span className="ml-1 text-[11px] font-semibold text-[#146C43]">
+                        ({(targetServings / baseServings).toFixed(2).replace(/\.?0+$/, '')}×)
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onUpdateServings(recipe, targetServings - 1)}
+                    disabled={targetServings <= 1}
+                    aria-label="Decrease portions"
+                    className="w-8 h-8 rounded-lg bg-[#FAF7F2] hover:bg-[#EFEAE1] disabled:opacity-40 border border-[#DDD6C9] flex items-center justify-center text-[#1E2421] transition-colors"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateServings(recipe, targetServings + 1)}
+                    disabled={targetServings >= 24}
+                    aria-label="Increase portions"
+                    className="w-8 h-8 rounded-lg bg-[#FAF7F2] hover:bg-[#EFEAE1] disabled:opacity-40 border border-[#DDD6C9] flex items-center justify-center text-[#1E2421] transition-colors"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateServings(recipe, baseServings * 2)}
+                    disabled={baseServings * 2 > 24}
+                    className="h-8 px-2 rounded-lg bg-[#FAF7F2] hover:bg-[#EFEAE1] disabled:opacity-40 border border-[#DDD6C9] text-[11px] font-bold text-[#1E2421] tabular-nums"
+                  >
+                    2×
+                  </button>
+                  {isScaled && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateServings(recipe, baseServings)}
+                      aria-label="Reset portions to original"
+                      title="Reset to original servings"
+                      className="h-8 px-1.5 rounded-lg text-[11px] font-bold text-[#146C43] hover:bg-[#E7F2EC] inline-flex items-center gap-0.5"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Reset</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {hasVariations && (
+                <div className="px-3 py-1.5 flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#1E2421]">Version</span>
+                  <div
+                    role="group"
+                    aria-label="Choose Meat or Vegetarian version"
+                    className="inline-flex rounded-lg bg-[#EFEAE1] p-0.5"
+                  >
+                    {(
+                      [
+                        { id: 'all', label: 'All' },
+                        { id: 'meat', label: 'Meat' },
+                        { id: 'veg', label: 'Veg' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={activeVariation === opt.id}
+                        onClick={() => onChangeVariation(recipe.id, opt.id)}
+                        className={`min-h-[28px] px-2.5 py-0.5 rounded-md text-[11px] font-bold transition-colors whitespace-nowrap ${
+                          activeVariation === opt.id
+                            ? opt.id === 'meat'
+                              ? 'bg-white text-[#9E3E14] shadow-2xs'
+                              : opt.id === 'veg'
+                                ? 'bg-white text-[#146C43] shadow-2xs'
+                                : 'bg-white text-[#1E2421] shadow-2xs'
+                            : 'text-[#646E68] hover:text-[#1E2421]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="px-3 py-1.5 flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[#1E2421]">Ingredient swaps</span>
+                <div className="inline-flex rounded-lg bg-[#EFEAE1] p-0.5 shrink-0">
+                  {(
+                    [
+                      { id: 'standard', label: 'Standard' },
+                      { id: 'vegetarian', label: 'Vegetarian' },
+                    ] as const
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => onChangeSwapMode(recipe.id, m.id)}
+                      className={`min-h-[28px] px-2.5 py-0.5 rounded-md text-[11px] font-bold transition-colors whitespace-nowrap ${
+                        (activeMode === 'vegan' ? 'vegetarian' : activeMode) === m.id
+                          ? 'bg-white text-[#146C43] shadow-2xs'
+                          : 'text-[#646E68] hover:text-[#1E2421]'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {variant === 'book' && isCopycat && savedRecipe?.notes && (
+                <div className="bg-[#E7F2EC]/65 px-3 py-2 text-xs space-y-0.5">
+                  <div className="text-[11px] font-bold text-[#146C43] flex items-center gap-1">
+                    <Leaf className="w-3 h-3 shrink-0" />
+                    <span>Allergy &amp; dietary safe swaps</span>
+                  </div>
+                  <p className="text-[#1E2421] text-[11px] leading-snug">{savedRecipe.notes}</p>
+                </div>
+              )}
+
+              {ingredientRows.length > 0 ? (
+                ingredientRows.map(
                   ({
                     ing,
                     idx,
@@ -1169,22 +1115,22 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
                     return (
                       <React.Fragment key={`${ing.item}-${idx}`}>
                         {showSectionHeader && (
-                          <div className="bg-[#FAF7F2] px-3 py-2 text-[11px] font-extrabold uppercase tracking-wider text-[#146C43]">
+                          <div className="bg-[#FAF7F2] px-3 py-1.5 text-[11px] font-bold text-[#146C43]">
                             {currentSection}
                           </div>
                         )}
                         <div
-                          className={`p-3 space-y-2 ${
-                            variant === 'book' && !showOriginal && ing.isUkConverted
+                          className={`px-3 py-2 space-y-1 ${
+                            variant === 'book' && !showOriginal && isMeaningfulIngredientConversion(ing)
                               ? 'bg-[#FFFDF8]'
                               : ''
                           }`}
                         >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0">
-                              <div className="text-xs font-bold text-[#1E2421]">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0 leading-snug">
+                              <div className="text-xs font-medium text-[#1E2421]">
                                 {scaledDisplay.amount ? (
-                                  <span className="tabular-nums font-extrabold text-[#146C43] mr-1.5">
+                                  <span className="tabular-nums font-bold text-[#146C43] mr-1.5">
                                     {scaledDisplay.amount}
                                   </span>
                                 ) : null}
@@ -1192,19 +1138,19 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
                                 {activeVariation === 'all' &&
                                   (ing.variation === 'meat' || ing.variation === 'veg') && (
                                     <span
-                                      className={`ml-1.5 inline-block px-1.5 py-0.5 rounded-md text-[10px] font-extrabold align-middle ${
+                                      className={`ml-1.5 text-[10px] font-bold ${
                                         ing.variation === 'meat'
-                                          ? 'bg-[#FFF4EE] text-[#9E3E14] border border-[#C85A28]/25'
-                                          : 'bg-[#E7F2EC] text-[#146C43] border border-[#146C43]/25'
+                                          ? 'text-[#9E3E14]'
+                                          : 'text-[#146C43]'
                                       }`}
                                     >
-                                      {ing.variation === 'meat' ? 'Meat' : 'Vegetarian'}
+                                      · {ing.variation === 'meat' ? 'Meat' : 'Veg'}
                                     </span>
                                   )}
                               </div>
 
                               {variant === 'find' && (
-                                <div className="text-[11px] text-[#646E68] mt-0.5">
+                                <div className="text-[11px] text-[#646E68]">
                                   {inBasket
                                     ? 'In your basket'
                                     : isVegFriendly
@@ -1215,9 +1161,14 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
                                 </div>
                               )}
 
-                              {variant === 'book' && !showOriginal && ing.isUkConverted && (
-                                <div className="text-[11px] font-semibold text-[#B04819] mt-0.5">
-                                  {ing.ukEquivalentNote || 'UK converted'}
+                              {variant === 'book' && !showOriginal && isMeaningfulIngredientConversion(ing) && (
+                                <div className="text-[11px] font-medium text-[#B04819]">
+                                  {(ing.ukEquivalentNote || '')
+                                    .replace(/^UK\s+swap\s+for\s+/i, 'Converted from ')
+                                    .replace(/^(?:UK\s+|British\s+)?(?:term|word|name)\s+for\s+/i, 'Converted from ')
+                                    .replace(/^UK\s+metric\s+for\s+/i, 'Metric for ')
+                                    .replace(/^UK\s+/i, '')
+                                    .trim() || 'Converted'}
                                   {ing.originalAmount || ing.originalItem
                                     ? ` (was ${[ing.originalAmount, ing.originalItem]
                                         .filter(Boolean)
@@ -1234,24 +1185,35 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
                                   resolvedForList.name,
                                   resolvedForList.amount,
                                   recipe.title,
-                                  activeMode
+                                  activeMode,
+                                  recipe.id
                                 )
                               }
-                              aria-label={`Add ${resolvedForList.name} to shopping list`}
-                              className={`min-h-[36px] px-2.5 py-1 rounded-xl border text-[11px] font-bold inline-flex items-center gap-1 shrink-0 transition-colors ${
+                              aria-pressed={alreadyInChecklist}
+                              title={
                                 alreadyInChecklist
-                                  ? 'bg-[#E7F2EC] border-[#146C43]/30 text-[#146C43]'
-                                  : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#DDD6C9] text-[#1E2421]'
+                                  ? `Remove ${resolvedForList.name} from ${activeShopListLabel}`
+                                  : `Add ${resolvedForList.name} to ${activeShopListLabel}`
+                              }
+                              aria-label={
+                                alreadyInChecklist
+                                  ? `Remove ${resolvedForList.name} from ${activeShopListLabel}`
+                                  : `Add ${resolvedForList.name} to ${activeShopListLabel}`
+                              }
+                              className={`min-h-[30px] px-2 py-0.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-0.5 shrink-0 transition-colors whitespace-nowrap ${
+                                alreadyInChecklist
+                                  ? 'bg-[#E7F2EC] text-[#146C43] hover:bg-[#D5E9DE]'
+                                  : 'text-[#146C43] hover:bg-[#E7F2EC]/80'
                               }`}
                             >
                               {alreadyInChecklist ? (
                                 <>
-                                  <Check className="w-3 h-3" />
-                                  <span>Listed</span>
+                                  <Check className="w-3 h-3 shrink-0" />
+                                  <span>Added</span>
                                 </>
                               ) : (
                                 <>
-                                  <Plus className="w-3 h-3" />
+                                  <Plus className="w-3 h-3 shrink-0" />
                                   <span>List</span>
                                 </>
                               )}
@@ -1259,64 +1221,73 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
                           </div>
 
                           {showSwapBox && vegAlternative && (
-                            <div className="rounded-xl bg-[#E7F2EC]/70 border border-[#146C43]/20 px-2.5 py-1.5 text-[11px]">
-                              <span className="font-extrabold text-[#146C43] inline-flex items-center gap-1">
-                                <Leaf className="w-3 h-3" />
-                                Vegetarian alternative:
-                              </span>{' '}
-                              <span className="text-[#1E2421]">{vegAlternative}</span>
+                            <div className="text-[11px] text-[#146C43] flex items-center gap-1 leading-snug">
+                              <Leaf className="w-3 h-3 shrink-0" />
+                              <span>
+                                <strong className="font-semibold">Veg swap:</strong>{' '}
+                                <span className="text-[#2F3733]">{vegAlternative}</span>
+                              </span>
                             </div>
                           )}
                         </div>
                       </React.Fragment>
                     );
                   }
-                )}
-              </div>
+                )
+              ) : variant === 'book' ? (
+                <div className="px-3.5 py-3 text-xs text-[#646E68] flex items-center justify-between gap-2">
+                  <span>No ingredients saved yet.</span>
+                  <button
+                    type="button"
+                    onClick={() => onTriggerAppend(recipe.id)}
+                    className="font-bold text-[#146C43] hover:underline shrink-0"
+                  >
+                    Add Ingredients Photo
+                  </button>
+                </div>
+              ) : null}
             </div>
-          ) : variant === 'book' ? (
-            <div className="rounded-2xl bg-white border border-dashed border-[#DDD6C9] px-3.5 py-3 text-xs text-[#646E68] flex items-center justify-between gap-2">
-              <span>No ingredients saved yet.</span>
-              <button
-                type="button"
-                onClick={() => onTriggerAppend(recipe.id)}
-                className="font-extrabold text-[#146C43] hover:underline shrink-0"
-              >
-                Add Ingredients Photo
-              </button>
-            </div>
-          ) : null}
+          </div>
         </div>
 
-        <div className="md:col-span-7 space-y-3.5">
+        {/* Frozen / Independently Scrollable Method Column on Tablet/Desktop */}
+        <div className="md:col-span-6 lg:col-span-7 md:h-full md:min-h-0 md:flex md:flex-col space-y-1.5">
           {visibleStepEntries.length > 0 ? (
-            <div className="space-y-2">
-              <h4 className="text-xs font-extrabold uppercase tracking-wider text-[#1E2421]">
-                {showOriginal ? 'Original Steps' : 'Steps'}
-              </h4>
-              <ol className="bg-white rounded-2xl border border-[#EAE4D9] divide-y divide-[#F1ECE3]">
+            <>
+              <div className="flex items-center justify-between gap-2 px-0.5 md:shrink-0">
+                <h4 className="text-xs font-extrabold tracking-tight text-[#1E2421]">
+                  {showOriginal ? 'Original Method' : 'Method'}
+                </h4>
+                <span className="text-[11px] font-medium text-[#646E68] tabular-nums">
+                  {visibleStepEntries.length} {visibleStepEntries.length === 1 ? 'step' : 'steps'}
+                </span>
+              </div>
+              <div className="md:flex-1 md:min-h-0 md:overflow-y-auto md:overscroll-contain md:pr-0.5 space-y-2.5">
+                <ol className="bg-white rounded-2xl border border-[#EAE4D9] divide-y divide-[#F1ECE3] overflow-hidden">
                 {visibleStepEntries.map((entry, idx) => {
                   const detectedDurations = extractStepDurations(entry.stepText);
                   return (
-                    <li key={idx} className="p-3 flex items-start gap-2.5 text-xs">
-                      <span className="w-5 h-5 rounded-full bg-[#146C43] text-white text-[11px] font-extrabold flex items-center justify-center shrink-0 tabular-nums mt-0.5">
+                    <li key={idx} className="px-3 py-2.5 flex items-start gap-2.5 text-xs">
+                      <span className="w-5 h-5 rounded-full bg-[#146C43] text-white text-[10px] font-bold flex items-center justify-center shrink-0 tabular-nums mt-0.5">
                         {idx + 1}
                       </span>
-                      <div className="min-w-0 flex-1 space-y-2">
+                      <div className="min-w-0 flex-1 space-y-1.5">
                         {variant === 'book' &&
                           activeVariation === 'all' &&
                           (entry.variation === 'meat' || entry.variation === 'veg') && (
                             <span
-                              className={`inline-block px-1.5 py-0.5 rounded-md text-[10px] font-extrabold ${
+                              className={`block text-[10px] font-bold ${
                                 entry.variation === 'meat'
-                                  ? 'bg-[#FFF4EE] text-[#9E3E14] border border-[#C85A28]/25'
-                                  : 'bg-[#E7F2EC] text-[#146C43] border border-[#146C43]/25'
+                                  ? 'text-[#9E3E14]'
+                                  : 'text-[#146C43]'
                               }`}
                             >
                               {entry.variation === 'meat' ? 'Meat option' : 'Vegetarian option'}
                             </span>
                           )}
-                        <p className="text-[#2F3733] leading-relaxed">{entry.stepText}</p>
+                        <p className="text-[#2F3733] leading-snug sm:leading-relaxed">
+                          {entry.stepText}
+                        </p>
                         {detectedDurations.length > 0 && onStartStepTimer && (
                           <div className="flex flex-wrap items-center gap-1.5">
                             {detectedDurations.map((detectedDuration, dIdx) => {
@@ -1341,16 +1312,16 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
                                       <button
                                         type="button"
                                         onClick={() => onDeleteTimer?.(linkedTimer.id)}
-                                        className="min-h-[34px] px-2.5 py-1 rounded-xl bg-[#C85A28] hover:brightness-110 text-white text-[11px] font-extrabold inline-flex items-center gap-1.5 transition-colors tabular-nums"
+                                        className="min-h-[30px] px-2.5 py-0.5 rounded-lg bg-[#C85A28] hover:brightness-110 text-white text-[11px] font-bold inline-flex items-center gap-1 transition-colors tabular-nums"
                                       >
-                                        <Timer className="w-3.5 h-3.5 shrink-0" />
+                                        <Timer className="w-3 h-3 shrink-0" />
                                         <span>Done ({detectedDuration.label}) · Stop</span>
                                       </button>
                                       {onAddMinuteToTimer && (
                                         <button
                                           type="button"
                                           onClick={() => onAddMinuteToTimer(linkedTimer.id)}
-                                          className="min-h-[34px] px-2.5 py-1 rounded-xl bg-[#FFF4EE] border border-[#C85A28]/45 text-[#9E3E14] text-[11px] font-bold tabular-nums hover:bg-[#FFE6D8]"
+                                          className="min-h-[30px] px-2 py-0.5 rounded-lg bg-[#FFF4EE] border border-[#C85A28]/45 text-[#9E3E14] text-[11px] font-bold tabular-nums hover:bg-[#FFE6D8]"
                                         >
                                           +1m
                                         </button>
@@ -1362,19 +1333,19 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
                                 return (
                                   <div
                                     key={stepKey}
-                                    className="inline-flex items-center rounded-xl border overflow-hidden border-[#146C43]/35 bg-[#E7F2EC]/70"
+                                    className="inline-flex items-center rounded-lg border overflow-hidden border-[#146C43]/35 bg-[#E7F2EC]/70"
                                   >
                                     <button
                                       type="button"
                                       onClick={() => onTogglePauseTimer?.(linkedTimer.id)}
                                       aria-pressed={!isPaused}
-                                      className={`min-h-[34px] px-2.5 py-1 text-[11px] font-extrabold inline-flex items-center gap-1.5 transition-colors tabular-nums ${
+                                      className={`min-h-[30px] px-2.5 py-0.5 text-[11px] font-bold inline-flex items-center gap-1 transition-colors tabular-nums ${
                                         isPaused
                                           ? 'bg-[#FAF7F2] text-[#4B544F] hover:bg-[#EFEAE1]'
                                           : 'bg-[#146C43] text-white hover:bg-[#198251]'
                                       }`}
                                     >
-                                      <Timer className="w-3.5 h-3.5 shrink-0" />
+                                      <Timer className="w-3 h-3 shrink-0" />
                                       <span>
                                         {isPaused
                                           ? `Paused ${formatTimerClock(remaining)} · Resume`
@@ -1387,9 +1358,9 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
                                         onClick={() => onDeleteTimer(linkedTimer.id)}
                                         aria-label={`Stop ${detectedDuration.label} step timer`}
                                         title="Stop and remove timer"
-                                        className="min-h-[34px] px-2 bg-white hover:bg-[#FFF4EE] text-[#646E68] hover:text-[#B04819] border-l border-[#146C43]/20 flex items-center justify-center transition-colors"
+                                        className="min-h-[30px] px-2 bg-white hover:bg-[#FFF4EE] text-[#646E68] hover:text-[#B04819] border-l border-[#146C43]/20 flex items-center justify-center transition-colors"
                                       >
-                                        <X className="w-3.5 h-3.5" />
+                                        <X className="w-3 h-3" />
                                       </button>
                                     )}
                                   </div>
@@ -1409,9 +1380,9 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
                                       recipe.title
                                     )
                                   }
-                                  className="min-h-[34px] px-2.5 py-1 rounded-xl border bg-[#FAF7F2] hover:bg-[#E7F2EC] border-[#DDD6C9] hover:border-[#146C43]/40 text-[#146C43] text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors tabular-nums"
+                                  className="min-h-[30px] px-2.5 py-0.5 rounded-lg border bg-[#FAF7F2] hover:bg-[#E7F2EC] border-[#DDD6C9] hover:border-[#146C43]/40 text-[#146C43] text-[11px] font-bold inline-flex items-center gap-1 transition-colors tabular-nums"
                                 >
-                                  <Timer className="w-3.5 h-3.5 shrink-0" />
+                                  <Timer className="w-3 h-3 shrink-0" />
                                   <span>Start {detectedDuration.label} timer</span>
                                 </button>
                               );
@@ -1422,27 +1393,35 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
                     </li>
                   );
                 })}
-              </ol>
-            </div>
+                </ol>
+                {variant === 'book' && savedRecipe?.notes && !isCopycat && (
+                  <div className="rounded-2xl bg-white border border-[#EAE4D9] px-3 py-2.5 text-xs text-[#646E68]">
+                    <span className="font-extrabold text-[#1E2421]">Notes: </span>
+                    {savedRecipe.notes}
+                  </div>
+                )}
+              </div>
+            </>
           ) : variant === 'book' ? (
-            <div className="rounded-2xl bg-white border border-dashed border-[#DDD6C9] px-3.5 py-3 text-xs text-[#646E68] flex items-center justify-between gap-2">
-              <span>No method steps saved yet.</span>
-              <button
-                type="button"
-                onClick={() => onTriggerAppend(recipe.id)}
-                className="font-extrabold text-[#146C43] hover:underline shrink-0"
-              >
-                Add Directions Photo
-              </button>
+            <div className="space-y-3">
+              <div className="rounded-2xl bg-white border border-dashed border-[#DDD6C9] px-3.5 py-3 text-xs text-[#646E68] flex items-center justify-between gap-2">
+                <span>No method steps saved yet.</span>
+                <button
+                  type="button"
+                  onClick={() => onTriggerAppend(recipe.id)}
+                  className="font-extrabold text-[#146C43] hover:underline shrink-0"
+                >
+                  Add Directions Photo
+                </button>
+              </div>
+              {savedRecipe?.notes && !isCopycat && (
+                <div className="rounded-2xl bg-white border border-[#EAE4D9] px-3 py-2.5 text-xs text-[#646E68]">
+                  <span className="font-extrabold text-[#1E2421]">Notes: </span>
+                  {savedRecipe.notes}
+                </div>
+              )}
             </div>
           ) : null}
-
-          {variant === 'book' && savedRecipe?.notes && !isCopycat && (
-            <div className="rounded-2xl bg-white border border-[#EAE4D9] px-3 py-2.5 text-xs text-[#646E68]">
-              <span className="font-extrabold text-[#1E2421]">Notes: </span>
-              {savedRecipe.notes}
-            </div>
-          )}
         </div>
       </div>
     </div>
@@ -1456,6 +1435,13 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
   shoppingList,
   checklist,
   onChangeChecklist,
+  restockList = [],
+  onUpdateRestockItem,
+  onRemoveRestockItem,
+  activeFamilyList = null,
+  familyItems = [],
+  onUpsertFamilyItem,
+  onDeleteFamilyItem,
   recipeBook,
   defaultMeasurementUnit,
   onChangeDefaultMeasurementUnit,
@@ -1479,7 +1465,8 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
   onClearFinishedTimers,
 }) => {
   const initialSession = useMemo(() => loadRecipesSession(), []);
-  const [subTab, setSubTab] = useState<'find' | 'book'>('find');
+  const [subTab, setSubTab] = useState<'find' | 'book'>('book');
+  const [showImportMenu, setShowImportMenu] = useState(false);
   const [cookTimersOpen, setCookTimersOpen] = useState(false);
 
   // Find Recipes state
@@ -1497,6 +1484,10 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
   const [recipeSwapMode, setRecipeSwapMode] = useState<Record<string, RecipeDietarySwapMode>>({});
   const [scaledServingsById, setScaledServingsById] = useState<Record<string, number>>({});
   const [addedNoticeByRecipe, setAddedNoticeByRecipe] = useState<Record<string, string>>({});
+  const [recipeListModalTarget, setRecipeListModalTarget] = useState<{
+    recipe: RecipeSuggestion;
+    coverBasket: string[];
+  } | null>(null);
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1504,11 +1495,17 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
   const [inventoryDrawerOpen, setInventoryDrawerOpen] = useState(false);
   const [inventorySearchQuery, setInventorySearchQuery] = useState('');
 
-  // Recipe Book state
+  // Find & Recipe Book state
+  const [findSortOrder, setFindSortOrder] = useState<FindRecipeSortOrder>('default');
   const [bookFilter, setBookFilter] = useState<'all' | 'favourite' | 'try_later' | 'copycat'>('all');
   const [bookSearchQuery, setBookSearchQuery] = useState('');
   const [bookCategoryFilter, setBookCategoryFilter] = useState<RecipeCategory | 'All'>('All');
-  const [bookViewMode, setBookViewMode] = useState<'list' | 'tiles'>(() => loadRecipeViewMode());
+  const [showBookFilters, setShowBookFilters] = useState(false);
+  const [bookViewMode, setBookViewMode] = useState<RecipeBookViewMode>(() => loadRecipeViewMode());
+  const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>({});
+  const [bookSortOrder, setBookSortOrder] = useState<RecipeBookSortOrder>(() =>
+    loadRecipeSortOrder()
+  );
   const [bookPage, setBookPage] = useState(1);
   const [bookActionPanel, setBookActionPanel] = useState<'none' | 'url' | 'ocr'>('none');
   const [importUrlInput, setImportUrlInput] = useState('');
@@ -1518,8 +1515,42 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
   const [stagedImportFiles, setStagedImportFiles] = useState<StagedImportFile[]>([]);
   const [stagedCustomTitle, setStagedCustomTitle] = useState('');
   const [recipeCameraOpen, setRecipeCameraOpen] = useState(false);
+  const [cameraTarget, setCameraTarget] = useState<
+    'ocr' | 'append_ocr' | 'reader_photo' | 'editor_photo'
+  >('ocr');
+  const [readerPhotoPickerOpen, setReaderPhotoPickerOpen] = useState(false);
+  const [isMassPhotoOpen, setIsMassPhotoOpen] = useState(false);
+  const [massPhotoInitialRecipeId, setMassPhotoInitialRecipeId] = useState<string | null>(null);
+  const [dietaryAccordionOpen, setDietaryAccordionOpen] = useState(false);
+  const [readerAiDietaryResult, setReaderAiDietaryResult] = useState<AiDietaryCheckResult | null>(
+    null
+  );
+  const [isSavingDishPhoto, setIsSavingDishPhoto] = useState(false);
+  const [brokenPhotoKeys, setBrokenPhotoKeys] = useState<Record<string, true>>({});
+  const [paprikaQueue, setPaprikaQueue] = useState<QueuedPaprikaRecipe[]>([]);
+  const [paprikaTruncated, setPaprikaTruncated] = useState(false);
+  const [paprikaMaxPerImport, setPaprikaMaxPerImport] = useState(50);
+  const [paprikaShelf, setPaprikaShelf] = useState<RecipeBookStatus>('saved');
+  const [isUnpackingPaprika, setIsUnpackingPaprika] = useState(false);
+  const [isImportingPaprika, setIsImportingPaprika] = useState(false);
+  const [paprikaProgress, setPaprikaProgress] = useState<{
+    current: number;
+    total: number;
+    title: string;
+  } | null>(null);
   const [isAppendingRecipeId, setIsAppendingRecipeId] = useState<string | null>(null);
+  const [appendProgressText, setAppendProgressText] = useState<string | null>(null);
+  const [appendError, setAppendError] = useState<string | null>(null);
   const [importingFileName, setImportingFileName] = useState<string | null>(null);
+  const [ocrScanMode, setOcrScanMode] = useState<'auto' | 'deep'>('auto');
+  const [ocrBatchMode, setOcrBatchMode] = useState<'combine' | 'separate'>('combine');
+  const [ocrProgressText, setOcrProgressText] = useState<string | null>(null);
+  const [ocrBatchProgress, setOcrBatchProgress] = useState<{
+    current: number;
+    total: number;
+    pageRange: string;
+  } | null>(null);
+  const [lastOcrAttemptMode, setLastOcrAttemptMode] = useState<'auto' | 'deep'>('auto');
   const [bookImportError, setBookImportError] = useState<string | null>(null);
   const [bookNotice, setBookNotice] = useState<string | null>(null);
   const [isRecipeEditorOpen, setIsRecipeEditorOpen] = useState(false);
@@ -1537,6 +1568,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
   );
   const [shareModalContext, setShareModalContext] = useState<{
     recipe: RecipeSuggestion | SavedRecipe;
+    photoUrl?: string;
     servings: number;
     variation: RecipeVariationOption;
     unitView: 'uk' | 'original';
@@ -1544,14 +1576,19 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
   const [shareLinkUrl, setShareLinkUrl] = useState<string | null>(null);
   const [shareCloudId, setShareCloudId] = useState<string | null>(null);
   const [shareBusy, setShareBusy] = useState(false);
+  const [shareIncludePhoto, setShareIncludePhoto] = useState(true);
+  const [sharePhotoUpdating, setSharePhotoUpdating] = useState(false);
   const [shareCopiedNotice, setShareCopiedNotice] = useState<string | null>(null);
   const [shareError, setShareError] = useState<string | null>(null);
+  const shareRequestIdRef = useRef(0);
 
   const isMountedRef = useRef(true);
   const fetchAbortRef = useRef<AbortController | null>(null);
   const importAbortRef = useRef<AbortController | null>(null);
   const appendFileInputRef = useRef<HTMLInputElement | null>(null);
   const appendTargetIdRef = useRef<string | null>(null);
+  const dishPhotoInputRef = useRef<HTMLInputElement | null>(null);
+  const dishPhotoTargetRef = useRef<'reader' | 'editor'>('reader');
   const bookListTopRef = useRef<HTMLDivElement | null>(null);
   const pendingBookPageScrollRef = useRef(false);
   const readerScrollRef = useRef<HTMLDivElement | null>(null);
@@ -1584,8 +1621,12 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
   }, [bookViewMode]);
 
   useEffect(() => {
+    saveRecipeSortOrder(bookSortOrder);
+  }, [bookSortOrder]);
+
+  useEffect(() => {
     setBookPage(1);
-  }, [bookFilter, bookCategoryFilter, bookSearchQuery, bookViewMode]);
+  }, [bookFilter, bookCategoryFilter, bookSearchQuery, bookViewMode, bookSortOrder]);
 
   useEffect(() => {
     setUnitViewByRecipeId({});
@@ -1599,6 +1640,10 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
       }
       skipScrollRestoreOnCloseRef.current = false;
       setConfirmRemoveBookId(null);
+      setReaderPhotoPickerOpen(false);
+      setDietaryAccordionOpen(false);
+      setReaderAiDietaryResult(null);
+      setAppendError(null);
       setFocusedRecipeTarget({ id, source });
     },
     []
@@ -1609,6 +1654,10 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
       skipScrollRestoreOnCloseRef.current = true;
     }
     setConfirmRemoveBookId(null);
+    setReaderPhotoPickerOpen(false);
+    setDietaryAccordionOpen(false);
+    setReaderAiDietaryResult(null);
+    setAppendError(null);
     setFocusedRecipeTarget(null);
   }, []);
 
@@ -1627,6 +1676,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
 
   const hasAnyOverlayModalOpen = Boolean(
     focusedRecipeTarget ||
+      recipeListModalTarget ||
       isRecipeEditorOpen ||
       shareModalContext ||
       recipeCameraOpen ||
@@ -1667,7 +1717,26 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
   }, [focusedRecipeTarget?.id, focusedRecipeTarget?.source]);
 
   useEffect(() => {
-    if (!focusedRecipeTarget || isRecipeEditorOpen || shareModalContext || recipeCameraOpen) {
+    if (!recipeListModalTarget) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setRecipeListModalTarget(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [recipeListModalTarget]);
+
+  useEffect(() => {
+    if (
+      !focusedRecipeTarget ||
+      recipeListModalTarget ||
+      isRecipeEditorOpen ||
+      shareModalContext ||
+      recipeCameraOpen
+    ) {
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1681,6 +1750,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     };
   }, [
     focusedRecipeTarget,
+    recipeListModalTarget,
     isRecipeEditorOpen,
     shareModalContext,
     recipeCameraOpen,
@@ -1724,7 +1794,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
         setInventoryDrawerOpen(false);
         return;
       }
-      if (bookActionPanel !== 'none') {
+      if (bookActionPanel !== 'none' && !isImportingPaprika) {
         setBookActionPanel('none');
       }
     };
@@ -1732,7 +1802,37 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     return () => {
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [inventoryDrawerOpen, bookActionPanel]);
+  }, [inventoryDrawerOpen, bookActionPanel, isImportingPaprika]);
+
+  useEffect(() => {
+    setReaderPhotoPickerOpen(false);
+  }, [focusedRecipeTarget?.id, focusedRecipeTarget?.source]);
+
+  useBackHandler(subTab === 'find', () => setSubTab('book'), 15);
+  useBackHandler(Boolean(focusedRecipeTarget), () => closeFocusedRecipe(), 20);
+  useBackHandler(showImportMenu, () => setShowImportMenu(false), 22);
+  useBackHandler(showBookFilters, () => setShowBookFilters(false), 22);
+  useBackHandler(cookTimersOpen, () => setCookTimersOpen(false), 25);
+  useBackHandler(inventoryDrawerOpen, () => setInventoryDrawerOpen(false), 30);
+  useBackHandler(bookActionPanel !== 'none', () => setBookActionPanel('none'), 30);
+  useBackHandler(
+    isRecipeEditorOpen,
+    () => {
+      setIsRecipeEditorOpen(false);
+      setCustomFormError(null);
+    },
+    35
+  );
+  useBackHandler(
+    Boolean(shareModalContext),
+    () => {
+      setShareModalContext(null);
+      setShareError(null);
+      setShareCopiedNotice(null);
+    },
+    35
+  );
+  useBackHandler(Boolean(recipeListModalTarget), () => setRecipeListModalTarget(null), 35);
 
   useEffect(() => {
     try {
@@ -2158,16 +2258,18 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     (suggestion: RecipeSuggestion, status: RecipeBookStatus) => {
       const existing =
         savedRecipeById.get(suggestion.id) || savedByTitleKey.get(normalizeKey(suggestion.title));
-      if (existing && existing.bookStatus === status) {
+      if (status === 'saved' && existing) {
         onDeleteRecipeFromBook(existing.id);
         return;
       }
+      const nextStatus: RecipeBookStatus =
+        existing && existing.bookStatus === status ? 'saved' : status;
       const now = new Date().toISOString();
       const saved: SavedRecipe = {
         ...(existing || {}),
         ...suggestion,
         id: existing ? existing.id : suggestion.id,
-        bookStatus: status,
+        bookStatus: nextStatus,
         source: existing?.source || 'ai',
         savedAt: existing?.savedAt || now,
         updatedAt: now,
@@ -2179,15 +2281,41 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
 
   const handleChangeBookStatus = useCallback(
     (recipe: SavedRecipe, nextStatus: RecipeBookStatus) => {
-      if (recipe.bookStatus === nextStatus) {
-        setConfirmRemoveBookId((prev) => (prev === recipe.id ? null : recipe.id));
-        return;
-      }
+      const resolvedStatus: RecipeBookStatus =
+        recipe.bookStatus === nextStatus ? 'saved' : nextStatus;
       setConfirmRemoveBookId((prev) => (prev === recipe.id ? null : prev));
       onSaveRecipeToBook({
         ...recipe,
-        bookStatus: nextStatus,
+        bookStatus: resolvedStatus,
         updatedAt: new Date().toISOString(),
+      });
+      if (resolvedStatus === 'saved') {
+        showActionToast({
+          message:
+            recipe.bookStatus === 'favourite'
+              ? 'Cleared Favourite flag'
+              : 'Cleared Try Later flag',
+          tone: 'neutral',
+        });
+      }
+    },
+    [onSaveRecipeToBook]
+  );
+
+  const handleRateRecipe = useCallback(
+    (recipe: SavedRecipe, star: number) => {
+      const clamped = Math.min(5, Math.max(1, Math.round(star)));
+      const nextRating = recipe.rating === clamped ? undefined : clamped;
+      onSaveRecipeToBook({
+        ...recipe,
+        rating: nextRating,
+        updatedAt: new Date().toISOString(),
+      });
+      showActionToast({
+        message: nextRating
+          ? `Rated ${nextRating} of 5 star${nextRating === 1 ? '' : 's'}`
+          : 'Rating cleared',
+        tone: nextRating ? 'success' : 'neutral',
       });
     },
     [onSaveRecipeToBook]
@@ -2230,12 +2358,12 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
       onSaveRecipeToBook(data.recipe);
       setImportUrlInput('');
       setBookActionPanel('none');
-      setBookFilter('try_later');
+      setBookFilter('all');
       openFocusedRecipe(data.recipe.id, 'book');
       setBookNotice(
         data.recipe.hasNonUkOrigin
-          ? `Saved "${data.recipe.title}" to Try Later with UK measurements & ingredient swaps applied.`
-          : `Saved "${data.recipe.title}" to Try Later.`
+          ? `Saved "${data.recipe.title}" to Recipe Book with metric measurements & ingredient conversions applied.`
+          : `Saved "${data.recipe.title}" to Recipe Book.`
       );
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError' && !timedOut) return;
@@ -2259,18 +2387,470 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     }
   };
 
-  const handleStageOcrFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const selectedFiles = Array.from(e.target.files || []);
-    e.target.value = '';
-    if (selectedFiles.length === 0 || isStagingFiles || isImportingOcr) return;
+  const markPhotoBroken = useCallback((recipeId: string, url: string) => {
+    const key = `${recipeId}:${url}`;
+    setBrokenPhotoKeys((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+  }, []);
 
-    const remainingSlots = Math.max(0, 6 - stagedImportFiles.length);
-    if (remainingSlots === 0) {
-      setBookImportError('You can combine up to 6 photos or files at a time.');
+  const getDisplayPhotoUrl = useCallback(
+    (recipeId: string, rawUrl?: string): string | undefined => {
+      const safe = sanitizeRecipePhotoUrl(rawUrl);
+      if (!safe) return undefined;
+      return brokenPhotoKeys[`${recipeId}:${safe}`] ? undefined : safe;
+    },
+    [brokenPhotoKeys]
+  );
+
+  const handleAssignReaderPhoto = useCallback(
+    (
+      recipe: SavedRecipe,
+      nextPhotoUrl: string | undefined,
+      meta?: { matchedSourceUrl?: string; sourceLabel?: string }
+    ) => {
+      const prevPhotoUrl = sanitizeRecipePhotoUrl(recipe.photoUrl);
+      const nextSafe = sanitizeRecipePhotoUrl(nextPhotoUrl);
+      const existingSourceUrl = String(recipe.sourceUrl || '').trim();
+      const rawMatchedSource = String(meta?.matchedSourceUrl || '').trim();
+      let linkedSourceUrl: string | undefined;
+      if (nextSafe && !existingSourceUrl && rawMatchedSource && rawMatchedSource.length <= 500) {
+        try {
+          const parsed = new URL(rawMatchedSource);
+          if (parsed.protocol === 'https:') {
+            linkedSourceUrl = parsed.toString().slice(0, 500);
+          }
+        } catch {
+          // Ignore malformed optional link
+        }
+      }
+
+      const updated: SavedRecipe = {
+        ...recipe,
+        photoUrl: nextSafe,
+        ...(linkedSourceUrl ? { sourceUrl: linkedSourceUrl } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      onSaveRecipeToBook(updated);
+      setReaderPhotoPickerOpen(false);
+
+      if (nextSafe) {
+        setBrokenPhotoKeys((prev) => {
+          const key = `${recipe.id}:${nextSafe}`;
+          if (!prev[key]) return prev;
+          const copy = { ...prev };
+          delete copy[key];
+          return copy;
+        });
+        showActionToast({
+          message: linkedSourceUrl
+            ? `Photo saved · linked ${meta?.sourceLabel || 'recipe site'}`
+            : 'Dish photo updated',
+          tone: 'success',
+        });
+      } else if (prevPhotoUrl) {
+        showActionToast({
+          message: 'Dish photo removed',
+          tone: 'neutral',
+          undoLabel: 'Undo',
+          onUndo: () => {
+            onSaveRecipeToBook({
+              ...updated,
+              photoUrl: prevPhotoUrl,
+              updatedAt: new Date().toISOString(),
+            });
+          },
+        });
+      }
+    },
+    [onSaveRecipeToBook]
+  );
+
+  const triggerDishPhotoPicker = (target: 'reader' | 'editor') => {
+    dishPhotoTargetRef.current = target;
+    dishPhotoInputRef.current?.click();
+  };
+
+  const openDishCamera = (target: 'reader_photo' | 'editor_photo') => {
+    setCameraTarget(target);
+    setRecipeCameraOpen(true);
+  };
+
+  const handleDishPhotoFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || isSavingDishPhoto) return;
+
+    const target = dishPhotoTargetRef.current;
+    setIsSavingDishPhoto(true);
+    try {
+      const compressedDataUrl = await prepareRecipeDishPhoto(file);
+      if (!isMountedRef.current) return;
+      if (target === 'editor') {
+        setCustomDraft((prev) => ({ ...prev, photoUrl: compressedDataUrl }));
+        showActionToast({ message: 'Dish photo attached', tone: 'success' });
+      } else if (focusedRecipeTarget?.source === 'book') {
+        const saved = savedRecipeById.get(focusedRecipeTarget.id);
+        if (saved) {
+          handleAssignReaderPhoto(saved, compressedDataUrl);
+        }
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Could not prepare that dish photo. Try a different image.';
+        if (target === 'editor') {
+          setCustomFormError(msg);
+        } else {
+          showActionToast({ message: msg, tone: 'error' });
+        }
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setIsSavingDishPhoto(false);
+      }
+    }
+  };
+
+  const handleUnpackPaprikaFiles = async (files: File[]) => {
+    if (files.length === 0 || isUnpackingPaprika || isImportingPaprika) return;
+    setBookImportError(null);
+    setBookNotice(null);
+    setIsUnpackingPaprika(true);
+
+    try {
+      const existingTitleKeys = new Set(
+        recipeBook.map((r) => normalizeRecipeTitleKey(r.title)).filter(Boolean)
+      );
+      const seenBatchKeys = new Set(
+        paprikaQueue.map((q) => normalizeRecipeTitleKey(q.name)).filter(Boolean)
+      );
+
+      const newItems: QueuedPaprikaRecipe[] = [];
+      let anyTruncated = paprikaTruncated;
+      let maxAllowed = paprikaMaxPerImport;
+
+      for (const file of files) {
+        if (file.size > 19 * 1024 * 1024) {
+          throw new Error(
+            `"${file.name}" is over 19 MB. Try exporting a smaller category batch from Paprika.`
+          );
+        }
+
+        let base64Input = '';
+        try {
+          base64Input = await readFileAsDataUrl(file);
+        } catch {
+          const buf = await file.arrayBuffer();
+          if (buf.byteLength > 0) {
+            base64Input = arrayBufferToBase64(buf);
+          }
+        }
+        if (!base64Input) {
+          throw new Error(`Could not read "${file.name}". Make sure it is downloaded locally.`);
+        }
+
+        const { res, data } = await fetchApiJson<{
+          recipes?: UnpackedPaprikaRecipe[];
+          truncated?: boolean;
+          maxPerImport?: number;
+          error?: string;
+        }>('/api/recipes/paprika/unpack', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileBase64: base64Input,
+            fileName: file.name,
+          }),
+          fallbackError: `Could not unpack "${file.name}".`,
+        });
+
+        if (!res.ok || !Array.isArray(data.recipes)) {
+          throw new Error(data.error || `Could not unpack "${file.name}".`);
+        }
+        if (!isMountedRef.current) return;
+
+        if (data.truncated) anyTruncated = true;
+        if (typeof data.maxPerImport === 'number' && data.maxPerImport > 0) {
+          maxAllowed = data.maxPerImport;
+        }
+
+        for (const item of data.recipes) {
+          const key = normalizeRecipeTitleKey(item.name);
+          const dupInBook = key.length > 0 && existingTitleKeys.has(key);
+          const dupInBatch = !dupInBook && key.length > 0 && seenBatchKeys.has(key);
+          if (key) seenBatchKeys.add(key);
+
+          newItems.push({
+            ...item,
+            queueId: `pap_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            isDuplicate: dupInBook || dupInBatch,
+            duplicateReason: dupInBook ? 'book' : dupInBatch ? 'batch' : undefined,
+            hasEmbeddedPhoto: Boolean(item.photoDataBase64 || sanitizeRecipePhotoUrl(item.imageUrl)),
+          });
+        }
+      }
+
+      if (!isMountedRef.current) return;
+      setPaprikaQueue((prev) => [...prev, ...newItems]);
+      setPaprikaTruncated(anyTruncated);
+      setPaprikaMaxPerImport(maxAllowed);
+    } catch (err) {
+      if (isMountedRef.current) {
+        setBookImportError(
+          err instanceof Error
+            ? err.message
+            : 'Could not read that Paprika export file. Please try again.'
+        );
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setIsUnpackingPaprika(false);
+      }
+    }
+  };
+
+  const handleImportPaprikaQueue = async () => {
+    if (paprikaQueue.length === 0 || isImportingPaprika || isUnpackingPaprika) return;
+
+    const toImport = paprikaQueue.filter((item) => !item.isDuplicate);
+    const skippedCount = paprikaQueue.length - toImport.length;
+
+    if (toImport.length === 0) {
+      setPaprikaQueue([]);
+      setPaprikaTruncated(false);
+      setBookActionPanel('none');
+      const msg =
+        skippedCount === 1
+          ? 'Skipped 1 duplicate recipe already in your Recipe Book.'
+          : `Skipped all ${skippedCount} duplicate recipes already in your Recipe Book.`;
+      setBookNotice(msg);
+      showActionToast({ message: msg, tone: 'neutral' });
       return;
     }
 
-    const filesToProcess = selectedFiles.slice(0, remainingSlots);
+    importAbortRef.current?.abort();
+    const controller = new AbortController();
+    importAbortRef.current = controller;
+
+    setBookImportError(null);
+    setBookNotice(null);
+    setIsImportingPaprika(true);
+
+    let importedCount = 0;
+    let fallbackCount = 0;
+    let failedCount = 0;
+    let cancelled = false;
+    let lastSavedRecipe: SavedRecipe | null = null;
+    const savedQueueIds = new Set<string>();
+
+    try {
+      for (let idx = 0; idx < toImport.length; idx++) {
+        if (controller.signal.aborted || !isMountedRef.current) {
+          cancelled = true;
+          break;
+        }
+        const entry = toImport[idx];
+        setPaprikaProgress({
+          current: idx + 1,
+          total: toImport.length,
+          title: entry.name || 'Imported Recipe',
+        });
+
+        let perRecipeTimeoutId: number | null = null;
+        const perRecipeController = new AbortController();
+        const relayAbort = () => perRecipeController.abort();
+        controller.signal.addEventListener('abort', relayAbort, { once: true });
+
+        try {
+          perRecipeTimeoutId = window.setTimeout(() => perRecipeController.abort(), 70_000);
+
+          // Omit embedded photoDataBase64 from the conversion request — compress locally on-device
+          const {
+            photoDataBase64,
+            photoMimeType,
+            queueId: _qId,
+            isDuplicate: _isDup,
+            duplicateReason: _dupReason,
+            hasEmbeddedPhoto: _hasPhoto,
+            ...entryPayload
+          } = entry;
+
+          const { res, data } = await fetchApiJson<{
+            recipe?: SavedRecipe;
+            usedAi?: boolean;
+            error?: string;
+          }>('/api/recipes/paprika/convert', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              entry: entryPayload,
+              triggers: activeTriggers,
+              defaultBookStatus: entry.onFavorites ? 'favourite' : paprikaShelf,
+            }),
+            signal: perRecipeController.signal,
+            fallbackError: `Could not convert "${entry.name}".`,
+          });
+
+          if (!res.ok || !data.recipe) {
+            failedCount += 1;
+            continue;
+          }
+
+          if (data.usedAi === false) {
+            fallbackCount += 1;
+          }
+
+          let finalPhotoUrl = sanitizeRecipePhotoUrl(data.recipe.photoUrl);
+          if (photoDataBase64 && !controller.signal.aborted) {
+            try {
+              const compressed = await compressBase64DishPhoto(
+                photoDataBase64,
+                photoMimeType || 'image/jpeg',
+                controller.signal
+              );
+              if (compressed) {
+                finalPhotoUrl = compressed;
+              }
+            } catch {
+              // Keep remote imageUrl fallback if embedded base64 fails to decode
+            }
+          }
+
+          const entryRating =
+            typeof entry.rating === 'number' &&
+            Number.isFinite(entry.rating) &&
+            Math.round(entry.rating) >= 1 &&
+            Math.round(entry.rating) <= 5
+              ? Math.round(entry.rating)
+              : undefined;
+
+          const finalRecipe: SavedRecipe = {
+            ...data.recipe,
+            photoUrl: finalPhotoUrl,
+            bookStatus: entry.onFavorites ? 'favourite' : paprikaShelf,
+            rating: data.recipe.rating ?? entryRating,
+          };
+
+          if (!isMountedRef.current) return;
+          onSaveRecipeToBook(finalRecipe);
+          savedQueueIds.add(entry.queueId);
+          lastSavedRecipe = finalRecipe;
+          importedCount += 1;
+        } catch (err) {
+          if (controller.signal.aborted) {
+            cancelled = true;
+            break;
+          }
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            failedCount += 1;
+          } else {
+            failedCount += 1;
+          }
+        } finally {
+          if (perRecipeTimeoutId !== null) window.clearTimeout(perRecipeTimeoutId);
+          controller.signal.removeEventListener('abort', relayAbort);
+        }
+      }
+    } finally {
+      if (importAbortRef.current === controller) {
+        importAbortRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setIsImportingPaprika(false);
+        setPaprikaProgress(null);
+      }
+    }
+
+    if (!isMountedRef.current) return;
+
+    const parts: string[] = [];
+    if (importedCount > 0) {
+      parts.push(`Imported ${importedCount} Paprika ${importedCount === 1 ? 'recipe' : 'recipes'}`);
+    }
+    if (skippedCount > 0) {
+      parts.push(`skipped ${skippedCount} ${skippedCount === 1 ? 'duplicate' : 'duplicates'}`);
+    }
+    if (fallbackCount > 0) {
+      parts.push(`${fallbackCount} saved without AI conversion`);
+    }
+    if (failedCount > 0) {
+      parts.push(`${failedCount} failed`);
+    }
+
+    if (cancelled) {
+      setPaprikaQueue((prev) => prev.filter((item) => !savedQueueIds.has(item.queueId)));
+      const cancelMsg =
+        importedCount > 0
+          ? `Import cancelled. Kept ${importedCount} already-saved ${importedCount === 1 ? 'recipe' : 'recipes'}.`
+          : 'Paprika import cancelled.';
+      setBookNotice(cancelMsg);
+      showActionToast({ message: cancelMsg, tone: 'neutral' });
+      return;
+    }
+
+    if (importedCount === 0 && failedCount > 0) {
+      setBookImportError(
+        'Could not convert those Paprika recipes right now. Please try again in a moment.'
+      );
+      return;
+    }
+
+    setPaprikaQueue([]);
+    setPaprikaTruncated(false);
+    setBookActionPanel('none');
+    const summaryText = `${parts.join(' · ')}.`;
+    setBookNotice(summaryText);
+    showActionToast({ message: summaryText, tone: 'success' });
+
+    if (importedCount === 1 && lastSavedRecipe) {
+      setBookFilter(
+        lastSavedRecipe.bookStatus === 'favourite'
+          ? 'favourite'
+          : lastSavedRecipe.bookStatus === 'try_later'
+            ? 'try_later'
+            : 'all'
+      );
+      openFocusedRecipe(lastSavedRecipe.id, 'book');
+    } else if (importedCount > 1) {
+      setBookFilter('all');
+    }
+  };
+
+  const handleStageOcrFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selectedFiles = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (
+      selectedFiles.length === 0 ||
+      isStagingFiles ||
+      isImportingOcr ||
+      isUnpackingPaprika ||
+      isImportingPaprika
+    ) {
+      return;
+    }
+
+    const paprikaFiles = selectedFiles.filter(isPaprikaExportFile);
+    const regularFiles = selectedFiles.filter((f) => !isPaprikaExportFile(f));
+
+    if (paprikaFiles.length > 0) {
+      if (regularFiles.length === 0) {
+        setStagedImportFiles([]);
+        setStagedCustomTitle('');
+      }
+      await handleUnpackPaprikaFiles(paprikaFiles);
+      if (regularFiles.length === 0) return;
+    }
+
+    const remainingSlots = Math.max(0, MAX_RECIPE_IMPORT_PAGES - stagedImportFiles.length);
+    if (remainingSlots === 0) {
+      setBookImportError(
+        `You can combine up to ${MAX_RECIPE_IMPORT_PAGES} photos or files at a time.`
+      );
+      return;
+    }
+
+    const filesToProcess = regularFiles.slice(0, remainingSlots);
     setBookImportError(null);
     setBookNotice(null);
     setIsStagingFiles(true);
@@ -2278,6 +2858,8 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     try {
       const preparedItems: StagedImportFile[] = [];
       for (const file of filesToProcess) {
+        // Yield briefly between files so mobile browsers never freeze when staging 10–15 photos
+        await new Promise((r) => setTimeout(r, 0));
         const payload = await prepareRecipeUploadPayload(file);
         if (!isMountedRef.current) return;
         preparedItems.push({
@@ -2290,9 +2872,13 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
       }
       if (!isMountedRef.current) return;
 
-      setStagedImportFiles((prev) => [...prev, ...preparedItems].slice(0, 6));
-      if (selectedFiles.length > remainingSlots) {
-        setBookImportError('Added the first 6 files (maximum per combined import).');
+      setStagedImportFiles((prev) =>
+        [...prev, ...preparedItems].slice(0, MAX_RECIPE_IMPORT_PAGES)
+      );
+      if (regularFiles.length > remainingSlots) {
+        setBookImportError(
+          `Added the first ${MAX_RECIPE_IMPORT_PAGES} files (maximum per combined import).`
+        );
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -2325,196 +2911,551 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     setStagedImportFiles((prev) => prev.filter((item) => item.id !== id));
   };
 
-  const handleExtractStagedFiles = async () => {
+  const handleExtractStagedFiles = async (overrideMode?: 'auto' | 'deep') => {
     if (stagedImportFiles.length === 0 || isImportingOcr || isStagingFiles) return;
+
+    const effectiveMode: 'auto' | 'deep' = overrideMode ?? ocrScanMode;
+    if (overrideMode) {
+      setOcrScanMode(overrideMode);
+    }
+    setLastOcrAttemptMode(effectiveMode);
+
+    const runSeparate = stagedImportFiles.length > 1 && ocrBatchMode === 'separate';
+    const perRequestTimeoutMs = 68_000;
 
     importAbortRef.current?.abort();
     const controller = new AbortController();
     importAbortRef.current = controller;
     let timedOut = false;
-    const timeoutId = window.setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, 65_000);
+    let timeoutId: number | null = null;
+    const progressTimers: number[] = [];
+
+    const clearProgressTimers = () => {
+      while (progressTimers.length > 0) {
+        const id = progressTimers.pop();
+        if (id !== undefined) window.clearTimeout(id);
+      }
+    };
+
+    const scheduleStepHints = (prefix: string) => {
+      clearProgressTimers();
+      if (effectiveMode === 'deep') {
+        setOcrProgressText(`${prefix}Pass 1: Transcribing text & columns...`);
+        progressTimers.push(
+          window.setTimeout(() => {
+            if (isMountedRef.current && !controller.signal.aborted) {
+              setOcrProgressText(`${prefix}Pass 2: Verifying ingredients & steps...`);
+            }
+          }, 9_500)
+        );
+        progressTimers.push(
+          window.setTimeout(() => {
+            if (isMountedRef.current && !controller.signal.aborted) {
+              setOcrProgressText(`${prefix}Checking units & allergy-safe swaps...`);
+            }
+          }, 22_000)
+        );
+      } else {
+        setOcrProgressText(`${prefix}Reading recipe layout & text...`);
+        progressTimers.push(
+          window.setTimeout(() => {
+            if (isMountedRef.current && !controller.signal.aborted) {
+              setOcrProgressText(`${prefix}Converting units & checking swaps...`);
+            }
+          }, 6_500)
+        );
+        progressTimers.push(
+          window.setTimeout(() => {
+            if (isMountedRef.current && !controller.signal.aborted) {
+              setOcrProgressText(`${prefix}Running deeper text pass...`);
+            }
+          }, 18_000)
+        );
+      }
+    };
+
+    const armTimeout = () => {
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      timedOut = false;
+      timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, perRequestTimeoutMs);
+    };
 
     setBookImportError(null);
     setBookNotice(null);
+    setOcrBatchProgress(null);
     setIsImportingOcr(true);
-    setImportingFileName(
-      stagedImportFiles.length === 1
-        ? stagedImportFiles[0].fileName
-        : `${stagedImportFiles.length} staged files`
-    );
 
     try {
-      const payloadBody = JSON.stringify({
-        files: stagedImportFiles.map((f) => ({
-          imageBase64: f.imageBase64,
-          textContent: f.textContent,
-          mimeType: f.mimeType,
-          fileName: f.fileName,
-        })),
-        customTitle: stagedCustomTitle.trim() || undefined,
-        triggers: triggerPayload,
-      });
-      if (payloadBody.length > 24_000_000) {
-        throw new Error(
-          'Those files are too large combined. Try extracting the first few pages first, then use "Add Page" on the saved recipe.'
-        );
-      }
+      if (runSeparate) {
+        const queue = [...stagedImportFiles];
+        const savedRecipes: SavedRecipe[] = [];
+        const failedIds = new Set<string>();
+        let lastErrorMessage = '';
 
-      const { res, data } = await fetchApiJson<{ recipe?: SavedRecipe; error?: string }>(
-        '/api/recipes/import-ocr',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: payloadBody,
-          signal: controller.signal,
-          fallbackError: 'Could not extract a recipe from those files.',
+        for (let idx = 0; idx < queue.length; idx++) {
+          const item = queue[idx];
+          if (controller.signal.aborted) break;
+          setImportingFileName(`${idx + 1} of ${queue.length}: ${item.fileName}`);
+          setOcrBatchProgress({
+            current: idx + 1,
+            total: queue.length,
+            pageRange: item.fileName,
+          });
+          scheduleStepHints(`Card ${idx + 1}/${queue.length} · `);
+          armTimeout();
+
+          const payloadBody = JSON.stringify({
+            files: [
+              {
+                imageBase64: item.imageBase64,
+                textContent: item.textContent,
+                mimeType: item.mimeType,
+                fileName: item.fileName,
+              },
+            ],
+            triggers: triggerPayload,
+            mode: effectiveMode,
+          });
+          if (payloadBody.length > 24_000_000) {
+            failedIds.add(item.id);
+            lastErrorMessage = `"${item.fileName}" is too large to process.`;
+            continue;
+          }
+
+          try {
+            const { res, data } = await fetchApiJson<{
+              recipe?: SavedRecipe;
+              scanMode?: 'direct' | 'deep';
+              error?: string;
+            }>('/api/recipes/import-ocr', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: payloadBody,
+              signal: controller.signal,
+              fallbackError: `Could not extract "${item.fileName}".`,
+            });
+            if (!res.ok || !data.recipe) {
+              failedIds.add(item.id);
+              lastErrorMessage = data.error || `Could not extract "${item.fileName}".`;
+              continue;
+            }
+            if (!isMountedRef.current || controller.signal.aborted) return;
+            onSaveRecipeToBook(data.recipe);
+            savedRecipes.push(data.recipe);
+          } catch (itemErr) {
+            if (itemErr instanceof DOMException && itemErr.name === 'AbortError' && !timedOut) {
+              return;
+            }
+            failedIds.add(item.id);
+            lastErrorMessage = timedOut
+              ? `"${item.fileName}" timed out. Try AI Deep Scan or retry it on its own.`
+              : itemErr instanceof Error
+                ? itemErr.message
+                : `Could not extract "${item.fileName}".`;
+          }
         }
-      );
-      if (!res.ok || !data.recipe) {
-        throw new Error(data.error || 'Could not extract a recipe from those files.');
-      }
-      if (!isMountedRef.current || controller.signal.aborted) return;
 
-      onSaveRecipeToBook(data.recipe);
+        if (!isMountedRef.current) return;
+
+        if (savedRecipes.length > 0 && failedIds.size === 0) {
+          setStagedImportFiles([]);
+          setStagedCustomTitle('');
+          setBookActionPanel('none');
+          setBookFilter('all');
+          openFocusedRecipe(savedRecipes[savedRecipes.length - 1].id, 'book');
+          const names = savedRecipes.map((r) => `"${r.title}"`).join(', ');
+          setBookNotice(
+            `Saved ${savedRecipes.length} separate recipes to Recipe Book: ${names}.`
+          );
+        } else if (savedRecipes.length > 0) {
+          setStagedImportFiles((prev) => prev.filter((f) => failedIds.has(f.id)));
+          setBookFilter('all');
+          setBookNotice(
+            `Saved ${savedRecipes.length} recipe${savedRecipes.length === 1 ? '' : 's'} to Recipe Book.`
+          );
+          setBookImportError(
+            `${failedIds.size} file${failedIds.size === 1 ? '' : 's'} could not be read: ${lastErrorMessage}`
+          );
+        } else {
+          throw new Error(
+            lastErrorMessage || 'Could not extract recipes from those files.'
+          );
+        }
+        return;
+      }
+
+      // Combine mode: automatically batch into chunks of OCR_COMBINE_BATCH_SIZE (3 pages)
+      // so 4–15 page imports stay fast, small in memory, and never lock up or time out.
+      const totalPages = stagedImportFiles.length;
+      const chunks: StagedImportFile[][] = [];
+      for (let i = 0; i < totalPages; i += OCR_COMBINE_BATCH_SIZE) {
+        chunks.push(stagedImportFiles.slice(i, i + OCR_COMBINE_BATCH_SIZE));
+      }
+
+      let accumulatedRecipe: SavedRecipe | null = null;
+      let usedDeepInAnyBatch = false;
+      let processedPagesCount = 0;
+
+      for (let batchIdx = 0; batchIdx < chunks.length; batchIdx++) {
+        if (controller.signal.aborted) return;
+        const batch = chunks[batchIdx];
+        const startPage = batchIdx * OCR_COMBINE_BATCH_SIZE + 1;
+        const endPage = startPage + batch.length - 1;
+        const rangeLabel =
+          batch.length === 1 ? `Page ${startPage}` : `Pages ${startPage}–${endPage}`;
+
+        setImportingFileName(
+          chunks.length === 1
+            ? batch.length === 1
+              ? batch[0].fileName
+              : `${totalPages} staged pages`
+            : `Batch ${batchIdx + 1} of ${chunks.length} (${rangeLabel} of ${totalPages})`
+        );
+        if (chunks.length > 1) {
+          setOcrBatchProgress({
+            current: batchIdx + 1,
+            total: chunks.length,
+            pageRange: `${rangeLabel} of ${totalPages}`,
+          });
+        }
+        scheduleStepHints(
+          chunks.length > 1 ? `Batch ${batchIdx + 1}/${chunks.length} · ` : ''
+        );
+        armTimeout();
+
+        const existingForMerge: Omit<SavedRecipe, 'photoUrl'> | undefined = accumulatedRecipe
+          ? stripPhotoForOcrMerge(accumulatedRecipe)
+          : undefined;
+        const payloadBody: string = JSON.stringify({
+          files: batch.map((f) => ({
+            imageBase64: f.imageBase64,
+            textContent: f.textContent,
+            mimeType: f.mimeType,
+            fileName: f.fileName,
+          })),
+          existingRecipe: existingForMerge,
+          customTitle: stagedCustomTitle.trim() || undefined,
+          triggers: triggerPayload,
+          mode: effectiveMode,
+        });
+
+        if (payloadBody.length > 22_000_000) {
+          throw new Error(
+            `${rangeLabel} is too large to send at once. Try retaking at lower resolution or splitting fewer PDFs.`
+          );
+        }
+
+        try {
+          const ocrResult: {
+            res: Response;
+            data: {
+              recipe?: SavedRecipe;
+              scanMode?: 'direct' | 'deep';
+              error?: string;
+            };
+          } = await fetchApiJson<{
+            recipe?: SavedRecipe;
+            scanMode?: 'direct' | 'deep';
+            error?: string;
+          }>('/api/recipes/import-ocr', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payloadBody,
+            signal: controller.signal,
+            fallbackError: `Could not extract ${rangeLabel.toLowerCase()}.`,
+          });
+          const { res, data } = ocrResult;
+
+          if (!res.ok || !data.recipe) {
+            throw new Error(data.error || `Could not extract ${rangeLabel.toLowerCase()}.`);
+          }
+          if (!isMountedRef.current || controller.signal.aborted) return;
+
+          if (data.scanMode === 'deep') usedDeepInAnyBatch = true;
+          accumulatedRecipe = accumulatedRecipe
+            ? {
+                ...data.recipe,
+                id: accumulatedRecipe.id,
+                bookStatus: accumulatedRecipe.bookStatus,
+                savedAt: accumulatedRecipe.savedAt,
+                updatedAt: new Date().toISOString(),
+              }
+            : data.recipe;
+          processedPagesCount = endPage;
+        } catch (batchErr) {
+          if (batchErr instanceof DOMException && batchErr.name === 'AbortError' && !timedOut) {
+            // User explicitly cancelled — if we already merged earlier batches, save partial progress!
+            if (accumulatedRecipe && isMountedRef.current) {
+              onSaveRecipeToBook(accumulatedRecipe);
+              setStagedImportFiles((prev) => prev.slice(processedPagesCount));
+              setBookNotice(
+                `Cancelled after ${processedPagesCount} of ${totalPages} pages — saved "${accumulatedRecipe.title}" so far.`
+              );
+            }
+            return;
+          }
+          if (accumulatedRecipe && isMountedRef.current) {
+            onSaveRecipeToBook(accumulatedRecipe);
+            setStagedImportFiles((prev) => prev.slice(processedPagesCount));
+            const reason = timedOut
+              ? `${rangeLabel} timed out.`
+              : batchErr instanceof Error
+                ? batchErr.message
+                : `Could not read ${rangeLabel}.`;
+            setBookNotice(
+              `Saved "${accumulatedRecipe.title}" with pages 1–${processedPagesCount}.`
+            );
+            setBookImportError(
+              `${reason} Remaining ${totalPages - processedPagesCount} page${
+                totalPages - processedPagesCount === 1 ? '' : 's'
+              } kept staged — open the saved recipe and use Append Page to merge them.`
+            );
+            return;
+          }
+          throw batchErr;
+        }
+      }
+
+      if (!accumulatedRecipe || !isMountedRef.current || controller.signal.aborted) return;
+
+      onSaveRecipeToBook(accumulatedRecipe);
       setStagedImportFiles([]);
       setStagedCustomTitle('');
       setBookActionPanel('none');
-      setBookFilter('try_later');
-      openFocusedRecipe(data.recipe.id, 'book');
+      setBookFilter('all');
+      openFocusedRecipe(accumulatedRecipe.id, 'book');
       const partialNote =
-        data.recipe.steps.length === 0
+        accumulatedRecipe.steps.length === 0
           ? ' Use "Add Page" on the recipe card to append method screenshots later.'
-          : data.recipe.ingredients.length === 0
+          : accumulatedRecipe.ingredients.length === 0
             ? ' Use "Add Page" on the recipe card to append ingredients later.'
             : '';
+      const deepNote = usedDeepInAnyBatch ? ' (via AI Deep Scan)' : '';
       setBookNotice(
-        (data.recipe.hasNonUkOrigin
-          ? `Imported "${data.recipe.title}" to Try Later with US/non-UK measurements converted to UK.`
-          : `Imported "${data.recipe.title}" and saved it to Try Later.`) + partialNote
+        (accumulatedRecipe.hasNonUkOrigin
+          ? `Imported "${accumulatedRecipe.title}" (${totalPages} ${totalPages === 1 ? 'page' : 'pages'}) with converted metric measurements${deepNote}.`
+          : `Imported "${accumulatedRecipe.title}" (${totalPages} ${totalPages === 1 ? 'page' : 'pages'}) to Recipe Book${deepNote}.`) +
+          partialNote
       );
+      showActionToast({
+        message: `Imported "${accumulatedRecipe.title}"`,
+        tone: 'success',
+      });
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError' && !timedOut) return;
       if (isMountedRef.current) {
         setBookImportError(
           timedOut
-            ? 'Recipe extraction timed out. Try fewer or smaller photos/PDFs.'
+            ? 'Recipe extraction timed out. Tap Try Again or switch on AI Deep Scan for styled recipe cards.'
             : err instanceof Error
               ? err.message
               : 'Could not read a recipe from those files.'
         );
       }
     } finally {
-      window.clearTimeout(timeoutId);
+      clearProgressTimers();
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
       if (importAbortRef.current === controller) {
         importAbortRef.current = null;
       }
       if (isMountedRef.current) {
         setIsImportingOcr(false);
         setImportingFileName(null);
+        setOcrProgressText(null);
+        setOcrBatchProgress(null);
       }
     }
   };
 
   const triggerAppendToRecipe = (recipeId: string) => {
     if (isAppendingRecipeId || isImportingOcr) return;
+    setAppendError(null);
     appendTargetIdRef.current = recipeId;
     appendFileInputRef.current?.click();
   };
 
-  const handleAppendFilesToRecipe = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const selectedFiles = Array.from(e.target.files || []).slice(0, 5);
-    e.target.value = '';
-    const targetId = appendTargetIdRef.current;
-    appendTargetIdRef.current = null;
-    if (!targetId || selectedFiles.length === 0) return;
+  const triggerAppendCameraToRecipe = (recipeId: string) => {
+    if (isAppendingRecipeId || isImportingOcr) return;
+    setAppendError(null);
+    appendTargetIdRef.current = recipeId;
+    setCameraTarget('append_ocr');
+    setRecipeCameraOpen(true);
+  };
 
+  const appendPreparedPagesToRecipe = async (
+    targetId: string,
+    preparedFiles: Array<{
+      fileName: string;
+      mimeType: string;
+      imageBase64?: string;
+      textContent?: string;
+    }>
+  ) => {
     const existingRecipe = savedRecipeById.get(targetId);
-    if (!existingRecipe) return;
+    if (!existingRecipe || preparedFiles.length === 0) return;
+
+    const limitedFiles = preparedFiles.slice(0, MAX_RECIPE_IMPORT_PAGES);
+    const chunks: typeof limitedFiles[] = [];
+    for (let i = 0; i < limitedFiles.length; i += OCR_COMBINE_BATCH_SIZE) {
+      chunks.push(limitedFiles.slice(i, i + OCR_COMBINE_BATCH_SIZE));
+    }
 
     importAbortRef.current?.abort();
     const controller = new AbortController();
     importAbortRef.current = controller;
     let timedOut = false;
-    const timeoutId = window.setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, 65_000);
+    let timeoutId: number | null = null;
+
+    const armTimeout = () => {
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      timedOut = false;
+      timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 68_000);
+    };
 
     setBookImportError(null);
+    setAppendError(null);
     setBookNotice(null);
     setIsAppendingRecipeId(targetId);
 
+    let currentMerged: SavedRecipe = existingRecipe;
+    let mergedPagesCount = 0;
+
     try {
-      const preparedFiles = [];
-      for (const file of selectedFiles) {
-        const payload = await prepareRecipeUploadPayload(file, controller.signal);
-        if (!isMountedRef.current || controller.signal.aborted) return;
-        preparedFiles.push(payload);
-      }
-
-      const payloadBody = JSON.stringify({
-        files: preparedFiles,
-        existingRecipe,
-        triggers: triggerPayload,
-      });
-      if (payloadBody.length > 24_000_000) {
-        throw new Error('Those files are too large together. Try adding fewer pages at once.');
-      }
-
-      const { res, data } = await fetchApiJson<{ recipe?: SavedRecipe; error?: string }>(
-        '/api/recipes/import-ocr',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: payloadBody,
-          signal: controller.signal,
-          fallbackError: 'Could not merge those files into the recipe.',
-        }
-      );
-      if (!res.ok || !data.recipe) {
-        throw new Error(data.error || 'Could not merge those files into the recipe.');
-      }
-      if (!isMountedRef.current || controller.signal.aborted) return;
-
-      const merged: SavedRecipe = {
-        ...data.recipe,
-        id: existingRecipe.id,
-        bookStatus: existingRecipe.bookStatus,
-        sourceUrl: existingRecipe.sourceUrl || data.recipe.sourceUrl,
-        notes: existingRecipe.notes || data.recipe.notes,
-        savedAt: existingRecipe.savedAt,
-        updatedAt: new Date().toISOString(),
-      };
-
-      onSaveRecipeToBook(merged);
-      openFocusedRecipe(merged.id, 'book');
-
-      if (isRecipeEditorOpen && customDraft.id === merged.id) {
-        openCustomComposer(merged);
-      }
-
-      setBookNotice(`Merged new page details into "${merged.title}".`);
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError' && !timedOut) return;
-      if (isMountedRef.current) {
-        setBookImportError(
-          timedOut
-            ? 'Merging new pages timed out. Please try a smaller photo or PDF.'
-            : err instanceof Error
-              ? err.message
-              : 'Could not merge those files into the recipe.'
+      for (let b = 0; b < chunks.length; b++) {
+        if (controller.signal.aborted) return;
+        const batch = chunks[b];
+        const startPage = b * OCR_COMBINE_BATCH_SIZE + 1;
+        const endPage = startPage + batch.length - 1;
+        setAppendProgressText(
+          chunks.length === 1
+            ? `Merging ${limitedFiles.length} ${limitedFiles.length === 1 ? 'page' : 'pages'}...`
+            : `Merging batch ${b + 1}/${chunks.length} (pages ${startPage}–${endPage} of ${limitedFiles.length})...`
         );
+        armTimeout();
+
+        // Strip photoUrl from existingRecipe so large base64 dish photos never bloat or break OCR merge requests
+        const payloadBody = JSON.stringify({
+          files: batch,
+          existingRecipe: stripPhotoForOcrMerge(currentMerged),
+          triggers: triggerPayload,
+        });
+        if (payloadBody.length > 22_000_000) {
+          throw new Error('Those files are too large together. Try adding fewer pages at once.');
+        }
+
+        const { res, data } = await fetchApiJson<{ recipe?: SavedRecipe; error?: string }>(
+          '/api/recipes/import-ocr',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payloadBody,
+            signal: controller.signal,
+            fallbackError: 'Could not merge those files into the recipe.',
+          }
+        );
+        if (!res.ok || !data.recipe) {
+          throw new Error(data.error || 'Could not merge those files into the recipe.');
+        }
+        if (!isMountedRef.current || controller.signal.aborted) return;
+
+        currentMerged = {
+          ...data.recipe,
+          id: existingRecipe.id,
+          bookStatus: existingRecipe.bookStatus,
+          rating: existingRecipe.rating,
+          category: existingRecipe.category || data.recipe.category,
+          sourceUrl: existingRecipe.sourceUrl || data.recipe.sourceUrl,
+          photoUrl: sanitizeRecipePhotoUrl(existingRecipe.photoUrl || data.recipe.photoUrl),
+          notes: existingRecipe.notes || data.recipe.notes,
+          savedAt: existingRecipe.savedAt,
+          updatedAt: new Date().toISOString(),
+        };
+        mergedPagesCount = endPage;
+        onSaveRecipeToBook(currentMerged);
+      }
+
+      if (!isMountedRef.current) return;
+
+      openFocusedRecipe(currentMerged.id, 'book');
+      if (isRecipeEditorOpen && customDraft.id === currentMerged.id) {
+        openCustomComposer(currentMerged);
+      }
+
+      const msg = `Merged ${mergedPagesCount} new ${
+        mergedPagesCount === 1 ? 'page' : 'pages'
+      } into "${currentMerged.title}".`;
+      setBookNotice(msg);
+      showActionToast({ message: msg, tone: 'success' });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError' && !timedOut) {
+        if (mergedPagesCount > 0 && isMountedRef.current) {
+          showActionToast({
+            message: `Stopped after merging ${mergedPagesCount} of ${limitedFiles.length} pages`,
+            tone: 'neutral',
+          });
+        }
+        return;
+      }
+      if (isMountedRef.current) {
+        const errMsg = timedOut
+          ? 'Merging new pages timed out. Please try a clearer or smaller photo.'
+          : err instanceof Error
+            ? err.message
+            : 'Could not merge those files into the recipe.';
+        const fullErr =
+          mergedPagesCount > 0
+            ? `Merged first ${mergedPagesCount} page${mergedPagesCount === 1 ? '' : 's'}, then hit an error: ${errMsg}`
+            : errMsg;
+        setAppendError(fullErr);
+        setBookImportError(fullErr);
+        showActionToast({ message: 'Could not append page — check details', tone: 'error' });
       }
     } finally {
-      window.clearTimeout(timeoutId);
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
       if (importAbortRef.current === controller) {
         importAbortRef.current = null;
       }
       if (isMountedRef.current) {
         setIsAppendingRecipeId(null);
+        setAppendProgressText(null);
+      }
+    }
+  };
+
+  const handleAppendFilesToRecipe = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selectedFiles = Array.from(e.target.files || []).slice(0, MAX_RECIPE_IMPORT_PAGES);
+    e.target.value = '';
+    const targetId = appendTargetIdRef.current;
+    appendTargetIdRef.current = null;
+    if (!targetId || selectedFiles.length === 0) return;
+
+    setAppendError(null);
+    setIsAppendingRecipeId(targetId);
+    setAppendProgressText(`Preparing ${selectedFiles.length} file${selectedFiles.length === 1 ? '' : 's'}...`);
+
+    try {
+      const preparedFiles = [];
+      for (const file of selectedFiles) {
+        await new Promise((r) => setTimeout(r, 0));
+        const payload = await prepareRecipeUploadPayload(file);
+        if (!isMountedRef.current) return;
+        preparedFiles.push(payload);
+      }
+      await appendPreparedPagesToRecipe(targetId, preparedFiles);
+    } catch (err) {
+      if (isMountedRef.current) {
+        const msg =
+          err instanceof Error ? err.message : 'Could not read the selected file(s).';
+        setAppendError(msg);
+        setBookImportError(msg);
+        setIsAppendingRecipeId(null);
+        setAppendProgressText(null);
       }
     }
   };
@@ -2532,8 +3473,10 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
         cookTimeMinutes: String(recipeToEdit.cookTimeMinutes),
         servings: String(recipeToEdit.servings),
         bookStatus: recipeToEdit.bookStatus,
+        rating: recipeToEdit.rating,
         source: recipeToEdit.source,
         sourceUrl: recipeToEdit.sourceUrl,
+        photoUrl: sanitizeRecipePhotoUrl(recipeToEdit.photoUrl),
         hasNonUkOrigin: recipeToEdit.hasNonUkOrigin,
         originalTemperatureNote: recipeToEdit.originalTemperatureNote,
         originalSteps: recipeToEdit.originalSteps,
@@ -2652,8 +3595,15 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
       stepVariations: stepVars.some((v) => v !== 'all') ? stepVars : undefined,
       originalSteps: customDraft.originalSteps,
       bookStatus: customDraft.bookStatus,
+      rating:
+        typeof customDraft.rating === 'number' &&
+        customDraft.rating >= 1 &&
+        customDraft.rating <= 5
+          ? Math.round(customDraft.rating)
+          : undefined,
       source: customDraft.source,
       sourceUrl: customDraft.sourceUrl,
+      photoUrl: sanitizeRecipePhotoUrl(customDraft.photoUrl),
       hasNonUkOrigin: customDraft.hasNonUkOrigin,
       originalTemperatureNote: customDraft.originalTemperatureNote,
       notes: customDraft.notes.trim().slice(0, 400) || undefined,
@@ -2668,16 +3618,43 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     openFocusedRecipe(saved.id, 'book');
   };
 
+  const resolveShareablePhotoUrl = useCallback(
+    (recipe: RecipeSuggestion | SavedRecipe): string | undefined => {
+      const direct = sanitizeRecipePhotoUrl((recipe as Partial<SavedRecipe>).photoUrl);
+      if (direct) return direct;
+      const savedMatch = recipeBook.find((r) => r.id === recipe.id);
+      return sanitizeRecipePhotoUrl(savedMatch?.photoUrl);
+    },
+    [recipeBook]
+  );
+
+  const buildOfflineShareUrl = (
+    recipe: RecipeSuggestion | SavedRecipe,
+    photoUrl: string | undefined,
+    includePhoto: boolean
+  ) =>
+    `${window.location.origin}/?recipe=${encodeSharedRecipeUrlParam(
+      { ...recipe, photoUrl },
+      { includePhoto }
+    )}`;
+
   const handleOpenShareModal = async (recipe: RecipeSuggestion | SavedRecipe) => {
+    const reqId = ++shareRequestIdRef.current;
     const servings = getTargetServings(recipe);
     const hasVariations = recipeHasVariations(recipe);
     const variation: RecipeVariationOption = hasVariations
       ? variationViewByRecipeId[recipe.id] || 'all'
       : 'all';
     const unitView: 'uk' | 'original' = unitViewByRecipeId[recipe.id] || defaultMeasurementUnit;
-    const encodedFallbackUrl = `${window.location.origin}/?recipe=${encodeSharedRecipeUrlParam(recipe)}`;
+    const photoUrl = resolveShareablePhotoUrl(recipe);
+    const recipeWithPhoto = photoUrl ? { ...recipe, photoUrl } : recipe;
+    const hasPhoto = Boolean(photoUrl);
+    const isInlinePhoto = Boolean(photoUrl && /^data:image\//i.test(photoUrl));
+    const encodedFallbackUrl = buildOfflineShareUrl(recipe, photoUrl, hasPhoto);
 
-    setShareModalContext({ recipe, servings, variation, unitView });
+    setShareModalContext({ recipe: recipeWithPhoto, photoUrl, servings, variation, unitView });
+    setShareIncludePhoto(signedInUid ? hasPhoto : hasPhoto && !isInlinePhoto);
+    setSharePhotoUpdating(false);
     setShareCopiedNotice(null);
     setShareError(null);
 
@@ -2694,78 +3671,344 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     try {
       const shareId = await publishSharedRecipeToCloud(
         signedInUid,
-        recipe,
-        sharedIdsByRecipeId[recipe.id]
+        recipeWithPhoto,
+        sharedIdsByRecipeId[recipe.id],
+        { includePhoto: hasPhoto }
       );
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || shareRequestIdRef.current !== reqId) return;
       saveSharedRecipeId(recipe.id, shareId);
       setSharedIdsByRecipeId((prev) => ({ ...prev, [recipe.id]: shareId }));
       setShareCloudId(shareId);
       setShareLinkUrl(`${window.location.origin}/?share=${encodeURIComponent(shareId)}`);
     } catch {
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || shareRequestIdRef.current !== reqId) return;
       setShareCloudId(null);
+      setShareIncludePhoto(hasPhoto && !isInlinePhoto);
       setShareLinkUrl(encodedFallbackUrl);
       setShareError('Cloud link unavailable right now — using offline share link instead.');
     } finally {
-      if (isMountedRef.current) {
+      if (isMountedRef.current && shareRequestIdRef.current === reqId) {
         setShareBusy(false);
       }
     }
   };
 
+  const handleToggleSharePhoto = async (nextValue: boolean) => {
+    if (!shareModalContext || shareBusy || sharePhotoUpdating) return;
+    const photoUrl = shareModalContext.photoUrl;
+    if (!photoUrl) return;
+    const isInlinePhoto = /^data:image\//i.test(photoUrl);
+
+    if (signedInUid && shareCloudId) {
+      const reqId = ++shareRequestIdRef.current;
+      const previousValue = shareIncludePhoto;
+      setShareIncludePhoto(nextValue);
+      setSharePhotoUpdating(true);
+      setShareError(null);
+      setShareCopiedNotice(null);
+      try {
+        await publishSharedRecipeToCloud(
+          signedInUid,
+          { ...shareModalContext.recipe, photoUrl },
+          shareCloudId,
+          { includePhoto: nextValue }
+        );
+        if (!isMountedRef.current || shareRequestIdRef.current !== reqId) return;
+        setShareCopiedNotice(
+          nextValue ? 'Photo added to shared link.' : 'Photo removed from shared link.'
+        );
+      } catch {
+        if (!isMountedRef.current || shareRequestIdRef.current !== reqId) return;
+        setShareIncludePhoto(previousValue);
+        setShareError('Could not update the photo setting on this shared link right now.');
+      } finally {
+        if (isMountedRef.current && shareRequestIdRef.current === reqId) {
+          setSharePhotoUpdating(false);
+        }
+      }
+      return;
+    }
+
+    if (isInlinePhoto) return;
+    setShareIncludePhoto(nextValue);
+    setShareLinkUrl(buildOfflineShareUrl(shareModalContext.recipe, photoUrl, nextValue));
+    setShareError(null);
+    setShareCopiedNotice(
+      nextValue ? 'Photo included in share link.' : 'Photo removed from share link.'
+    );
+  };
+
   const handleStopSharingRecipe = async () => {
     if (!shareModalContext || !shareCloudId) return;
+    const reqId = ++shareRequestIdRef.current;
     const recipeId = shareModalContext.recipe.id;
+    const photoUrl = shareModalContext.photoUrl;
+    const isInlinePhoto = Boolean(photoUrl && /^data:image\//i.test(photoUrl));
     setShareBusy(true);
     setShareError(null);
     try {
       await deleteSharedRecipeFromCloud(shareCloudId);
       removeSharedRecipeId(recipeId);
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || shareRequestIdRef.current !== reqId) return;
       setSharedIdsByRecipeId((prev) => {
         const next = { ...prev };
         delete next[recipeId];
         return next;
       });
       setShareCloudId(null);
+      const nextOfflineInclude = shareIncludePhoto && !isInlinePhoto;
+      setShareIncludePhoto(nextOfflineInclude);
       setShareLinkUrl(
-        `${window.location.origin}/?recipe=${encodeSharedRecipeUrlParam(shareModalContext.recipe)}`
+        buildOfflineShareUrl(shareModalContext.recipe, photoUrl, nextOfflineInclude)
       );
       setShareCopiedNotice('Cloud share link removed.');
     } catch {
-      if (isMountedRef.current) {
+      if (isMountedRef.current && shareRequestIdRef.current === reqId) {
         setShareError('Could not remove cloud share link right now.');
       }
     } finally {
-      if (isMountedRef.current) {
+      if (isMountedRef.current && shareRequestIdRef.current === reqId) {
         setShareBusy(false);
       }
     }
   };
 
-  const checklistNameSet = useMemo(
-    () => new Set(checklist.map((c) => normalizeKey(c.name))),
-    [checklist]
+  const isFamilyShopTarget = Boolean(activeFamilyList && signedInUid);
+  const activeShopListLabel = useMemo(() => {
+    if (isFamilyShopTarget && activeFamilyList) {
+      return activeFamilyList.role === 'owner'
+        ? activeFamilyList.title
+        : `${activeFamilyList.title} (My List)`;
+    }
+    return 'Personal Shopping List';
+  }, [isFamilyShopTarget, activeFamilyList]);
+
+  const checklistNameSet = useMemo(() => {
+    if (isFamilyShopTarget) {
+      return new Set(
+        familyItems.filter((fi) => !fi.checked).map((fi) => normalizeKey(fi.name))
+      );
+    }
+    const set = new Set<string>();
+    for (const c of checklist) {
+      if (!c.checked) set.add(normalizeKey(c.name));
+    }
+    for (const r of restockList) {
+      if (!r.bought) set.add(normalizeKey(r.name));
+    }
+    return set;
+  }, [isFamilyShopTarget, familyItems, checklist, restockList]);
+
+  const getRecipeShopEntries = useCallback(
+    (recipe: RecipeSuggestion): RecipeShopPopupItem[] => {
+      const recipeTitleKey = normalizeKey(recipe.title);
+      const ingredientKeys = new Set<string>();
+      for (const ing of recipe.ingredients) {
+        const baseKey = normalizeKey(ing.item);
+        if (baseKey) ingredientKeys.add(baseKey);
+        const vegText = resolveIngredientTextForVariation(ing.item, 'veg', ing);
+        if (vegText) ingredientKeys.add(normalizeKey(vegText));
+        const meatText = resolveIngredientTextForVariation(ing.item, 'meat', ing);
+        if (meatText) ingredientKeys.add(normalizeKey(meatText));
+      }
+
+      if (isFamilyShopTarget) {
+        return familyItems
+          .filter((fi) => {
+            const rt = normalizeKey(fi.recipeTitle || '');
+            if (rt && rt === recipeTitleKey) return true;
+            if (!rt && ingredientKeys.has(normalizeKey(fi.name))) return true;
+            return false;
+          })
+          .map((fi) => ({
+            kind: 'family' as const,
+            id: fi.itemId,
+            name: fi.name,
+            amount: fi.amount || '',
+            quantityCount: Math.max(1, fi.quantityCount || 1),
+            checked: Boolean(fi.checked),
+            recipeTitle: fi.recipeTitle || '',
+            addedByName: fi.addedByName,
+            canDelete: Boolean(
+              signedInUid && (fi.ownerUid === signedInUid || fi.addedByUid === signedInUid)
+            ),
+            rawFamily: fi,
+          }));
+      }
+
+      const matchedRestock = restockList.filter((r) =>
+        ingredientKeys.has(normalizeKey(r.name))
+      );
+      const restockActiveKeys = new Set(
+        restockList.filter((r) => !r.bought).map((r) => normalizeKey(r.name))
+      );
+      const restockBoughtKeys = new Set(
+        restockList.filter((r) => r.bought).map((r) => normalizeKey(r.name))
+      );
+
+      const matchedChecklist = checklist
+        .filter((ci) => {
+          const key = normalizeKey(ci.name);
+          if (!ci.checked && restockActiveKeys.has(key)) return false;
+          if (ci.checked && restockBoughtKeys.has(key)) return false;
+          const rt = normalizeKey(ci.recipeTitle || '');
+          if (rt && rt === recipeTitleKey) return true;
+          if (!rt && ingredientKeys.has(key)) return true;
+          return false;
+        })
+        .map((ci) => ({
+          kind: 'checklist' as const,
+          id: ci.id,
+          name: ci.name,
+          amount: ci.amount || '',
+          quantityCount: Math.max(1, ci.quantityCount || 1),
+          checked: Boolean(ci.checked),
+          recipeTitle: ci.recipeTitle || '',
+          canDelete: true,
+          rawChecklist: ci,
+        }));
+
+      const mappedRestock = matchedRestock.map((r) => ({
+        kind: 'restock' as const,
+        id: r.id,
+        name: r.name,
+        amount: r.packSize || '',
+        quantityCount: Math.max(1, r.quantityCount || 1),
+        checked: Boolean(r.bought),
+        recipeTitle: '',
+        canDelete: true,
+        rawRestock: r,
+      }));
+
+      return [...matchedChecklist, ...mappedRestock].sort((a, b) => {
+        if (a.checked !== b.checked) return a.checked ? 1 : -1;
+        return a.name.localeCompare(b.name);
+      });
+    },
+    [isFamilyShopTarget, familyItems, checklist, restockList, signedInUid]
   );
+
+  const recipeUiStateRef = useRef({
+    recipeSwapMode,
+    variationViewByRecipeId,
+    scaledServingsById,
+    selectedIngredients,
+    unitViewByRecipeId,
+    defaultMeasurementUnit,
+    sharedIdsByRecipeId,
+    isFamilyShopTarget,
+    activeFamilyList,
+    activeShopListLabel,
+    familyItems,
+    checklist,
+    restockList,
+    signedInUid,
+  });
+  recipeUiStateRef.current = {
+    recipeSwapMode,
+    variationViewByRecipeId,
+    scaledServingsById,
+    selectedIngredients,
+    unitViewByRecipeId,
+    defaultMeasurementUnit,
+    sharedIdsByRecipeId,
+    isFamilyShopTarget,
+    activeFamilyList,
+    activeShopListLabel,
+    familyItems,
+    checklist,
+    restockList,
+    signedInUid,
+  };
 
   const addSingleToChecklist = useCallback(
     (
       name: string,
       amount: string,
       recipeTitle: string,
-      dietaryMode: RecipeDietarySwapMode
+      dietaryMode: RecipeDietarySwapMode,
+      recipeId?: string
     ) => {
       const cleanName = name.trim();
       if (!cleanName) return;
       const key = normalizeKey(cleanName);
+      const snap = recipeUiStateRef.current;
+
+      if (snap.isFamilyShopTarget && snap.activeFamilyList && snap.signedInUid) {
+        const existingActive = snap.familyItems.find(
+          (fi) => !fi.checked && normalizeKey(fi.name) === key
+        );
+        if (existingActive) {
+          const canDelete =
+            existingActive.ownerUid === snap.signedInUid ||
+            existingActive.addedByUid === snap.signedInUid;
+          if (!canDelete) {
+            if (recipeId) {
+              setAddedNoticeByRecipe((prev) => ({
+                ...prev,
+                [recipeId]: `Added by ${existingActive.addedByName || 'another member'} — open Shop to cross off.`,
+              }));
+            }
+            return;
+          }
+          void onDeleteFamilyItem?.(snap.activeFamilyList.listId, existingActive.itemId);
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        void onUpsertFamilyItem?.(snap.activeFamilyList.listId, {
+          listId: snap.activeFamilyList.listId,
+          itemId: `fam_${snap.signedInUid.slice(0, 8)}_chk_${Date.now()}_${Math.random()
+            .toString(36)
+            .slice(2, 6)}`,
+          ownerUid: snap.activeFamilyList.ownerUid,
+          addedByUid: snap.signedInUid,
+          addedByName: snap.activeFamilyList.displayName,
+          addedByColor: snap.activeFamilyList.colorKey,
+          name: cleanName,
+          amount: amount.trim(),
+          quantityCount: 1,
+          note: '',
+          recipeTitle,
+          checked: false,
+          checkedByName: '',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        return;
+      }
+
+      const activeChecklistMatch = snap.checklist.some(
+        (c) => !c.checked && normalizeKey(c.name) === key
+      );
+      const activeRestockMatches = snap.restockList.filter(
+        (r) => !r.bought && normalizeKey(r.name) === key
+      );
+
+      if (activeChecklistMatch || activeRestockMatches.length > 0) {
+        if (activeChecklistMatch) {
+          onChangeChecklist((prev) =>
+            prev.filter((c) => !(!c.checked && normalizeKey(c.name) === key))
+          );
+        }
+        for (const r of activeRestockMatches) {
+          onRemoveRestockItem?.(r.id);
+        }
+        return;
+      }
 
       onChangeChecklist((prev) => {
         const existingIdx = prev.findIndex((c) => normalizeKey(c.name) === key);
         if (existingIdx >= 0) {
           return prev.map((c, idx) =>
             idx === existingIdx
-              ? { ...c, checked: false, amount: amount || c.amount, dietaryMode }
+              ? {
+                  ...c,
+                  checked: false,
+                  amount: amount || c.amount,
+                  recipeTitle: recipeTitle || c.recipeTitle,
+                  dietaryMode,
+                }
               : c
           );
         }
@@ -2783,27 +4026,8 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
         ];
       });
     },
-    [onChangeChecklist]
+    [onChangeChecklist, onDeleteFamilyItem, onRemoveRestockItem, onUpsertFamilyItem]
   );
-
-  const recipeUiStateRef = useRef({
-    recipeSwapMode,
-    variationViewByRecipeId,
-    scaledServingsById,
-    selectedIngredients,
-    unitViewByRecipeId,
-    defaultMeasurementUnit,
-    sharedIdsByRecipeId,
-  });
-  recipeUiStateRef.current = {
-    recipeSwapMode,
-    variationViewByRecipeId,
-    scaledServingsById,
-    selectedIngredients,
-    unitViewByRecipeId,
-    defaultMeasurementUnit,
-    sharedIdsByRecipeId,
-  };
 
   const handleChangeUnitView = useCallback((recipeId: string, unit: MeasurementUnitDefault) => {
     setUnitViewByRecipeId((prev) => ({ ...prev, [recipeId]: unit }));
@@ -2835,6 +4059,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
   }, []);
 
   const handleOpenChecklistTab = useCallback(() => {
+    setRecipeListModalTarget(null);
     closeFocusedRecipe({ skipScrollRestore: true });
     onOpenShoppingList();
   }, [closeFocusedRecipe, onOpenShoppingList]);
@@ -2850,6 +4075,13 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
   const handleEditRecipeStable = useCallback((recipe: SavedRecipe) => {
     openCustomComposer(recipe);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleOpenRecipeShopList = useCallback(
+    (recipe: RecipeSuggestion, coverBasket: string[]) => {
+      setRecipeListModalTarget({ recipe, coverBasket });
+    },
+    []
+  );
 
   const handleAddNeededForRecipe = useCallback(
     (recipe: RecipeSuggestion, coverBasket?: string[]) => {
@@ -2879,22 +4111,83 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
         })
         .filter((resolved) => !isAlreadyWordedAsCovered(resolved.name, effectiveBasket));
 
-    if (neededItems.length === 0) {
-      setAddedNoticeByRecipe((prev) => ({
-        ...prev,
-        [recipe.id]: 'Everything needed is already covered by your ingredient basket!',
-      }));
-      return;
-    }
+      if (neededItems.length === 0) {
+        setAddedNoticeByRecipe((prev) => ({
+          ...prev,
+          [recipe.id]: 'Everything needed is already covered by your ingredient basket!',
+        }));
+        return;
+      }
 
-    let addedCount = 0;
-    onChangeChecklist((prev) => {
-      const existingKeys = new Set(prev.map((c) => normalizeKey(c.name)));
+      if (snap.isFamilyShopTarget && snap.activeFamilyList && snap.signedInUid) {
+        const existingActiveKeys = new Set(
+          snap.familyItems.filter((fi) => !fi.checked).map((fi) => normalizeKey(fi.name))
+        );
+        let addedCount = 0;
+        const baseNow = Date.now();
+
+        for (const item of neededItems) {
+          const key = normalizeKey(item.name);
+          if (!key || existingActiveKeys.has(key)) continue;
+          existingActiveKeys.add(key);
+          addedCount += 1;
+          const nowIso = new Date().toISOString();
+          void onUpsertFamilyItem?.(snap.activeFamilyList.listId, {
+            listId: snap.activeFamilyList.listId,
+            itemId: `fam_${snap.signedInUid.slice(0, 8)}_chk_${baseNow}_${addedCount}_${Math.random()
+              .toString(36)
+              .slice(2, 6)}`,
+            ownerUid: snap.activeFamilyList.ownerUid,
+            addedByUid: snap.signedInUid,
+            addedByName: snap.activeFamilyList.displayName,
+            addedByColor: snap.activeFamilyList.colorKey,
+            name: item.name,
+            amount: item.amount,
+            quantityCount: 1,
+            note: '',
+            recipeTitle: recipe.title,
+            checked: false,
+            checkedByName: '',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        }
+
+        setAddedNoticeByRecipe((prev) => ({
+          ...prev,
+          [recipe.id]:
+            addedCount > 0
+              ? `Added ${addedCount} ${addedCount === 1 ? 'item' : 'items'} (for ${targetServings} ${
+                  targetServings === 1 ? 'serving' : 'servings'
+                }) to ${snap.activeShopListLabel}.`
+              : effectiveBasket.length === 0
+                ? `All ingredients are already on ${snap.activeShopListLabel}.`
+                : `All needed items are already on ${snap.activeShopListLabel}.`,
+        }));
+        return;
+      }
+
+      const activeRestockKeys = new Set(
+        snap.restockList.filter((r) => !r.bought).map((r) => normalizeKey(r.name))
+      );
+      const existingActiveChecklistKeys = new Set(
+        snap.checklist.filter((c) => !c.checked).map((c) => normalizeKey(c.name))
+      );
+      let addedCount = 0;
       const additions: RecipeChecklistItem[] = [];
+      const seenNewKeys = new Set<string>();
+
       for (const item of neededItems) {
         const key = normalizeKey(item.name);
-        if (!key || existingKeys.has(key)) continue;
-        existingKeys.add(key);
+        if (
+          !key ||
+          seenNewKeys.has(key) ||
+          existingActiveChecklistKeys.has(key) ||
+          activeRestockKeys.has(key)
+        ) {
+          continue;
+        }
+        seenNewKeys.add(key);
         addedCount += 1;
         additions.push({
           id: `chk_${Date.now()}_${addedCount}_${Math.random().toString(36).slice(2, 6)}`,
@@ -2906,19 +4199,30 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
           addedAt: new Date().toISOString(),
         });
       }
-      return additions.length > 0 ? [...additions, ...prev] : prev;
-    });
 
-    setAddedNoticeByRecipe((prev) => ({
-      ...prev,
-      [recipe.id]:
-        addedCount > 0
-          ? `Added ${addedCount} ${addedCount === 1 ? 'item' : 'items'} (for ${targetServings} ${
-              targetServings === 1 ? 'serving' : 'servings'
-            }) to your Shopping List.`
-          : 'All needed items from this recipe are already on your Shopping List.',
-    }));
-  }, [onChangeChecklist]);
+      if (additions.length > 0) {
+        onChangeChecklist((prev) => {
+          const withoutDuplicateChecked = prev.filter(
+            (c) => !seenNewKeys.has(normalizeKey(c.name))
+          );
+          return [...additions, ...withoutDuplicateChecked];
+        });
+      }
+
+      setAddedNoticeByRecipe((prev) => ({
+        ...prev,
+        [recipe.id]:
+          addedCount > 0
+            ? `Added ${addedCount} ${addedCount === 1 ? 'item' : 'items'} (for ${targetServings} ${
+                targetServings === 1 ? 'serving' : 'servings'
+              }) to ${snap.activeShopListLabel}.`
+            : effectiveBasket.length === 0
+              ? `All ingredients are already on ${snap.activeShopListLabel}.`
+              : `All needed items are already on ${snap.activeShopListLabel}.`,
+      }));
+    },
+    [onChangeChecklist, onUpsertFamilyItem]
+  );
 
   const bookCategoryById = useMemo(() => {
     const map = new Map<string, RecipeCategory>();
@@ -2960,35 +4264,194 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     [bookCategoryCounts]
   );
 
+  const sortedFindRecipes = useMemo(() => {
+    if (findSortOrder === 'default') return recipes;
+    const indexed = recipes.map((item, index) => ({
+      item,
+      index,
+      savedEntry: savedRecipeById.get(item.id) || savedByTitleKey.get(normalizeKey(item.title)),
+    }));
+    indexed.sort((a, b) => {
+      if (findSortOrder === 'title_asc') {
+        return (
+          a.item.title.trim().localeCompare(b.item.title.trim(), undefined, {
+            sensitivity: 'base',
+          }) || a.index - b.index
+        );
+      }
+      if (findSortOrder === 'title_desc') {
+        return (
+          b.item.title.trim().localeCompare(a.item.title.trim(), undefined, {
+            sensitivity: 'base',
+          }) || a.index - b.index
+        );
+      }
+      if (findSortOrder === 'time_asc') {
+        const totalA = a.item.prepTimeMinutes + a.item.cookTimeMinutes;
+        const totalB = b.item.prepTimeMinutes + b.item.cookTimeMinutes;
+        return (
+          totalA - totalB ||
+          a.item.title.trim().localeCompare(b.item.title.trim(), undefined, {
+            sensitivity: 'base',
+          }) ||
+          a.index - b.index
+        );
+      }
+      if (findSortOrder === 'time_desc') {
+        const totalA = a.item.prepTimeMinutes + a.item.cookTimeMinutes;
+        const totalB = b.item.prepTimeMinutes + b.item.cookTimeMinutes;
+        return (
+          totalB - totalA ||
+          a.item.title.trim().localeCompare(b.item.title.trim(), undefined, {
+            sensitivity: 'base',
+          }) ||
+          a.index - b.index
+        );
+      }
+      const savedMsA = parseSavedTimestampMs(a.savedEntry?.savedAt);
+      const savedMsB = parseSavedTimestampMs(b.savedEntry?.savedAt);
+      if (findSortOrder === 'newest') {
+        if (savedMsA > 0 && savedMsB > 0) return savedMsB - savedMsA || a.index - b.index;
+        if (savedMsA > 0) return -1;
+        if (savedMsB > 0) return 1;
+        return a.index - b.index;
+      }
+      if (findSortOrder === 'oldest') {
+        if (savedMsA > 0 && savedMsB > 0) return savedMsA - savedMsB || a.index - b.index;
+        if (savedMsA > 0) return -1;
+        if (savedMsB > 0) return 1;
+        return a.index - b.index;
+      }
+      return a.index - b.index;
+    });
+    return indexed.map((entry) => entry.item);
+  }, [recipes, findSortOrder, savedRecipeById, savedByTitleKey]);
+
   const filteredBookRecipes = useMemo(() => {
     const q = bookSearchQuery.trim().toLowerCase();
-    return recipeBook.filter((r) => {
-      if (bookFilter === 'copycat') {
-        if (!isCopycatRecipe(r)) return false;
-      } else if (bookFilter !== 'all' && r.bookStatus !== bookFilter) {
-        return false;
-      }
-      const cat = bookCategoryById.get(r.id) || classifyRecipeCategory(r);
-      if (bookCategoryFilter !== 'All' && cat !== bookCategoryFilter) {
-        return false;
-      }
-      if (q) {
-        const hay = [
-          r.title,
-          r.summary,
-          r.notes || '',
-          cat,
-          ...r.ingredients.map((i) => i.item),
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [recipeBook, bookFilter, bookCategoryFilter, bookSearchQuery, bookCategoryById]);
+    const filteredWithIndex = recipeBook
+      .map((item, index) => ({ item, index }))
+      .filter(({ item: r }) => {
+        if (bookFilter === 'copycat') {
+          if (!isCopycatRecipe(r)) return false;
+        } else if (bookFilter !== 'all' && r.bookStatus !== bookFilter) {
+          return false;
+        }
+        const cat = bookCategoryById.get(r.id) || classifyRecipeCategory(r);
+        if (bookCategoryFilter !== 'All' && cat !== bookCategoryFilter) {
+          return false;
+        }
+        if (q) {
+          const hay = [
+            r.title,
+            r.summary,
+            r.notes || '',
+            cat,
+            ...r.ingredients.map((i) => i.item),
+          ]
+            .join(' ')
+            .toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
 
-  const bookPageSize = bookViewMode === 'tiles' ? 12 : 10;
+    filteredWithIndex.sort((a, b) => {
+      if (bookSortOrder === 'oldest') {
+        return (
+          parseSavedTimestampMs(a.item.savedAt) - parseSavedTimestampMs(b.item.savedAt) ||
+          b.index - a.index
+        );
+      }
+      if (bookSortOrder === 'highest_rated') {
+        const ratingA = typeof a.item.rating === 'number' ? a.item.rating : 0;
+        const ratingB = typeof b.item.rating === 'number' ? b.item.rating : 0;
+        return (
+          ratingB - ratingA ||
+          parseSavedTimestampMs(b.item.savedAt) - parseSavedTimestampMs(a.item.savedAt) ||
+          a.index - b.index
+        );
+      }
+      if (bookSortOrder === 'title_asc') {
+        return (
+          a.item.title.trim().localeCompare(b.item.title.trim(), undefined, {
+            sensitivity: 'base',
+          }) || a.index - b.index
+        );
+      }
+      if (bookSortOrder === 'title_desc') {
+        return (
+          b.item.title.trim().localeCompare(a.item.title.trim(), undefined, {
+            sensitivity: 'base',
+          }) || a.index - b.index
+        );
+      }
+      if (bookSortOrder === 'time_asc') {
+        const totalA = a.item.prepTimeMinutes + a.item.cookTimeMinutes;
+        const totalB = b.item.prepTimeMinutes + b.item.cookTimeMinutes;
+        return (
+          totalA - totalB ||
+          a.item.title.trim().localeCompare(b.item.title.trim(), undefined, {
+            sensitivity: 'base',
+          }) ||
+          a.index - b.index
+        );
+      }
+      if (bookSortOrder === 'time_desc') {
+        const totalA = a.item.prepTimeMinutes + a.item.cookTimeMinutes;
+        const totalB = b.item.prepTimeMinutes + b.item.cookTimeMinutes;
+        return (
+          totalB - totalA ||
+          a.item.title.trim().localeCompare(b.item.title.trim(), undefined, {
+            sensitivity: 'base',
+          }) ||
+          a.index - b.index
+        );
+      }
+      return (
+        parseSavedTimestampMs(b.item.savedAt) - parseSavedTimestampMs(a.item.savedAt) ||
+        a.index - b.index
+      );
+    });
+
+    return filteredWithIndex.map((entry) => entry.item);
+  }, [
+    recipeBook,
+    bookFilter,
+    bookCategoryFilter,
+    bookSearchQuery,
+    bookCategoryById,
+    bookSortOrder,
+  ]);
+
+  const missingPhotoRecipeCount = useMemo(
+    () => recipeBook.filter((r) => !sanitizeRecipePhotoUrl(r.photoUrl)).length,
+    [recipeBook]
+  );
+
+  const groupedBookCategories = useMemo(() => {
+    const groups = new Map<RecipeCategory, SavedRecipe[]>();
+    for (const recipe of filteredBookRecipes) {
+      const cat = bookCategoryById.get(recipe.id) || classifyRecipeCategory(recipe);
+      const list = groups.get(cat);
+      if (list) list.push(recipe);
+      else groups.set(cat, [recipe]);
+    }
+    const ordered: Array<{ category: RecipeCategory; recipes: SavedRecipe[] }> = [];
+    for (const cat of RECIPE_CATEGORIES) {
+      const list = groups.get(cat);
+      if (list && list.length > 0) {
+        ordered.push({ category: cat, recipes: list });
+        groups.delete(cat);
+      }
+    }
+    for (const [cat, list] of groups.entries()) {
+      if (list.length > 0) ordered.push({ category: cat, recipes: list });
+    }
+    return ordered;
+  }, [filteredBookRecipes, bookCategoryById]);
+
+  const bookPageSize = bookViewMode === 'tiles' ? 16 : 14;
   const totalBookPages = Math.max(1, Math.ceil(filteredBookRecipes.length / bookPageSize));
   const safeBookPage = Math.min(bookPage, totalBookPages);
   const paginatedBookRecipes = useMemo(() => {
@@ -3038,9 +4501,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
       ? bookCategoryById.get(savedRecipe.id) || classifyRecipeCategory(savedRecipe)
       : null;
     const hasUkConversion = savedRecipe
-      ? Boolean(savedRecipe.hasNonUkOrigin) ||
-        savedRecipe.ingredients.some((i) => Boolean(i.isUkConverted)) ||
-        Boolean(savedRecipe.originalSteps && savedRecipe.originalSteps.length > 0)
+      ? hasMeaningfulRecipeConversion(savedRecipe)
       : false;
     const unitView = isFind
       ? defaultMeasurementUnit
@@ -3057,6 +4518,16 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
               ? 'Copycat'
               : 'AI Recipe'
       : 'Recipe Idea';
+
+    const recipeShopCount = getRecipeShopEntries(focusedRecipe).length;
+    const dietaryIngredientsList = filterIngredientsByVariation(
+      focusedRecipe.ingredients,
+      activeVariation
+    ).map((i) =>
+      [i.amount, resolveIngredientTextForVariation(i.item, activeVariation, i)]
+        .filter(Boolean)
+        .join(' ')
+    );
 
     return {
       variant: focusedRecipeTarget.source,
@@ -3075,6 +4546,8 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
       unitView,
       showOriginal,
       sourceLabel,
+      recipeShopCount,
+      dietaryIngredientsList,
     };
   }, [
     focusedRecipeTarget,
@@ -3089,102 +4562,149 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     bookCategoryById,
     defaultMeasurementUnit,
     unitViewByRecipeId,
+    getRecipeShopEntries,
   ]);
 
+  const recipeListPopupEntries = useMemo(
+    () => (recipeListModalTarget ? getRecipeShopEntries(recipeListModalTarget.recipe) : []),
+    [recipeListModalTarget, getRecipeShopEntries]
+  );
+
+  const handleTogglePopupShopItem = (entry: RecipeShopPopupItem) => {
+    if (entry.kind === 'family' && activeFamilyList && entry.rawFamily) {
+      const nextChecked = !entry.rawFamily.checked;
+      void onUpsertFamilyItem?.(activeFamilyList.listId, {
+        ...entry.rawFamily,
+        checked: nextChecked,
+        checkedByName: nextChecked ? activeFamilyList.displayName : '',
+        updatedAt: new Date().toISOString(),
+      });
+      return;
+    }
+    if (entry.kind === 'restock' && entry.rawRestock) {
+      onUpdateRestockItem?.(entry.rawRestock.id, { bought: !entry.rawRestock.bought });
+      return;
+    }
+    if (entry.kind === 'checklist') {
+      onChangeChecklist((prev) =>
+        prev.map((c) => (c.id === entry.id ? { ...c, checked: !c.checked } : c))
+      );
+    }
+  };
+
+  const handleRemovePopupShopItem = (entry: RecipeShopPopupItem) => {
+    if (!entry.canDelete) return;
+    if (entry.kind === 'family' && activeFamilyList && entry.rawFamily) {
+      void onDeleteFamilyItem?.(activeFamilyList.listId, entry.rawFamily.itemId);
+      return;
+    }
+    if (entry.kind === 'restock' && entry.rawRestock) {
+      onRemoveRestockItem?.(entry.rawRestock.id);
+      return;
+    }
+    if (entry.kind === 'checklist') {
+      onChangeChecklist((prev) => prev.filter((c) => c.id !== entry.id));
+    }
+  };
+
+  const handleClearCheckedPopupItems = () => {
+    const removableChecked = recipeListPopupEntries.filter((e) => e.checked && e.canDelete);
+    if (removableChecked.length === 0) return;
+
+    const checklistIdsToRemove = new Set<string>();
+    for (const entry of removableChecked) {
+      if (entry.kind === 'family' && activeFamilyList && entry.rawFamily) {
+        void onDeleteFamilyItem?.(activeFamilyList.listId, entry.rawFamily.itemId);
+      } else if (entry.kind === 'restock' && entry.rawRestock) {
+        onRemoveRestockItem?.(entry.rawRestock.id);
+      } else if (entry.kind === 'checklist') {
+        checklistIdsToRemove.add(entry.id);
+      }
+    }
+    if (checklistIdsToRemove.size > 0) {
+      onChangeChecklist((prev) => prev.filter((c) => !checklistIdsToRemove.has(c.id)));
+    }
+  };
+
+  useEffect(() => {
+    if (!focusedReaderMeta) {
+      setReaderAiDietaryResult(null);
+      return;
+    }
+    const cleanIngs = focusedReaderMeta.dietaryIngredientsList
+      .map((i) => i.trim())
+      .filter(Boolean);
+    const triggerNames = activeProfile.triggers.filter((t) => t.enabled).map((t) => t.name);
+    const cacheKey = buildAiDietaryCheckCacheKey(
+      focusedReaderMeta.recipe.title,
+      cleanIngs,
+      triggerNames
+    );
+    const cache = loadAiDietaryCheckCache();
+    setReaderAiDietaryResult(cache[cacheKey] || null);
+  }, [focusedReaderMeta, activeProfile]);
+
+  const bookActiveFiltersCount =
+    (bookFilter !== 'all' ? 1 : 0) +
+    (bookCategoryFilter !== 'All' ? 1 : 0) +
+    (recipeDietaryFlag !== 'none' ? 1 : 0) +
+    (defaultMeasurementUnit !== 'uk' ? 1 : 0);
+
   return (
-    <div className="space-y-3.5">
-      {/* Main Header & Sub-Tab Switcher */}
-      <section className="bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-3">
+    <div className="space-y-3">
+      {/* Main Header & Compact Controls */}
+      <section className="bg-white rounded-3xl p-3 sm:p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-2.5">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-lg font-extrabold text-[#1E2421] tracking-tight font-display">
-            Recipes
+          <h2 className="text-lg font-extrabold text-[#1E2421] tracking-tight font-display truncate tabular-nums">
+            {subTab === 'book' ? (
+              <>
+                Recipe Book
+                {recipeBook.length > 0 && (
+                  <span className="text-[#646E68] font-bold text-sm ml-1">
+                    ({recipeBook.length})
+                  </span>
+                )}
+              </>
+            ) : (
+              'Find Recipes'
+            )}
           </h2>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <div
-              role="group"
-              aria-label="Default recipe measurement units"
-              className="inline-flex rounded-xl bg-[#EFEAE1] p-0.5 shrink-0"
+          {subTab === 'book' ? (
+            <button
+              type="button"
+              onClick={() => {
+                setShowImportMenu(false);
+                setShowBookFilters(false);
+                setSubTab('find');
+              }}
+              className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#E7F2EC] hover:bg-[#D7E9DF] border border-[#146C43]/25 text-xs font-bold text-[#146C43] inline-flex items-center gap-1.5 shrink-0 transition-colors whitespace-nowrap"
             >
-              {(
-                [
-                  { id: 'uk', label: 'UK' },
-                  { id: 'original', label: 'US / Orig' },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  aria-pressed={defaultMeasurementUnit === opt.id}
-                  onClick={() => {
-                    onChangeDefaultMeasurementUnit(opt.id);
-                    setUnitViewByRecipeId({});
-                  }}
-                  className={`min-h-[34px] px-2.5 py-1 rounded-lg text-[10px] font-bold transition-colors whitespace-nowrap ${
-                    defaultMeasurementUnit === opt.id
-                      ? 'bg-white text-[#146C43] shadow-2xs'
-                      : 'text-[#646E68] hover:text-[#1E2421]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        <div className="pt-2.5 border-t border-[#F1ECE3]">
-          <DietaryFlagToggle
-            compact
-            label="Dietary"
-            value={recipeDietaryFlag}
-            onChange={onChangeRecipeDietaryFlag}
-          />
-        </div>
-
-        {/* 2-Tab Segmented Switcher */}
-        <div
-          role="tablist"
-          aria-label="Recipe sections"
-          className="grid grid-cols-2 gap-1 p-1 bg-[#EFEAE1] rounded-xl"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'find'}
-            onClick={() => setSubTab('find')}
-            className={`min-h-[42px] px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-              subTab === 'find'
-                ? 'bg-white text-[#1E2421] shadow-xs'
-                : 'text-[#646E68] hover:text-[#1E2421]'
-            }`}
-          >
-            <ChefHat className="w-3.5 h-3.5 text-[#146C43] shrink-0" />
-            <span>Find Recipes</span>
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'book'}
-            onClick={() => setSubTab('book')}
-            className={`min-h-[42px] px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap tabular-nums ${
-              subTab === 'book'
-                ? 'bg-white text-[#1E2421] shadow-xs'
-                : 'text-[#646E68] hover:text-[#1E2421]'
-            }`}
-          >
-            <BookOpen className="w-3.5 h-3.5 text-[#146C43] shrink-0" />
-            <span>
-              Recipe Book{recipeBook.length > 0 ? ` (${recipeBook.length})` : ''}
-            </span>
-          </button>
+              <ChefHat className="w-3.5 h-3.5 shrink-0" />
+              <span>Find Recipes</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setShowImportMenu(false);
+                setShowBookFilters(false);
+                setSubTab('book');
+              }}
+              className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#DDD6C9] text-xs font-bold text-[#1E2421] inline-flex items-center gap-1.5 shrink-0 transition-colors whitespace-nowrap tabular-nums"
+            >
+              <ArrowLeft className="w-3.5 h-3.5 shrink-0 text-[#146C43]" />
+              <span>
+                Recipe Book{recipeBook.length > 0 ? ` (${recipeBook.length})` : ''}
+              </span>
+            </button>
+          )}
         </div>
 
         {/* FIND RECIPES INPUTS */}
         {subTab === 'find' && (
-          <div className="space-y-3 pt-1">
+          <div className="space-y-2.5 pt-0.5">
             {/* Compact Allergy Guard Line */}
-            <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[#F1ECE3]">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#F1ECE3]">
               <p className="text-xs text-[#646E68] truncate">
                 <span className="font-bold text-[#1E2421]">{activeProfile.name}</span>
                 {' · '}
@@ -3202,15 +4722,9 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
               </button>
             </div>
 
-            {/* Dish-First Search Bar */}
-            <div className="space-y-1.5">
-              <label
-                htmlFor="recipe-dish-query-input"
-                className="block text-xs font-extrabold text-[#1E2421]"
-              >
-                What do you want to cook?
-              </label>
-              <div className="relative">
+            {/* Full-Width Dish Search Bar + Always-Expanded Search Options */}
+            <div className="space-y-2.5">
+              <div className="relative w-full">
                 <Search className="w-3.5 h-3.5 text-[#8C948F] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   id="recipe-dish-query-input"
@@ -3223,8 +4737,11 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                       void handleFindRecipes();
                     }
                   }}
-                  placeholder="e.g. Yorkshire puddings, curry, brownies..."
-                  className="w-full min-h-[44px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] focus:bg-white rounded-xl pl-8 pr-8 py-2 text-xs sm:text-sm text-[#1E2421] placeholder:text-[#98A09B] outline-none"
+                  aria-label="What do you want to cook?"
+                  placeholder="What do you want to cook? (e.g. curry, brownies...)"
+                  className={`w-full min-h-[42px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] focus:bg-white rounded-xl pl-8 ${
+                    dishQuery ? 'pr-8' : 'pr-3'
+                  } py-2 text-xs sm:text-sm text-[#1E2421] placeholder:text-[#98A09B] outline-none`}
                 />
                 {dishQuery && (
                   <button
@@ -3237,200 +4754,159 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                   </button>
                 )}
               </div>
-            </div>
 
-            <div className="sm:grid sm:grid-cols-12 sm:gap-4 sm:items-end space-y-3 sm:space-y-0">
-              <div className="sm:col-span-6 space-y-2.5">
-                {/* Typed Ingredients Input */}
-                <form onSubmit={handleAddTypedIngredients} className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <label
-                      htmlFor="recipe-ingredient-input"
-                      className="text-xs font-bold text-[#1E2421]"
-                    >
-                      {dishQuery.trim().length >= 2
-                        ? 'Include ingredients (optional)'
-                        : 'Ingredients to use'}
-                    </label>
-                    {inventoryItems.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setInventoryDrawerOpen(true)}
-                        className="text-[11px] font-bold text-[#146C43] hover:underline whitespace-nowrap tabular-nums"
-                      >
-                        From Saved ({inventoryItems.length})
-                      </button>
+              <div className="pt-2 border-t border-[#F1ECE3] sm:grid sm:grid-cols-12 sm:gap-4 sm:items-start space-y-2.5 sm:space-y-0">
+                  <div className="sm:col-span-12 pb-2 border-b border-[#F1ECE3]">
+                    <DietaryFlagToggle
+                      compact
+                      label="Dietary"
+                      value={recipeDietaryFlag}
+                      onChange={onChangeRecipeDietaryFlag}
+                    />
+                  </div>
+                  <div className="sm:col-span-6 space-y-2">
+                    <form onSubmit={handleAddTypedIngredients} className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="recipe-ingredient-input"
+                          className="text-xs font-bold text-[#1E2421]"
+                        >
+                          {dishQuery.trim().length >= 2
+                            ? 'Include ingredients (optional)'
+                            : 'Ingredients to use'}
+                        </label>
+                        {inventoryItems.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setInventoryDrawerOpen(true)}
+                            className="text-[11px] font-bold text-[#146C43] hover:underline whitespace-nowrap tabular-nums"
+                          >
+                            From Saved ({inventoryItems.length})
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex gap-2">
+                        <input
+                          id="recipe-ingredient-input"
+                          type="text"
+                          value={typedInput}
+                          onChange={(e) => setTypedInput(e.target.value)}
+                          placeholder="e.g. chicken breast, garlic, spinach..."
+                          className="flex-1 min-h-[40px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] focus:bg-white rounded-xl px-3 py-1.5 text-xs text-[#1E2421] outline-none"
+                        />
+                        <button
+                          type="submit"
+                          className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#1E2421] hover:bg-[#2F3733] text-white text-xs font-bold inline-flex items-center gap-1 shrink-0"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          Add
+                        </button>
+                      </div>
+                    </form>
+
+                    {selectedIngredients.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px] text-[#646E68]">
+                          <span className="font-semibold">
+                            Selected ({selectedIngredients.length})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedIngredients([])}
+                            className="font-bold text-[#9E3E14] hover:underline"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {selectedIngredients.map((ing) => (
+                            <button
+                              key={ing}
+                              type="button"
+                              onClick={() => toggleBasketIngredient(ing)}
+                              className="min-h-[32px] px-2.5 py-1 rounded-xl bg-[#146C43] text-white text-xs font-bold inline-flex items-center gap-1.5 hover:bg-[#198251] transition-colors"
+                            >
+                              <span>{ing}</span>
+                              <X className="w-3.5 h-3.5 opacity-90" />
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                     )}
                   </div>
-                  <div className="flex gap-2">
-                    <input
-                      id="recipe-ingredient-input"
-                      type="text"
-                      value={typedInput}
-                      onChange={(e) => setTypedInput(e.target.value)}
-                      placeholder="e.g. chicken breast, garlic, spinach..."
-                      className="flex-1 min-h-[44px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] focus:bg-white rounded-xl px-3 py-2 text-xs text-[#1E2421] outline-none"
-                    />
-                    <button
-                      type="submit"
-                      className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#1E2421] hover:bg-[#2F3733] text-white text-xs font-bold inline-flex items-center gap-1 shrink-0"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      Add
-                    </button>
-                  </div>
-                </form>
 
-                {/* Selected Ingredient Basket */}
-                {selectedIngredients.length > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between text-[11px] text-[#646E68]">
-                      <span className="font-semibold">
-                        Selected ({selectedIngredients.length})
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedIngredients([])}
-                        className="font-bold text-[#9E3E14] hover:underline"
-                      >
-                        Clear
-                      </button>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {selectedIngredients.map((ing) => (
+                  <div className="sm:col-span-6 space-y-1.5">
+                    <span className="block text-xs font-bold text-[#1E2421]">Meal focus</span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {MEAL_FOCUS_OPTIONS.map((opt) => (
                         <button
-                          key={ing}
+                          key={opt.id}
                           type="button"
-                          onClick={() => toggleBasketIngredient(ing)}
-                          className="min-h-[34px] px-2.5 py-1 rounded-xl bg-[#146C43] text-white text-xs font-bold inline-flex items-center gap-1.5 hover:bg-[#198251] transition-colors"
+                          onClick={() => setMealFocus(opt.id)}
+                          className={`min-h-[34px] px-2.5 py-1 rounded-xl text-xs font-bold border transition-colors whitespace-nowrap ${
+                            mealFocus === opt.id
+                              ? 'bg-[#1E2421] border-[#1E2421] text-white'
+                              : 'bg-[#FAF7F2] border-[#E4DDD0] text-[#646E68] hover:text-[#1E2421]'
+                          }`}
                         >
-                          <span>{ing}</span>
-                          <X className="w-3.5 h-3.5 opacity-90" />
+                          {opt.label}
                         </button>
                       ))}
                     </div>
                   </div>
-                )}
-              </div>
-
-              <div className="sm:col-span-6 space-y-2.5">
-                {/* Meal Focus Filter Buttons */}
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {MEAL_FOCUS_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => setMealFocus(opt.id)}
-                      className={`min-h-[34px] px-2.5 py-1 rounded-xl text-xs font-bold border transition-colors whitespace-nowrap ${
-                        mealFocus === opt.id
-                          ? 'bg-[#1E2421] border-[#1E2421] text-white'
-                          : 'bg-[#FAF7F2] border-[#E4DDD0] text-[#646E68] hover:text-[#1E2421]'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
                 </div>
 
-                {/* Primary CTA */}
-                <button
-                  type="button"
-                  disabled={
-                    (dishQuery.trim().length < 2 && selectedIngredients.length === 0) ||
-                    isGenerating
-                  }
-                  onClick={handleFindRecipes}
-                  className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-[#146C43] hover:bg-[#198251] disabled:opacity-50 text-white text-sm font-extrabold inline-flex items-center justify-center gap-2 transition-colors"
-                >
-                  {isGenerating ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Finding recipes...</span>
-                    </>
-                  ) : (
-                    <>
-                      <ChefHat className="w-4 h-4" />
-                      <span>
-                        {dishQuery.trim().length >= 2
-                          ? `Find ${dishQuery.trim()} Recipes`
-                          : 'Find Safe Recipes'}
-                      </span>
-                    </>
-                  )}
-                </button>
-
-                {error && (
-                  <div
-                    role="alert"
-                    className="rounded-xl bg-[#C85A28]/12 border border-[#C85A28]/30 px-3 py-2 text-xs text-[#9E3E14] font-semibold flex items-center justify-between gap-2"
-                  >
-                    <span>{error}</span>
-                    <button
-                      type="button"
-                      onClick={handleFindRecipes}
-                      className="underline font-extrabold shrink-0"
-                    >
-                      Retry
-                    </button>
-                  </div>
+              {/* Primary CTA */}
+              <button
+                type="button"
+                disabled={
+                  (dishQuery.trim().length < 2 && selectedIngredients.length === 0) ||
+                  isGenerating
+                }
+                onClick={handleFindRecipes}
+                className="w-full min-h-[42px] py-2 px-4 rounded-xl bg-[#146C43] hover:bg-[#198251] disabled:opacity-50 text-white text-sm font-extrabold inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                {isGenerating ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Finding recipes...</span>
+                  </>
+                ) : (
+                  <>
+                    <ChefHat className="w-4 h-4" />
+                    <span>
+                      {dishQuery.trim().length >= 2
+                        ? `Find ${dishQuery.trim()} Recipes`
+                        : 'Find Safe Recipes'}
+                    </span>
+                  </>
                 )}
-              </div>
+              </button>
+
+              {error && (
+                <div
+                  role="alert"
+                  className="rounded-xl bg-[#C85A28]/12 border border-[#C85A28]/30 px-3 py-2 text-xs text-[#9E3E14] font-semibold flex items-center justify-between gap-2"
+                >
+                  <span>{error}</span>
+                  <button
+                    type="button"
+                    onClick={handleFindRecipes}
+                    className="underline font-extrabold shrink-0"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         )}
 
         {/* RECIPE BOOK HEADER CONTROLS */}
         {subTab === 'book' && (
-          <div className="space-y-3">
-            {/* Import URL / Photo OCR / Write Own Actions */}
-            <div className="grid grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setBookImportError(null);
-                  setBookActionPanel('url');
-                }}
-                className="min-h-[42px] px-2.5 py-2 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#DDD6C9] text-[#1E2421]"
-              >
-                <Link2 className="w-3.5 h-3.5 shrink-0 text-[#146C43]" />
-                <span>Import URL</span>
-              </button>
+          <div className="space-y-2">
 
-              <button
-                type="button"
-                onClick={() => {
-                  setBookImportError(null);
-                  setBookActionPanel('ocr');
-                }}
-                className="min-h-[42px] px-2.5 py-2 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#DDD6C9] text-[#1E2421]"
-              >
-                <Camera className="w-3.5 h-3.5 shrink-0 text-[#146C43]" />
-                <span>Photo / PDF</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => openCustomComposer()}
-                className="min-h-[42px] px-2.5 py-2 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#DDD6C9] text-[#1E2421]"
-              >
-                <Plus className="w-3.5 h-3.5 shrink-0 text-[#146C43]" />
-                <span>Add Custom</span>
-              </button>
-            </div>
-
-            {/* Hidden input for appending additional photos/PDFs to existing saved recipes */}
-            <input
-              ref={appendFileInputRef}
-              type="file"
-              multiple
-              accept="image/*,.pdf,application/pdf,.txt,.md,.html,.htm,.rtf,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-              onChange={handleAppendFilesToRecipe}
-              className="sr-only"
-              aria-hidden="true"
-            />
-
-
-            {bookImportError && (
+            {bookImportError && bookActionPanel === 'none' && (
               <div
                 role="alert"
                 className="rounded-2xl bg-[#C85A28]/12 border border-[#C85A28]/30 px-3.5 py-2.5 text-xs text-[#9E3E14] font-semibold"
@@ -3452,52 +4928,139 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
               </div>
             )}
 
-            {/* Recipe Book Filter Switcher: All | Favourites | Try Later | Copycats */}
-            <div
-              role="tablist"
-              aria-label="Filter Recipe Book"
-              className="grid grid-cols-4 gap-1 p-1 bg-[#EFEAE1] rounded-xl"
-            >
-              {(
-                [
-                  { id: 'all', label: `All (${recipeBook.length})` },
-                  { id: 'favourite', label: `Favs (${favouriteCount})` },
-                  { id: 'try_later', label: `Later (${tryLaterCount})` },
-                  { id: 'copycat', label: `Copycats (${copycatCount})` },
-                ] as const
-              ).map((tab) => (
+            {recipeBook.length === 0 ? (
+              /* Empty book: show Import / Add buttons directly */
+              <div className="grid grid-cols-3 gap-1.5">
                 <button
-                  key={tab.id}
                   type="button"
-                  role="tab"
-                  aria-selected={bookFilter === tab.id}
-                  onClick={() => setBookFilter(tab.id)}
-                  className={`min-h-[38px] px-1.5 py-1 rounded-lg text-[10px] sm:text-[11px] font-bold transition-colors whitespace-nowrap tabular-nums text-center ${
-                    bookFilter === tab.id
-                      ? 'bg-white text-[#1E2421] shadow-2xs'
-                      : 'text-[#646E68] hover:text-[#1E2421]'
-                  }`}
+                  onClick={() => {
+                    setBookImportError(null);
+                    setBookActionPanel('url');
+                  }}
+                  className="min-h-[38px] px-2 py-1 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#DDD6C9] text-[#1E2421]"
                 >
-                  {tab.label}
+                  <Link2 className="w-3.5 h-3.5 shrink-0 text-[#146C43]" />
+                  <span>Import URL</span>
                 </button>
-              ))}
-            </div>
 
-            {recipeBook.length > 0 && (
-              <div className="space-y-2.5">
-                {/* Search & View Mode Row */}
-                <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBookImportError(null);
+                    setBookActionPanel('ocr');
+                  }}
+                  className="min-h-[38px] px-2 py-1 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#DDD6C9] text-[#1E2421]"
+                >
+                  <Camera className="w-3.5 h-3.5 shrink-0 text-[#146C43]" />
+                  <span>Photo / File</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => openCustomComposer()}
+                  className="min-h-[38px] px-2 py-1 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#DDD6C9] text-[#1E2421]"
+                >
+                  <Plus className="w-3.5 h-3.5 shrink-0 text-[#146C43]" />
+                  <span>Add Custom</span>
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {/* Single-row Search + Add/Import + Filters + Sort + List/Tiles */}
+                <div className="flex items-center gap-1 sm:gap-1.5">
                   <div className="relative flex-1 min-w-0">
-                    <Search className="w-3.5 h-3.5 text-[#8C948F] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <Search className="w-3.5 h-3.5 text-[#8C948F] absolute left-2.5 sm:left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
-                      type="search"
+                      type="text"
+                      inputMode="search"
                       value={bookSearchQuery}
                       onChange={(e) => setBookSearchQuery(e.target.value)}
-                      placeholder="Search recipes or ingredients..."
+                      placeholder="Search recipes..."
                       aria-label="Search Recipe Book"
-                      className="w-full min-h-[40px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] focus:bg-white rounded-xl pl-8 pr-3 text-xs text-[#1E2421] placeholder:text-[#98A09B] outline-none"
+                      className={`w-full min-h-[38px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] focus:bg-white rounded-xl pl-8 ${
+                        bookSearchQuery ? 'pr-7' : 'pr-2'
+                      } text-xs text-[#1E2421] placeholder:text-[#98A09B] outline-none`}
                     />
+                    {bookSearchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setBookSearchQuery('')}
+                        aria-label="Clear recipe search"
+                        className="absolute right-1 top-1/2 -translate-y-1/2 w-6 h-6 rounded-lg text-[#646E68] hover:text-[#1E2421] hover:bg-[#EFEAE1] flex items-center justify-center"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowImportMenu((prev) => {
+                        const next = !prev;
+                        if (next) setShowBookFilters(false);
+                        return next;
+                      });
+                    }}
+                    aria-expanded={showImportMenu}
+                    aria-label="Add or import recipe"
+                    title="Add or import recipe"
+                    className={`min-h-[38px] min-w-[38px] px-2 sm:px-2.5 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1 shrink-0 transition-colors whitespace-nowrap ${
+                      showImportMenu
+                        ? 'bg-[#146C43] border-[#146C43] text-white'
+                        : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#DDD6C9] text-[#146C43]'
+                    }`}
+                  >
+                    {showImportMenu ? (
+                      <X className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <Plus className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span className="hidden sm:inline">Add</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowBookFilters((prev) => {
+                        const next = !prev;
+                        if (next) setShowImportMenu(false);
+                        return next;
+                      });
+                    }}
+                    aria-expanded={showBookFilters}
+                    aria-label={
+                      bookActiveFiltersCount > 0
+                        ? `Filters, dietary and units (${bookActiveFiltersCount} active)`
+                        : 'Filters, dietary and units'
+                    }
+                    title="Filters, dietary & units"
+                    className={`min-h-[38px] min-w-[38px] px-2 sm:px-2.5 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1 shrink-0 transition-colors whitespace-nowrap tabular-nums ${
+                      showBookFilters || bookActiveFiltersCount > 0
+                        ? 'bg-[#E7F2EC] border-[#146C43]/30 text-[#146C43]'
+                        : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#DDD6C9] text-[#1E2421]'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                    <span className="hidden sm:inline">Filters</span>
+                    {bookActiveFiltersCount > 0 && (
+                      <span className="text-[10px] font-extrabold leading-none">
+                        <span className="sm:hidden">{bookActiveFiltersCount}</span>
+                        <span className="hidden sm:inline">({bookActiveFiltersCount})</span>
+                      </span>
+                    )}
+                  </button>
+
+                  <CompactSortButton
+                    value={bookSortOrder}
+                    defaultValue="newest"
+                    options={BOOK_SORT_OPTIONS}
+                    onChange={setBookSortOrder}
+                    ariaLabel="Sort Recipe Book"
+                    minHeightClass="min-h-[38px]"
+                    compactOnMobile
+                  />
+
                   <div
                     role="group"
                     aria-label="Recipe Book layout view"
@@ -3508,70 +5071,277 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                       onClick={() => setBookViewMode('list')}
                       aria-pressed={bookViewMode === 'list'}
                       aria-label="List view"
-                      className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-colors ${
+                      title="List view"
+                      className={`min-h-[34px] px-1.5 sm:px-2 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-colors ${
                         bookViewMode === 'list'
                           ? 'bg-white text-[#1E2421] shadow-2xs'
                           : 'text-[#646E68] hover:text-[#1E2421]'
                       }`}
                     >
                       <List className="w-3.5 h-3.5" />
-                      <span>List</span>
+                      <span className="hidden sm:inline">List</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setBookViewMode('tiles')}
                       aria-pressed={bookViewMode === 'tiles'}
                       aria-label="Tiles view"
-                      className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-colors ${
+                      title="Tiles view"
+                      className={`min-h-[34px] px-1.5 sm:px-2 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-colors ${
                         bookViewMode === 'tiles'
                           ? 'bg-white text-[#1E2421] shadow-2xs'
                           : 'text-[#646E68] hover:text-[#1E2421]'
                       }`}
                     >
                       <LayoutGrid className="w-3.5 h-3.5" />
-                      <span>Tiles</span>
+                      <span className="hidden sm:inline">Tiles</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBookViewMode('categories')}
+                      aria-pressed={bookViewMode === 'categories'}
+                      aria-label="Categories view"
+                      title="Categories view"
+                      className={`min-h-[34px] px-1.5 sm:px-2 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-colors ${
+                        bookViewMode === 'categories'
+                          ? 'bg-white text-[#1E2421] shadow-2xs'
+                          : 'text-[#646E68] hover:text-[#1E2421]'
+                      }`}
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Categories</span>
                     </button>
                   </div>
                 </div>
 
-                {/* Dish Category Filter Strip */}
-                {availableBookCategories.length > 0 && (
-                  <div
-                    role="group"
-                    aria-label="Filter by dish category"
-                    className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar"
-                  >
+                {/* Expandable Add / Import options drawer */}
+                {showImportMenu && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-2 border-t border-[#F1ECE3]">
                     <button
                       type="button"
-                      onClick={() => setBookCategoryFilter('All')}
-                      aria-pressed={bookCategoryFilter === 'All'}
-                      className={`shrink-0 min-h-[34px] px-2.5 py-1 rounded-xl text-[11px] font-bold transition-colors whitespace-nowrap ${
-                        bookCategoryFilter === 'All'
-                          ? 'bg-[#146C43] text-white'
-                          : 'bg-[#FAF7F2] border border-[#E4DDD0] text-[#4B544F] hover:bg-[#EFEAE1]'
-                      }`}
+                      onClick={() => {
+                        setShowImportMenu(false);
+                        setBookImportError(null);
+                        setBookActionPanel('url');
+                      }}
+                      className="min-h-[38px] px-2 py-1 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#DDD6C9] text-[#1E2421]"
                     >
-                      All Dishes
+                      <Link2 className="w-3.5 h-3.5 shrink-0 text-[#146C43]" />
+                      <span>Import URL</span>
                     </button>
-                    {availableBookCategories.map((cat) => {
-                      const active = bookCategoryFilter === cat;
-                      const count = bookCategoryCounts.get(cat) || 0;
-                      return (
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowImportMenu(false);
+                        setBookImportError(null);
+                        setBookActionPanel('ocr');
+                      }}
+                      className="min-h-[38px] px-2 py-1 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#DDD6C9] text-[#1E2421]"
+                    >
+                      <Camera className="w-3.5 h-3.5 shrink-0 text-[#146C43]" />
+                      <span>Photo / File</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowImportMenu(false);
+                        openCustomComposer();
+                      }}
+                      className="min-h-[38px] px-2 py-1 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#DDD6C9] text-[#1E2421]"
+                    >
+                      <Plus className="w-3.5 h-3.5 shrink-0 text-[#146C43]" />
+                      <span>Add Custom</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowImportMenu(false);
+                        setMassPhotoInitialRecipeId(null);
+                        setIsMassPhotoOpen(true);
+                      }}
+                      className="min-h-[38px] px-2 py-1 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#DDD6C9] text-[#1E2421] tabular-nums"
+                    >
+                      <Images className="w-3.5 h-3.5 shrink-0 text-[#146C43]" />
+                      <span>
+                        Mass Photos
+                        {missingPhotoRecipeCount > 0 ? ` (${missingPhotoRecipeCount})` : ''}
+                      </span>
+                    </button>
+                  </div>
+                )}
+
+                {!showBookFilters && (bookActiveFiltersCount > 0 || bookSortOrder !== 'newest') && (
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-[#646E68] px-0.5">
+                    <span className="truncate">
+                      Showing:{' '}
+                      <strong className="text-[#146C43]">
+                        {[
+                          bookFilter !== 'all'
+                            ? bookFilter === 'favourite'
+                              ? 'Favourites'
+                              : bookFilter === 'try_later'
+                                ? 'Try Later'
+                                : 'Copycats'
+                            : '',
+                          bookCategoryFilter !== 'All' ? bookCategoryFilter : '',
+                          recipeDietaryFlag === 'vegetarian'
+                            ? 'Vegetarian'
+                            : recipeDietaryFlag === 'vegan'
+                              ? 'Vegan'
+                              : '',
+                          defaultMeasurementUnit !== 'uk' ? 'Original units' : '',
+                          bookSortOrder !== 'newest'
+                            ? `Sorted: ${
+                                BOOK_SORT_OPTIONS.find((opt) => opt.value === bookSortOrder)
+                                  ?.label || ''
+                              }`
+                            : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBookFilter('all');
+                        setBookCategoryFilter('All');
+                        setBookSortOrder('newest');
+                        onChangeRecipeDietaryFlag('none');
+                        onChangeDefaultMeasurementUnit('uk');
+                        setUnitViewByRecipeId({});
+                      }}
+                      className="font-bold text-[#9E3E14] hover:underline shrink-0"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                )}
+
+                {showBookFilters && (
+                  <div className="space-y-2.5 pt-2 border-t border-[#F1ECE3]">
+                    {/* Recipe Book Filter Switcher: All | Favourites | Try Later | Copycats */}
+                    <div
+                      role="tablist"
+                      aria-label="Filter Recipe Book"
+                      className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 bg-[#EFEAE1] rounded-xl"
+                    >
+                      {(
+                        [
+                          { id: 'all', label: `All (${recipeBook.length})` },
+                          { id: 'favourite', label: `Favourites (${favouriteCount})` },
+                          { id: 'try_later', label: `Try Later (${tryLaterCount})` },
+                          { id: 'copycat', label: `Copycats (${copycatCount})` },
+                        ] as const
+                      ).map((tab) => (
                         <button
-                          key={cat}
+                          key={tab.id}
                           type="button"
-                          onClick={() => setBookCategoryFilter(active ? 'All' : cat)}
-                          aria-pressed={active}
-                          className={`shrink-0 min-h-[34px] px-2.5 py-1 rounded-xl text-[11px] font-bold transition-colors whitespace-nowrap tabular-nums ${
-                            active
+                          role="tab"
+                          aria-selected={bookFilter === tab.id}
+                          onClick={() => setBookFilter(tab.id)}
+                          className={`min-h-[38px] sm:min-h-[34px] px-2 py-1 rounded-lg text-xs sm:text-[11px] font-bold transition-colors whitespace-nowrap tabular-nums text-center ${
+                            bookFilter === tab.id
+                              ? 'bg-white text-[#1E2421] shadow-2xs'
+                              : 'text-[#646E68] hover:text-[#1E2421]'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Dish Category Filter Strip */}
+                    {availableBookCategories.length > 0 && (
+                      <div
+                        role="group"
+                        aria-label="Filter by dish category"
+                        className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setBookCategoryFilter('All')}
+                          aria-pressed={bookCategoryFilter === 'All'}
+                          className={`shrink-0 min-h-[32px] px-2.5 py-1 rounded-xl text-[11px] font-bold transition-colors whitespace-nowrap ${
+                            bookCategoryFilter === 'All'
                               ? 'bg-[#146C43] text-white'
                               : 'bg-[#FAF7F2] border border-[#E4DDD0] text-[#4B544F] hover:bg-[#EFEAE1]'
                           }`}
                         >
-                          {cat} ({count})
+                          All Dishes
                         </button>
-                      );
-                    })}
+                        {availableBookCategories.map((cat) => {
+                          const active = bookCategoryFilter === cat;
+                          const count = bookCategoryCounts.get(cat) || 0;
+                          return (
+                            <button
+                              key={cat}
+                              type="button"
+                              onClick={() => setBookCategoryFilter(active ? 'All' : cat)}
+                              aria-pressed={active}
+                              className={`shrink-0 min-h-[32px] px-2.5 py-1 rounded-xl text-[11px] font-bold transition-colors whitespace-nowrap tabular-nums ${
+                                active
+                                  ? 'bg-[#146C43] text-white'
+                                  : 'bg-[#FAF7F2] border border-[#E4DDD0] text-[#4B544F] hover:bg-[#EFEAE1]'
+                              }`}
+                            >
+                              {cat} ({count})
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Dietary & Measurement Preferences */}
+                    <div className="pt-2 border-t border-[#F1ECE3] space-y-2">
+                      <DietaryFlagToggle
+                        compact
+                        label="Dietary"
+                        value={recipeDietaryFlag}
+                        onChange={onChangeRecipeDietaryFlag}
+                      />
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-[11px] text-[#646E68] truncate">
+                          Shop target:{' '}
+                          <strong className="text-[#146C43]">{activeShopListLabel}</strong>
+                        </p>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-[11px] font-bold text-[#4B544F]">Units</span>
+                          <div
+                            role="group"
+                            aria-label="Default recipe measurement units"
+                            className="inline-flex rounded-xl bg-[#EFEAE1] p-0.5 shrink-0"
+                          >
+                            {(
+                              [
+                                { id: 'uk', label: 'UK' },
+                                { id: 'original', label: 'Original' },
+                              ] as const
+                            ).map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                aria-pressed={defaultMeasurementUnit === opt.id}
+                                onClick={() => {
+                                  onChangeDefaultMeasurementUnit(opt.id);
+                                  setUnitViewByRecipeId({});
+                                }}
+                                className={`min-h-[30px] px-2.5 py-0.5 rounded-lg text-[10px] font-bold transition-colors whitespace-nowrap ${
+                                  defaultMeasurementUnit === opt.id
+                                    ? 'bg-white text-[#146C43] shadow-2xs'
+                                    : 'text-[#646E68] hover:text-[#1E2421]'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>
@@ -3607,9 +5377,41 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
             </div>
           )}
 
-          {!isGenerating && recipes.length > 0 && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 items-stretch">
-              {recipes.map((recipe) => {
+          {!isGenerating && sortedFindRecipes.length > 0 && (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 px-1">
+                <div className="flex items-center gap-2 min-w-0 text-xs text-[#646E68] tabular-nums">
+                  <span className="font-bold text-[#1E2421] whitespace-nowrap">
+                    {sortedFindRecipes.length}{' '}
+                    {sortedFindRecipes.length === 1 ? 'recipe' : 'recipes'}
+                  </span>
+                  {findSortOrder !== 'default' && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="truncate font-semibold text-[#146C43]">
+                        {FIND_SORT_OPTIONS.find((opt) => opt.value === findSortOrder)?.shortLabel}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setFindSortOrder('default')}
+                        className="font-bold text-[#9E3E14] hover:underline shrink-0"
+                      >
+                        Reset
+                      </button>
+                    </>
+                  )}
+                </div>
+                <CompactSortButton
+                  value={findSortOrder}
+                  defaultValue="default"
+                  options={FIND_SORT_OPTIONS}
+                  onChange={setFindSortOrder}
+                  ariaLabel="Sort recipe results"
+                  minHeightClass="min-h-[36px]"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 items-stretch">
+              {sortedFindRecipes.map((recipe) => {
                 const totalTime = recipe.prepTimeMinutes + recipe.cookTimeMinutes;
                 const safety = recipeSafetyMap.get(recipe.id);
                 const targetServings = getTargetServings(recipe);
@@ -3630,7 +5432,11 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                         <div className="min-w-0 flex-1 space-y-1">
                           {savedEntry && (
                             <div className="text-[11px] font-bold text-[#146C43]">
-                              {savedEntry.bookStatus === 'favourite' ? 'In Favourites' : 'Saved for Later'}
+                              {savedEntry.bookStatus === 'favourite'
+                                ? 'In Favourites'
+                                : savedEntry.bookStatus === 'try_later'
+                                  ? 'Try Later'
+                                  : 'In Recipe Book'}
                             </div>
                           )}
                           <h3 className="text-base font-extrabold text-[#1E2421] leading-snug">
@@ -3696,6 +5502,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                   </article>
                 );
               })}
+              </div>
             </div>
           )}
         </>
@@ -3735,6 +5542,220 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                 </button>
               )}
             </div>
+          ) : bookViewMode === 'categories' ? (
+            <div ref={bookListTopRef} className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 px-1 text-[11px] font-semibold text-[#646E68] tabular-nums">
+                <span>
+                  {groupedBookCategories.length}{' '}
+                  {groupedBookCategories.length === 1 ? 'category' : 'categories'} ·{' '}
+                  {filteredBookRecipes.length}{' '}
+                  {filteredBookRecipes.length === 1 ? 'recipe' : 'recipes'}
+                </span>
+                {groupedBookCategories.length > 1 && (() => {
+                  const allCollapsed = groupedBookCategories.every(
+                    (g) => Boolean(collapsedCategories[g.category])
+                  );
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (allCollapsed) {
+                          setCollapsedCategories({});
+                        } else {
+                          const next: Record<string, boolean> = {};
+                          for (const g of groupedBookCategories) {
+                            next[g.category] = true;
+                          }
+                          setCollapsedCategories(next);
+                        }
+                      }}
+                      className="font-bold text-[#146C43] hover:underline"
+                    >
+                      {allCollapsed ? 'Expand all' : 'Collapse all'}
+                    </button>
+                  );
+                })()}
+              </div>
+
+              {groupedBookCategories.map(({ category, recipes: catRecipes }) => {
+                const isCollapsed = Boolean(collapsedCategories[category]);
+                return (
+                  <section
+                    key={category}
+                    className="bg-white rounded-2xl border border-[#EAE4D9] overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      aria-expanded={!isCollapsed}
+                      onClick={() =>
+                        setCollapsedCategories((prev) => ({
+                          ...prev,
+                          [category]: !prev[category],
+                        }))
+                      }
+                      className="w-full min-h-[44px] px-3.5 py-2.5 bg-[#FAF7F2]/80 hover:bg-[#EFEAE1]/70 flex items-center justify-between gap-2 text-left transition-colors"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <FolderOpen className="w-4 h-4 text-[#146C43] shrink-0" />
+                        <h3 className="text-xs sm:text-sm font-extrabold font-display text-[#1E2421] truncate">
+                          {category}
+                        </h3>
+                        <span className="text-[11px] font-bold text-[#646E68] tabular-nums shrink-0">
+                          ({catRecipes.length})
+                        </span>
+                      </div>
+                      <ChevronDown
+                        className={`w-4 h-4 text-[#646E68] shrink-0 transition-transform duration-150 ${
+                          isCollapsed ? '-rotate-90' : ''
+                        }`}
+                      />
+                    </button>
+
+                    {!isCollapsed && (
+                      <div className="divide-y divide-[#F1ECE3] border-t border-[#F1ECE3]">
+                        {catRecipes.map((recipe) => {
+                          const totalTime = recipe.prepTimeMinutes + recipe.cookTimeMinutes;
+                          const safety = recipeSafetyMap.get(recipe.id);
+                          const targetServings = getTargetServings(recipe);
+                          const cardPhotoUrl = getDisplayPhotoUrl(recipe.id, recipe.photoUrl);
+                          const isSafe =
+                            !safety ||
+                            (safety.mainVerdictSafe && safety.swapMatchedNames.length === 0);
+                          const alertDetails =
+                            safety && !isSafe
+                              ? [
+                                  ...new Set([
+                                    ...safety.mainMatchedNames,
+                                    ...safety.swapMatchedNames,
+                                    ...(safety.dietaryMismatchReason
+                                      ? [safety.dietaryMismatchReason]
+                                      : []),
+                                  ]),
+                                ].join(', ')
+                              : '';
+                          const safetyTooltip = !safety
+                            ? ''
+                            : isSafe
+                              ? `Checked safe for ${activeProfile.name}`
+                              : `Alert (${activeProfile.name}): ${alertDetails}`;
+                          const isFavourite = recipe.bookStatus === 'favourite';
+                          const isTryLater = recipe.bookStatus === 'try_later';
+
+                          return (
+                            <article
+                              key={recipe.id}
+                              className="flex items-center hover:bg-[#FAF7F2]/60 transition-colors"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => openFocusedRecipe(recipe.id, 'book')}
+                                className="flex-1 min-w-0 min-h-[44px] pl-3 pr-1.5 py-2 text-left flex items-center gap-2.5"
+                              >
+                                <RecipeThumbnail
+                                  photoUrl={cardPhotoUrl}
+                                  title={recipe.title}
+                                  category={category}
+                                  variant="list"
+                                  onPhotoError={
+                                    cardPhotoUrl
+                                      ? () => markPhotoBroken(recipe.id, cardPhotoUrl)
+                                      : undefined
+                                  }
+                                />
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <h4 className="text-[13px] font-bold text-[#1E2421] leading-tight truncate">
+                                    {recipe.title}
+                                  </h4>
+                                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#646E68] tabular-nums min-w-0">
+                                    <span className="truncate">
+                                      {totalTime}m · Serves {targetServings}
+                                    </span>
+                                    {typeof recipe.rating === 'number' && recipe.rating >= 1 && (
+                                      <span
+                                        aria-label={`Rated ${recipe.rating} out of 5 stars`}
+                                        className="inline-flex items-center gap-0.5 font-bold text-[#B45309] shrink-0"
+                                      >
+                                        <Star className="w-2.5 h-2.5 fill-[#D97706] text-[#D97706]" />
+                                        <span>{recipe.rating}</span>
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </button>
+                              <div className="flex items-center gap-0.5 pr-2 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleChangeBookStatus(recipe, 'favourite')}
+                                  aria-pressed={isFavourite}
+                                  aria-label={
+                                    isFavourite
+                                      ? `Remove ${recipe.title} from Favourites`
+                                      : `Add ${recipe.title} to Favourites`
+                                  }
+                                  title={isFavourite ? 'Remove from Favourites' : 'Favourite'}
+                                  className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
+                                    isFavourite
+                                      ? 'bg-[#C85A28]/12 text-[#C85A28]'
+                                      : 'text-[#8C948F] hover:text-[#C85A28] hover:bg-[#FAF7F2]'
+                                  }`}
+                                >
+                                  <Heart
+                                    className={`w-3.5 h-3.5 ${isFavourite ? 'fill-[#C85A28]' : ''}`}
+                                  />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleChangeBookStatus(recipe, 'try_later')}
+                                  aria-pressed={isTryLater}
+                                  aria-label={
+                                    isTryLater
+                                      ? `Remove ${recipe.title} from Try Later`
+                                      : `Save ${recipe.title} to Try Later`
+                                  }
+                                  title={isTryLater ? 'Remove from Try Later' : 'Try Later'}
+                                  className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
+                                    isTryLater
+                                      ? 'bg-[#E7F2EC] text-[#146C43]'
+                                      : 'text-[#8C948F] hover:text-[#146C43] hover:bg-[#FAF7F2]'
+                                  }`}
+                                >
+                                  <Bookmark
+                                    className={`w-3.5 h-3.5 ${isTryLater ? 'fill-[#146C43]' : ''}`}
+                                  />
+                                </button>
+                                {safety &&
+                                  (isSafe ? (
+                                    <span
+                                      title={safetyTooltip}
+                                      aria-label={safetyTooltip}
+                                      className="inline-flex items-center text-[#146C43] pl-0.5"
+                                    >
+                                      <CheckCircle2 className="w-4 h-4" />
+                                    </span>
+                                  ) : (
+                                    <span
+                                      title={safetyTooltip}
+                                      aria-label={safetyTooltip}
+                                      className="inline-flex items-center gap-0.5 text-[10px] font-bold text-[#9E3E14] pl-0.5"
+                                    >
+                                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                      <span className="hidden sm:inline">Alert</span>
+                                    </span>
+                                  ))}
+                                <ChevronRight
+                                  aria-hidden="true"
+                                  className="w-4 h-4 text-[#8C948F] hidden sm:block"
+                                />
+                              </div>
+                            </article>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+                );
+              })}
+            </div>
           ) : (
             <>
               <div
@@ -3742,7 +5763,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                 className={
                   bookViewMode === 'tiles'
                     ? 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5 items-stretch'
-                    : 'grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 items-stretch'
+                    : 'grid grid-cols-1 lg:grid-cols-2 gap-1.5 items-stretch'
                 }
               >
                 {paginatedBookRecipes.map((recipe) => {
@@ -3751,157 +5772,256 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                   const safety = recipeSafetyMap.get(recipe.id);
                   const targetServings = getTargetServings(recipe);
                   const categoryLabel = bookCategoryById.get(recipe.id) || classifyRecipeCategory(recipe);
-                  const hasUkConversion =
-                    Boolean(recipe.hasNonUkOrigin) ||
-                    recipe.ingredients.some((i) => Boolean(i.isUkConverted)) ||
-                    Boolean(recipe.originalSteps && recipe.originalSteps.length > 0);
-                  const unitView = unitViewByRecipeId[recipe.id] || defaultMeasurementUnit;
-                  const showOriginal = unitView === 'original' && hasUkConversion;
+                  const cardPhotoUrl = getDisplayPhotoUrl(recipe.id, recipe.photoUrl);
+                  const isSafe =
+                    !safety ||
+                    (safety.mainVerdictSafe && safety.swapMatchedNames.length === 0);
+                  const alertDetails =
+                    safety && !isSafe
+                      ? [
+                          ...new Set([
+                            ...safety.mainMatchedNames,
+                            ...safety.swapMatchedNames,
+                            ...(safety.dietaryMismatchReason ? [safety.dietaryMismatchReason] : []),
+                          ]),
+                        ].join(', ')
+                      : '';
+                  const safetyTooltip = !safety
+                    ? ''
+                    : isSafe
+                      ? `Checked safe for ${activeProfile.name}`
+                      : `Alert (${activeProfile.name}): ${alertDetails}`;
 
-                  const sourceLabel =
-                    recipe.source === 'url'
-                      ? formatHostname(recipe.sourceUrl) || 'Web Import'
-                      : recipe.source === 'ocr'
-                        ? 'Photo / PDF'
-                        : recipe.source === 'custom'
-                          ? 'Custom Recipe'
-                          : recipe.source === 'copycat'
-                            ? 'Copycat'
-                            : 'AI Recipe';
+                  const isFavourite = recipe.bookStatus === 'favourite';
+                  const isTryLater = recipe.bookStatus === 'try_later';
 
                   return (
                     <article
                       key={recipe.id}
-                      className={`bg-white border border-[#EAE4D9] shadow-[0_4px_20px_rgba(30,36,33,0.04)] overflow-hidden flex ${
-                        isTileMode ? 'rounded-2xl' : 'rounded-3xl'
+                      className={`relative bg-white border border-[#EAE4D9] rounded-2xl overflow-hidden flex hover:border-[#DDD6C9] transition-colors ${
+                        isTileMode ? '' : 'items-center'
                       }`}
                     >
-                      <button
-                        type="button"
-                        onClick={() => openFocusedRecipe(recipe.id, 'book')}
-                        className={`w-full min-h-[44px] text-left hover:bg-[#FAF7F2]/60 transition-colors flex flex-col justify-between ${
-                          isTileMode ? 'p-3 gap-2' : 'p-4 gap-2.5'
-                        }`}
-                      >
-                        {isTileMode ? (
-                          <>
-                            <div className="space-y-1">
-                              <div className="text-[10px] font-bold text-[#646E68] truncate">
-                                <span className="text-[#146C43]">
-                                  {recipe.bookStatus === 'favourite' ? 'Favourite' : 'Try Later'}
-                                </span>
-                                {' · '}
-                                <span>{categoryLabel}</span>
-                              </div>
-                              <h3 className="text-xs font-extrabold text-[#1E2421] leading-snug line-clamp-2">
+                      {isTileMode ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => openFocusedRecipe(recipe.id, 'book')}
+                            className="w-full min-h-[44px] text-left hover:bg-[#FAF7F2]/70 active:scale-[0.995] transition-colors p-0 flex flex-col"
+                          >
+                            <RecipeThumbnail
+                              photoUrl={cardPhotoUrl}
+                              title={recipe.title}
+                              category={categoryLabel}
+                              variant="tile"
+                              bookStatus={recipe.bookStatus}
+                              hideStatusBadge
+                              onPhotoError={
+                                cardPhotoUrl
+                                  ? () => markPhotoBroken(recipe.id, cardPhotoUrl)
+                                  : undefined
+                              }
+                            />
+                            <div className="p-2.5 flex flex-col justify-between gap-1.5 flex-1 w-full">
+                              <h3 className="text-xs font-bold text-[#1E2421] leading-snug line-clamp-2">
                                 {recipe.title}
                               </h3>
-                            </div>
-                            <div className="space-y-1">
-                              <div className="text-[10px] font-semibold text-[#646E68] tabular-nums">
-                                {totalTime}m · Serves {targetServings}
-                              </div>
-                              {safety && (
-                                <div className="space-y-1">
-                                  <div>
-                                    {safety.mainVerdictSafe && safety.swapMatchedNames.length === 0 ? (
-                                      <span className="inline-flex items-center gap-1 text-[10px] font-bold text-[#146C43]">
-                                        <CheckCircle2 className="w-3 h-3 shrink-0" />
-                                        Safe
-                                      </span>
-                                    ) : (
-                                      <span className="inline-flex items-center gap-1 text-[10px] font-bold text-[#9E3E14]">
-                                        <AlertTriangle className="w-3 h-3 shrink-0" />
-                                        {safety.dietaryMismatchReason && safety.mainMatchedNames.length === 0
-                                          ? 'Dietary alert'
-                                          : 'Trigger alert'}
-                                      </span>
-                                    )}
-                                  </div>
-                                  {recipeDietaryFlag !== 'none' && (
-                                    <DietaryTicks suitability={safety.dietarySuitability} compact />
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          </>
-                        ) : (
-                          <>
-                            <div className="flex items-start justify-between gap-2">
-                              <div className="min-w-0 flex-1 space-y-1">
-                                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] font-bold text-[#646E68]">
-                                  <span className="text-[#146C43]">
-                                    {recipe.bookStatus === 'favourite' ? 'Favourite' : 'Try Later'}
-                                  </span>
-                                  <span aria-hidden="true">·</span>
-                                  <span>{categoryLabel}</span>
-                                  <span aria-hidden="true">·</span>
-                                  <span>{sourceLabel}</span>
-                                  {hasUkConversion && (
+                              <div className="flex items-center justify-between gap-1.5 text-[11px] font-medium text-[#646E68] tabular-nums pt-0.5">
+                                <span className="inline-flex items-center gap-1 min-w-0 truncate">
+                                  <span>{totalTime}m</span>
+                                  {typeof recipe.rating === 'number' && recipe.rating >= 1 && (
                                     <>
                                       <span aria-hidden="true">·</span>
-                                      <span className="text-[#B04819]">
-                                        {showOriginal ? 'Original Units' : 'UK Converted'}
+                                      <span
+                                        aria-label={`Rated ${recipe.rating} out of 5 stars`}
+                                        className="inline-flex items-center gap-0.5 font-bold text-[#B45309] shrink-0"
+                                      >
+                                        <Star className="w-2.5 h-2.5 fill-[#D97706] text-[#D97706]" />
+                                        <span>{recipe.rating}</span>
                                       </span>
                                     </>
                                   )}
-                                </div>
-                                <h3 className="text-base font-extrabold text-[#1E2421] leading-snug">
-                                  {recipe.title}
-                                </h3>
-                                {recipe.summary && (
-                                  <p className="text-xs text-[#646E68] leading-relaxed">
-                                    {recipe.summary}
-                                  </p>
-                                )}
-                                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-semibold text-[#646E68] tabular-nums pt-0.5">
-                                  <span className="inline-flex items-center gap-1">
-                                    <Clock className="w-3 h-3" />
-                                    {totalTime} mins
-                                  </span>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="inline-flex items-center gap-1">
-                                    <Users className="w-3 h-3" />
-                                    Serves {targetServings}
-                                  </span>
-                                </div>
-                              </div>
-                              <span className="w-8 h-8 rounded-full bg-[#FAF7F2] flex items-center justify-center text-[#1E2421] shrink-0">
-                                <ChevronRight className="w-4 h-4" />
-                              </span>
-                            </div>
-
-                            {/* Allergy & Dietary Check Strip */}
-                            {safety && (
-                              <div className="space-y-1.5">
-                                <div>
-                                  {safety.mainVerdictSafe && safety.swapMatchedNames.length === 0 ? (
-                                    <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#146C43]">
-                                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                                      Checked Safe for {activeProfile.name}
+                                </span>
+                                {safety &&
+                                  (isSafe ? (
+                                    <span
+                                      title={safetyTooltip}
+                                      aria-label={safetyTooltip}
+                                      className="inline-flex items-center text-[#146C43] shrink-0"
+                                    >
+                                      <CheckCircle2 className="w-3.5 h-3.5" />
                                     </span>
                                   ) : (
-                                    <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#9E3E14]">
-                                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                                      Alert ({activeProfile.name}):{' '}
-                                      {[
-                                        ...new Set([
-                                          ...safety.mainMatchedNames,
-                                          ...safety.swapMatchedNames,
-                                          ...(safety.dietaryMismatchReason ? [safety.dietaryMismatchReason] : []),
-                                        ]),
-                                      ].join(', ')}
+                                    <span
+                                      title={safetyTooltip}
+                                      aria-label={safetyTooltip}
+                                      className="inline-flex items-center gap-0.5 text-[10px] font-bold text-[#9E3E14] shrink-0"
+                                    >
+                                      <AlertTriangle className="w-3 h-3 shrink-0" />
+                                      <span>Alert</span>
                                     </span>
-                                  )}
-                                </div>
-                                {recipeDietaryFlag !== 'none' && (
-                                  <DietaryTicks suitability={safety.dietarySuitability} compact />
+                                  ))}
+                              </div>
+                            </div>
+                          </button>
+                          <div
+                            role="group"
+                            aria-label={`Quick flags for ${recipe.title}`}
+                            className="absolute top-1.5 right-1.5 z-10 inline-flex items-center gap-1"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleChangeBookStatus(recipe, 'favourite')}
+                              aria-pressed={isFavourite}
+                              aria-label={
+                                isFavourite
+                                  ? `Remove ${recipe.title} from Favourites`
+                                  : `Add ${recipe.title} to Favourites`
+                              }
+                              title={isFavourite ? 'Remove from Favourites' : 'Favourite'}
+                              className={`w-7 h-7 rounded-full border backdrop-blur-xs shadow-xs flex items-center justify-center transition-colors ${
+                                isFavourite
+                                  ? 'bg-white border-[#C85A28]/40 text-[#C85A28]'
+                                  : 'bg-white/85 hover:bg-white border-[#EAE4D9]/90 text-[#4B544F] hover:text-[#C85A28]'
+                              }`}
+                            >
+                              <Heart
+                                className={`w-3.5 h-3.5 ${isFavourite ? 'fill-[#C85A28]' : ''}`}
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleChangeBookStatus(recipe, 'try_later')}
+                              aria-pressed={isTryLater}
+                              aria-label={
+                                isTryLater
+                                  ? `Remove ${recipe.title} from Try Later`
+                                  : `Save ${recipe.title} to Try Later`
+                              }
+                              title={isTryLater ? 'Remove from Try Later' : 'Try Later'}
+                              className={`w-7 h-7 rounded-full border backdrop-blur-xs shadow-xs flex items-center justify-center transition-colors ${
+                                isTryLater
+                                  ? 'bg-white border-[#146C43]/40 text-[#146C43]'
+                                  : 'bg-white/85 hover:bg-white border-[#EAE4D9]/90 text-[#4B544F] hover:text-[#146C43]'
+                              }`}
+                            >
+                              <Bookmark
+                                className={`w-3.5 h-3.5 ${isTryLater ? 'fill-[#146C43]' : ''}`}
+                              />
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => openFocusedRecipe(recipe.id, 'book')}
+                            className="flex-1 min-w-0 min-h-[44px] pl-2.5 pr-1.5 py-2 text-left hover:bg-[#FAF7F2]/70 active:scale-[0.995] transition-colors flex items-center gap-2.5"
+                          >
+                            <RecipeThumbnail
+                              photoUrl={cardPhotoUrl}
+                              title={recipe.title}
+                              category={categoryLabel}
+                              variant="list"
+                              onPhotoError={
+                                cardPhotoUrl
+                                  ? () => markPhotoBroken(recipe.id, cardPhotoUrl)
+                                  : undefined
+                              }
+                            />
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <h3 className="text-[13px] sm:text-sm font-bold text-[#1E2421] leading-tight truncate">
+                                {recipe.title}
+                              </h3>
+                              <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#646E68] tabular-nums min-w-0">
+                                <span className="truncate">
+                                  {totalTime}m · Serves {targetServings} · {categoryLabel}
+                                </span>
+                                {typeof recipe.rating === 'number' && recipe.rating >= 1 && (
+                                  <span
+                                    aria-label={`Rated ${recipe.rating} out of 5 stars`}
+                                    className="inline-flex items-center gap-0.5 font-bold text-[#B45309] shrink-0"
+                                  >
+                                    <Star className="w-2.5 h-2.5 fill-[#D97706] text-[#D97706]" />
+                                    <span>{recipe.rating}</span>
+                                  </span>
                                 )}
                               </div>
-                            )}
-                          </>
-                        )}
-                      </button>
+                            </div>
+                          </button>
+                          <div className="flex items-center gap-0.5 sm:gap-1 pr-2 shrink-0">
+                            <div
+                              role="group"
+                              aria-label={`Quick flags for ${recipe.title}`}
+                              className="inline-flex items-center gap-0.5"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => handleChangeBookStatus(recipe, 'favourite')}
+                                aria-pressed={isFavourite}
+                                aria-label={
+                                  isFavourite
+                                    ? `Remove ${recipe.title} from Favourites`
+                                    : `Add ${recipe.title} to Favourites`
+                                }
+                                title={isFavourite ? 'Remove from Favourites' : 'Favourite'}
+                                className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
+                                  isFavourite
+                                    ? 'bg-[#C85A28]/12 text-[#C85A28]'
+                                    : 'text-[#8C948F] hover:text-[#C85A28] hover:bg-[#FAF7F2]'
+                                }`}
+                              >
+                                <Heart
+                                  className={`w-3.5 h-3.5 ${isFavourite ? 'fill-[#C85A28]' : ''}`}
+                                />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleChangeBookStatus(recipe, 'try_later')}
+                                aria-pressed={isTryLater}
+                                aria-label={
+                                  isTryLater
+                                    ? `Remove ${recipe.title} from Try Later`
+                                    : `Save ${recipe.title} to Try Later`
+                                }
+                                title={isTryLater ? 'Remove from Try Later' : 'Try Later'}
+                                className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
+                                  isTryLater
+                                    ? 'bg-[#E7F2EC] text-[#146C43]'
+                                    : 'text-[#8C948F] hover:text-[#146C43] hover:bg-[#FAF7F2]'
+                                }`}
+                              >
+                                <Bookmark
+                                  className={`w-3.5 h-3.5 ${isTryLater ? 'fill-[#146C43]' : ''}`}
+                                />
+                              </button>
+                            </div>
+                            {safety &&
+                              (isSafe ? (
+                                <span
+                                  title={safetyTooltip}
+                                  aria-label={safetyTooltip}
+                                  className="inline-flex items-center text-[#146C43] pl-0.5"
+                                >
+                                  <CheckCircle2 className="w-4 h-4" />
+                                </span>
+                              ) : (
+                                <span
+                                  title={safetyTooltip}
+                                  aria-label={safetyTooltip}
+                                  className="inline-flex items-center gap-0.5 text-[10px] font-bold text-[#9E3E14] pl-0.5"
+                                >
+                                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                  <span className="hidden sm:inline">Alert</span>
+                                </span>
+                              ))}
+                            <ChevronRight
+                              aria-hidden="true"
+                              className="w-4 h-4 text-[#8C948F] hidden sm:block"
+                            />
+                          </div>
+                        </>
+                      )}
                     </article>
                   );
                 })}
@@ -3983,7 +6103,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                 </h2>
                 <div className="text-[11px] font-semibold text-[#646E68] truncate tabular-nums">
                   {focusedReaderMeta.totalTime} mins · Serves {focusedReaderMeta.targetServings}
-                  {focusedReaderMeta.savedEntry
+                  {focusedReaderMeta.savedEntry && focusedReaderMeta.savedEntry.bookStatus !== 'saved'
                     ? ` · ${
                         focusedReaderMeta.savedEntry.bookStatus === 'favourite'
                           ? 'Favourite'
@@ -4103,12 +6223,12 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
             )}
           </div>
 
-          {/* Reader Scrollable Body */}
+          {/* Reader Body: single vertical scroll on mobile, frozen independent panes on tablet/desktop */}
           <div
             ref={readerScrollRef}
-            className="flex-1 overflow-y-auto overscroll-contain"
+            className="flex-1 min-h-0 overflow-y-auto md:overflow-hidden overscroll-contain"
           >
-            <div className="max-w-7xl mx-auto w-full px-3 sm:px-6 py-4 sm:py-6 pb-10 space-y-4">
+            <div className="max-w-7xl mx-auto w-full px-3 sm:px-6 py-2.5 sm:py-3 pb-10 md:pb-3 md:h-full md:flex md:flex-col md:min-h-0 space-y-2.5 md:space-y-0">
               {cookTimersOpen && (
                 <div className="md:hidden">
                   <CookingTimersPanel
@@ -4128,12 +6248,12 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                 </div>
               )}
 
-              <div className="md:grid md:grid-cols-12 md:gap-5 md:items-start space-y-4 md:space-y-0">
-                <div className="md:col-span-8 space-y-4">
+              <div className="md:flex-1 md:min-h-0 md:grid md:grid-cols-12 md:gap-3.5 space-y-2.5 md:space-y-0">
+                <div className="md:col-span-8 lg:col-span-9 md:h-full md:min-h-0 md:flex md:flex-col space-y-2.5">
                   {wakeLock.errorNotice && (
                     <div
                       role="status"
-                      className="rounded-2xl bg-[#FFF7ED] border border-[#C85A28]/30 px-3.5 py-2.5 text-xs font-semibold text-[#9E3E14] flex items-center justify-between gap-2"
+                      className="rounded-2xl bg-[#FFF7ED] border border-[#C85A28]/30 px-3.5 py-2.5 text-xs font-semibold text-[#9E3E14] flex items-center justify-between gap-2 md:shrink-0"
                     >
                       <span>{wakeLock.errorNotice}</span>
                       <button
@@ -4147,172 +6267,630 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                     </div>
                   )}
 
-                  {/* Recipe Summary Hero Card */}
-                  <section className="bg-white rounded-3xl border border-[#EAE4D9] p-4 sm:p-5 shadow-[0_4px_20px_rgba(30,36,33,0.04)] space-y-3">
-                    <div className="space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] font-bold text-[#646E68]">
-                        {focusedReaderMeta.savedRecipe ? (
-                          <>
-                            <span className="text-[#146C43]">
-                              {focusedReaderMeta.savedRecipe.bookStatus === 'favourite'
-                                ? 'Favourite'
-                                : 'Try Later'}
-                            </span>
-                            {focusedReaderMeta.categoryLabel && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span>{focusedReaderMeta.categoryLabel}</span>
-                              </>
-                            )}
-                            <span aria-hidden="true">·</span>
-                            <span>{focusedReaderMeta.sourceLabel}</span>
-                            {focusedReaderMeta.hasUkConversion && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span className="text-[#B04819]">
-                                  {focusedReaderMeta.showOriginal ? 'Original Units' : 'UK Converted'}
-                                </span>
-                              </>
-                            )}
-                          </>
-                        ) : (
-                          <>
-                            <span className="text-[#146C43]">Find Recipes</span>
-                            {focusedReaderMeta.savedEntry && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span className="text-[#146C43]">
-                                  {focusedReaderMeta.savedEntry.bookStatus === 'favourite'
-                                    ? 'In Favourites'
-                                    : 'Saved for Later'}
-                                </span>
-                              </>
-                            )}
-                          </>
-                        )}
-                      </div>
+                  {/* Compact Top Recipe Summary Card (Title kept once in sticky header) */}
+                  {(() => {
+                    const saved = focusedReaderMeta.savedRecipe;
+                    const heroPhoto = saved
+                      ? getDisplayPhotoUrl(saved.id, saved.photoUrl)
+                      : undefined;
+                    const isAppending = saved ? isAppendingRecipeId === saved.id : false;
+                    const confirmRemove = saved ? confirmRemoveBookId === saved.id : false;
+                    const findSavedStatus =
+                      focusedReaderMeta.variant === 'find'
+                        ? focusedReaderMeta.savedEntry?.bookStatus ?? null
+                        : null;
 
-                      <h3 className="text-lg sm:text-2xl font-extrabold text-[#1E2421] leading-snug">
-                        {focusedReaderMeta.recipe.title}
-                      </h3>
-
-                      {focusedReaderMeta.recipe.summary && (
-                        <p className="text-xs sm:text-sm text-[#646E68] leading-relaxed">
-                          {focusedReaderMeta.recipe.summary}
-                        </p>
-                      )}
-
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] sm:text-xs font-semibold text-[#646E68] tabular-nums pt-0.5">
-                        <span className="inline-flex items-center gap-1">
-                          <Clock className="w-3.5 h-3.5" />
-                          Prep {focusedReaderMeta.recipe.prepTimeMinutes}m · Cook{' '}
-                          {focusedReaderMeta.recipe.cookTimeMinutes}m ({focusedReaderMeta.totalTime}m
-                          total)
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className="inline-flex items-center gap-1">
-                          <Users className="w-3.5 h-3.5" />
-                          Serves {focusedReaderMeta.targetServings}
-                        </span>
-                        {focusedReaderMeta.variant === 'find' &&
-                          focusedReaderMeta.recipe.matchedUserIngredients.length > 0 && (
+                    return (
+                      <section className="bg-white rounded-2xl border border-[#EAE4D9] overflow-visible md:shrink-0">
+                        {/* Top Control Strip: Favourite & Try Later + Hover-Tooltip Icon Actions */}
+                        <div className="px-2.5 sm:px-3 py-1.5 flex items-center justify-between gap-1.5 border-b border-[#F1ECE3]">
+                          {saved ? (
                             <>
-                              <span aria-hidden="true">·</span>
-                              <span>
-                                Uses {focusedReaderMeta.recipe.matchedUserIngredients.length} of your
-                                items
-                              </span>
+                              <div
+                                className="inline-flex items-center gap-1 shrink-0"
+                                role="group"
+                                aria-label="Optional recipe flags"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => handleChangeBookStatus(saved, 'favourite')}
+                                  aria-pressed={saved.bookStatus === 'favourite'}
+                                  title={
+                                    saved.bookStatus === 'favourite'
+                                      ? 'Turn off Favourite flag'
+                                      : 'Flag as Favourite'
+                                  }
+                                  className={`min-h-[34px] px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                                    saved.bookStatus === 'favourite'
+                                      ? 'bg-[#C85A28]/12 border-[#C85A28]/35 text-[#B04819]'
+                                      : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#E4DDD0] text-[#4B544F]'
+                                  }`}
+                                >
+                                  <Heart
+                                    className={`w-3.5 h-3.5 shrink-0 ${
+                                      saved.bookStatus === 'favourite'
+                                        ? 'fill-[#C85A28] text-[#C85A28]'
+                                        : ''
+                                    }`}
+                                  />
+                                  <span className="hidden min-[400px]:inline">Favourite</span>
+                                  <span className="min-[400px]:hidden">Fav</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleChangeBookStatus(saved, 'try_later')}
+                                  aria-pressed={saved.bookStatus === 'try_later'}
+                                  title={
+                                    saved.bookStatus === 'try_later'
+                                      ? 'Turn off Try Later flag'
+                                      : 'Flag as Try Later'
+                                  }
+                                  className={`min-h-[34px] px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                                    saved.bookStatus === 'try_later'
+                                      ? 'bg-[#E7F2EC] border-[#146C43]/35 text-[#146C43]'
+                                      : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#E4DDD0] text-[#4B544F]'
+                                  }`}
+                                >
+                                  <Bookmark
+                                    className={`w-3.5 h-3.5 shrink-0 ${
+                                      saved.bookStatus === 'try_later' ? 'fill-[#146C43]' : ''
+                                    }`}
+                                  />
+                                  <span className="hidden min-[400px]:inline">Try Later</span>
+                                  <span className="min-[400px]:hidden">Later</span>
+                                </button>
+                              </div>
+
+                              <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+                                {!heroPhoto && (
+                                  <ReaderIconAction
+                                    label="Add photo"
+                                    tone="accent"
+                                    disabled={isSavingDishPhoto}
+                                    onClick={() => setReaderPhotoPickerOpen((prev) => !prev)}
+                                  >
+                                    <Camera className="w-4 h-4" />
+                                  </ReaderIconAction>
+                                )}
+                                <ReaderIconAction
+                                  label="Share recipe"
+                                  ariaLabel={`Share ${saved.title}`}
+                                  tone="accent"
+                                  onClick={() => handleOpenShareStable(saved)}
+                                >
+                                  <Share2 className="w-4 h-4" />
+                                </ReaderIconAction>
+                                <ReaderIconAction
+                                  label={isAppending ? 'Merging page...' : 'Add photo or PDF page'}
+                                  ariaLabel={`Add photo or PDF page to ${saved.title}`}
+                                  tone="accent"
+                                  disabled={isAppending}
+                                  onClick={() => handleTriggerAppendStable(saved.id)}
+                                >
+                                  {isAppending ? (
+                                    <Loader2 className="w-4 h-4 animate-spin" />
+                                  ) : (
+                                    <ImagePlus className="w-4 h-4" />
+                                  )}
+                                </ReaderIconAction>
+                                {saved.sourceUrl && (
+                                  <ReaderIconAction
+                                    label="Open original webpage"
+                                    tone="accent"
+                                    href={saved.sourceUrl}
+                                  >
+                                    <ExternalLink className="w-4 h-4" />
+                                  </ReaderIconAction>
+                                )}
+                                <ReaderIconAction
+                                  label="Edit recipe"
+                                  ariaLabel={`Edit ${saved.title}`}
+                                  tooltipAlign="right"
+                                  onClick={() => handleEditRecipeStable(saved)}
+                                >
+                                  <Edit3 className="w-4 h-4" />
+                                </ReaderIconAction>
+                                <ReaderIconAction
+                                  label="Delete recipe"
+                                  ariaLabel={`Delete ${saved.title} from Recipe Book`}
+                                  tone="danger"
+                                  tooltipAlign="right"
+                                  onClick={() => handleToggleConfirmRemove(saved.id)}
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </ReaderIconAction>
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <div className="inline-flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleSaveSuggestionToBook(focusedReaderMeta.recipe, 'saved')
+                                  }
+                                  aria-pressed={Boolean(findSavedStatus)}
+                                  title={
+                                    findSavedStatus
+                                      ? 'Remove from Recipe Book'
+                                      : 'Save to Recipe Book'
+                                  }
+                                  className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                                    findSavedStatus
+                                      ? 'bg-[#E7F2EC] border-[#146C43]/35 text-[#146C43]'
+                                      : 'bg-[#146C43] hover:bg-[#198251] border-[#146C43] text-white'
+                                  }`}
+                                >
+                                  {findSavedStatus ? (
+                                    <>
+                                      <Check className="w-3.5 h-3.5" />
+                                      <span>Saved</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Plus className="w-3.5 h-3.5" />
+                                      <span>Save</span>
+                                    </>
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleSaveSuggestionToBook(focusedReaderMeta.recipe, 'favourite')
+                                  }
+                                  aria-pressed={findSavedStatus === 'favourite'}
+                                  title={
+                                    findSavedStatus === 'favourite'
+                                      ? 'Clear Favourite flag'
+                                      : 'Flag as Favourite'
+                                  }
+                                  className={`min-h-[34px] px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                                    findSavedStatus === 'favourite'
+                                      ? 'bg-[#C85A28]/12 border-[#C85A28]/35 text-[#B04819]'
+                                      : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#E4DDD0] text-[#4B544F]'
+                                  }`}
+                                >
+                                  <Heart
+                                    className={`w-3.5 h-3.5 ${
+                                      findSavedStatus === 'favourite'
+                                        ? 'fill-[#C85A28] text-[#C85A28]'
+                                        : ''
+                                    }`}
+                                  />
+                                  <span className="hidden min-[400px]:inline">Favourite</span>
+                                  <span className="min-[400px]:hidden">Fav</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleSaveSuggestionToBook(focusedReaderMeta.recipe, 'try_later')
+                                  }
+                                  aria-pressed={findSavedStatus === 'try_later'}
+                                  title={
+                                    findSavedStatus === 'try_later'
+                                      ? 'Clear Try Later flag'
+                                      : 'Flag as Try Later'
+                                  }
+                                  className={`min-h-[34px] px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                                    findSavedStatus === 'try_later'
+                                      ? 'bg-[#E7F2EC] border-[#146C43]/35 text-[#146C43]'
+                                      : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#E4DDD0] text-[#4B544F]'
+                                  }`}
+                                >
+                                  <Bookmark
+                                    className={`w-3.5 h-3.5 ${
+                                      findSavedStatus === 'try_later' ? 'fill-[#146C43]' : ''
+                                    }`}
+                                  />
+                                  <span className="hidden min-[400px]:inline">Try Later</span>
+                                  <span className="min-[400px]:hidden">Later</span>
+                                </button>
+                              </div>
+                              <ReaderIconAction
+                                label="Share recipe"
+                                ariaLabel={`Share ${focusedReaderMeta.recipe.title}`}
+                                tone="accent"
+                                tooltipAlign="right"
+                                onClick={() => handleOpenShareStable(focusedReaderMeta.recipe)}
+                              >
+                                <Share2 className="w-4 h-4" />
+                              </ReaderIconAction>
                             </>
                           )}
-                      </div>
-                    </div>
+                        </div>
 
-                    {focusedReaderMeta.safety && (
-                      <div className="pt-2 border-t border-[#F1ECE3] space-y-1.5">
-                        <div>
-                          {focusedReaderMeta.safety.mainVerdictSafe &&
-                          focusedReaderMeta.safety.swapMatchedNames.length === 0 ? (
-                            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#146C43]">
-                              <CheckCircle2 className="w-4 h-4 shrink-0" />
-                              Checked Safe for {activeProfile.name}
+                        {/* Inline Delete Confirmation Banner */}
+                        {saved && confirmRemove && (
+                          <div
+                            role="alert"
+                            className="bg-[#C85A28]/10 border-b border-[#C85A28]/25 px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                          >
+                            <span className="text-xs font-semibold text-[#8A320C]">
+                              Remove &ldquo;{saved.title}&rdquo; from your Recipe Book?
                             </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#9E3E14]">
-                              <AlertTriangle className="w-4 h-4 shrink-0" />
-                              {focusedReaderMeta.variant === 'find'
-                                ? 'Review trigger match: '
-                                : `Alert (${activeProfile.name}): `}
-                              {[
-                                ...new Set([
-                                  ...focusedReaderMeta.safety.mainMatchedNames,
-                                  ...focusedReaderMeta.safety.swapMatchedNames,
-                                  ...(focusedReaderMeta.safety.dietaryMismatchReason
-                                    ? [focusedReaderMeta.safety.dietaryMismatchReason]
-                                    : []),
-                                ]),
-                              ].join(', ')}
-                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleConfirmDeleteRecipe(saved.id)}
+                                className="min-h-[34px] px-3 py-1 rounded-lg bg-[#C85A28] text-white text-xs font-bold hover:brightness-110 whitespace-nowrap"
+                              >
+                                Remove
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleCancelRemove}
+                                className="min-h-[34px] px-3 py-1 rounded-lg bg-white border border-[#DDD6C9] text-[#1E2421] text-xs font-semibold hover:bg-[#FAF7F2] whitespace-nowrap"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Dish Photo Banner with Floating Controls Pill */}
+                        {saved && heroPhoto && (
+                          <div className="relative overflow-hidden bg-[#FAF7F2] border-b border-[#F1ECE3]">
+                            <img
+                              src={heroPhoto}
+                              alt={saved.title}
+                              decoding="async"
+                              referrerPolicy="no-referrer"
+                              onError={() => markPhotoBroken(saved.id, heroPhoto)}
+                              className="w-full h-36 sm:h-44 md:h-32 object-cover block"
+                            />
+                            <div className="absolute bottom-2 right-2 inline-flex items-center rounded-full bg-white/92 backdrop-blur-md border border-[#EAE4D9] shadow-sm divide-x divide-[#EAE4D9] overflow-hidden text-[11px] font-bold">
+                              <button
+                                type="button"
+                                disabled={isSavingDishPhoto}
+                                onClick={() => setReaderPhotoPickerOpen((prev) => !prev)}
+                                className="min-h-[30px] px-2.5 py-1 text-[#1E2421] hover:bg-[#FAF7F2] inline-flex items-center gap-1 transition-colors whitespace-nowrap disabled:opacity-50"
+                              >
+                                <Camera className="w-3 h-3 text-[#146C43] shrink-0" />
+                                <span>Change photo</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isSavingDishPhoto}
+                                onClick={() => handleAssignReaderPhoto(saved, undefined)}
+                                aria-label="Remove dish photo"
+                                title="Remove dish photo"
+                                className="min-h-[30px] px-2.5 py-1 text-[#9E3E14] hover:bg-[#FFF4EE] inline-flex items-center gap-1 transition-colors whitespace-nowrap disabled:opacity-50"
+                              >
+                                <Trash2 className="w-3 h-3 shrink-0" />
+                                <span>Remove</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Inline Photo Source Picker Strip */}
+                        {saved && readerPhotoPickerOpen && (
+                          <div className="px-3 py-2 bg-[#FAF7F2] border-b border-[#F1ECE3] flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={isSavingDishPhoto}
+                              onClick={() => openDishCamera('reader_photo')}
+                              className="min-h-[34px] px-3 rounded-lg bg-[#146C43] hover:bg-[#198251] disabled:opacity-55 text-white text-[11px] font-bold inline-flex items-center gap-1.5"
+                            >
+                              <Camera className="w-3.5 h-3.5" />
+                              <span>Take Photo</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSavingDishPhoto}
+                              onClick={() => triggerDishPhotoPicker('reader')}
+                              className="min-h-[34px] px-3 rounded-lg bg-white hover:bg-[#EFEAE1] disabled:opacity-55 border border-[#DDD6C9] text-[#1E2421] text-[11px] font-bold inline-flex items-center gap-1.5"
+                            >
+                              {isSavingDishPhoto ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#146C43]" />
+                              ) : (
+                                <ImagePlus className="w-3.5 h-3.5 text-[#146C43]" />
+                              )}
+                              <span>{isSavingDishPhoto ? 'Saving...' : 'Choose Photo'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSavingDishPhoto}
+                              onClick={() => {
+                                setReaderPhotoPickerOpen(false);
+                                setMassPhotoInitialRecipeId(saved.id);
+                                setIsMassPhotoOpen(true);
+                              }}
+                              className="min-h-[34px] px-3 rounded-lg bg-white hover:bg-[#EFEAE1] disabled:opacity-55 border border-[#DDD6C9] text-[#1E2421] text-[11px] font-bold inline-flex items-center gap-1.5"
+                            >
+                              <Globe className="w-3.5 h-3.5 text-[#146C43]" />
+                              <span>Web Photo</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setReaderPhotoPickerOpen(false)}
+                              className="ml-auto min-h-[34px] px-2 text-[11px] font-bold text-[#646E68] hover:text-[#1E2421]"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        )}
+
+                        {saved && (isAppendingRecipeId === saved.id || appendError) && (
+                          <div className="px-3 py-2 bg-[#FAF7F2] border-b border-[#F1ECE3] space-y-1.5">
+                            {isAppendingRecipeId === saved.id && (
+                              <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[#146C43]">
+                                <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                  <span className="truncate">
+                                    {appendProgressText || 'Merging new page...'}
+                                  </span>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => importAbortRef.current?.abort()}
+                                  className="font-extrabold text-[#9E3E14] hover:underline shrink-0"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            )}
+                            {appendError && (
+                              <div
+                                role="alert"
+                                className="rounded-xl bg-[#FFF6F2] border border-[#C85A28]/30 px-2.5 py-1.5 text-[11px] font-semibold text-[#9E3E14] flex items-center justify-between gap-2"
+                              >
+                                <span>{appendError}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => setAppendError(null)}
+                                  aria-label="Dismiss append error"
+                                  className="shrink-0"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Compact Metadata & 1-5 Star Rating Footer */}
+                        <div className="px-3 py-2 space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                            <div className="text-[11px] font-medium text-[#646E68] tabular-nums truncate min-w-0">
+                              {saved ? (
+                                <>
+                                  {focusedReaderMeta.categoryLabel && (
+                                    <>
+                                      <span>{focusedReaderMeta.categoryLabel}</span>
+                                      <span aria-hidden="true"> · </span>
+                                    </>
+                                  )}
+                                  <span>
+                                    Prep {focusedReaderMeta.recipe.prepTimeMinutes}m · Cook{' '}
+                                    {focusedReaderMeta.recipe.cookTimeMinutes}m
+                                  </span>
+                                  <span aria-hidden="true"> · </span>
+                                  <span>{focusedReaderMeta.sourceLabel}</span>
+                                  {focusedReaderMeta.hasUkConversion && (
+                                    <>
+                                      <span aria-hidden="true"> · </span>
+                                      <span className="font-semibold text-[#B04819]">
+                                        {focusedReaderMeta.showOriginal
+                                          ? 'Original units'
+                                          : 'UK units'}
+                                      </span>
+                                    </>
+                                  )}
+                                </>
+                              ) : (
+                                <>
+                                  <span className="font-semibold text-[#146C43]">Find Recipes</span>
+                                  <span aria-hidden="true"> · </span>
+                                  <span>
+                                    Prep {focusedReaderMeta.recipe.prepTimeMinutes}m · Cook{' '}
+                                    {focusedReaderMeta.recipe.cookTimeMinutes}m
+                                  </span>
+                                  {focusedReaderMeta.recipe.matchedUserIngredients.length > 0 && (
+                                    <>
+                                      <span aria-hidden="true"> · </span>
+                                      <span>
+                                        Uses {focusedReaderMeta.recipe.matchedUserIngredients.length}{' '}
+                                        of your items
+                                      </span>
+                                    </>
+                                  )}
+                                </>
+                              )}
+                            </div>
+
+                            {saved && (
+                              <div
+                                role="group"
+                                aria-label="Rate this recipe"
+                                className="inline-flex items-center gap-0.5 shrink-0"
+                              >
+                                {[1, 2, 3, 4, 5].map((star) => {
+                                  const currentRating = saved.rating || 0;
+                                  const filled = star <= currentRating;
+                                  const isActive = currentRating === star;
+                                  return (
+                                    <button
+                                      key={star}
+                                      type="button"
+                                      onClick={() => handleRateRecipe(saved, star)}
+                                      aria-pressed={isActive}
+                                      aria-label={
+                                        isActive
+                                          ? `Clear ${star}-star rating`
+                                          : `Rate ${star} out of 5 stars`
+                                      }
+                                      title={
+                                        isActive
+                                          ? 'Tap again to clear rating'
+                                          : `Rate ${star} of 5`
+                                      }
+                                      className="w-6 h-6 rounded-md hover:bg-[#FAF7F2] active:scale-95 flex items-center justify-center transition-transform"
+                                    >
+                                      <Star
+                                        className={`w-3.5 h-3.5 transition-colors ${
+                                          filled
+                                            ? 'fill-[#D97706] text-[#D97706]'
+                                            : 'text-[#C8C0B2] hover:text-[#D97706]'
+                                        }`}
+                                      />
+                                    </button>
+                                  );
+                                })}
+                                <span className="text-[11px] font-semibold text-[#646E68] pl-1 tabular-nums">
+                                  {saved.rating ? `${saved.rating}/5` : 'Rate'}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+
+                          {focusedReaderMeta.recipe.summary && (
+                            <p className="text-xs text-[#646E68] leading-snug line-clamp-2">
+                              {focusedReaderMeta.recipe.summary}
+                            </p>
                           )}
                         </div>
-                        {recipeDietaryFlag !== 'none' && (
-                          <DietaryTicks
-                            suitability={focusedReaderMeta.safety.dietarySuitability}
-                            compact
+                      </section>
+                    );
+                  })()}
+
+                  {/* Single-Line Collapsible Dietary Profile Accordion */}
+                  {focusedReaderMeta.safety && (() => {
+                    const safety = focusedReaderMeta.safety;
+                    const aiAllergenTriggers = (readerAiDietaryResult?.allergenFindings || [])
+                      .flatMap((af) => af.matchedTriggers)
+                      .filter(Boolean);
+                    const hasAiAllergenAlert =
+                      readerAiDietaryResult?.allergenStatus === 'contains_trigger' ||
+                      readerAiDietaryResult?.allergenStatus === 'possible_trigger' ||
+                      aiAllergenTriggers.length > 0;
+                    const isSafe =
+                      safety.mainVerdictSafe &&
+                      safety.swapMatchedNames.length === 0 &&
+                      !hasAiAllergenAlert;
+                    const alertSummary = !isSafe
+                      ? [
+                          ...new Set([
+                            ...safety.mainMatchedNames,
+                            ...safety.swapMatchedNames,
+                            ...aiAllergenTriggers.map((t) => `${t} (AI)`),
+                            ...(safety.dietaryMismatchReason
+                              ? [safety.dietaryMismatchReason]
+                              : []),
+                          ]),
+                        ].join(', ')
+                      : '';
+                    const dietShortLabel =
+                      recipeDietaryFlag !== 'none'
+                        ? safety.dietarySuitability.veganStatus === 'vegan'
+                          ? 'Vegan'
+                          : safety.dietarySuitability.vegetarianStatus === 'vegetarian'
+                            ? 'Vegetarian'
+                            : safety.dietarySuitability.vegetarianStatus === 'maybe_vegetarian'
+                              ? 'Check veg'
+                              : 'Not vegetarian'
+                        : null;
+
+                    return (
+                      <div
+                        className={`rounded-2xl border overflow-hidden md:shrink-0 transition-colors ${
+                          isSafe
+                            ? 'bg-white border-[#EAE4D9]'
+                            : 'bg-[#FFF6F2] border-[#C85A28]/35'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setDietaryAccordionOpen((prev) => !prev)}
+                          aria-expanded={dietaryAccordionOpen}
+                          className={`w-full min-h-[44px] px-3 py-2 text-left flex items-center justify-between gap-2 transition-colors ${
+                            isSafe ? 'hover:bg-[#FAF7F2]/80' : 'hover:bg-[#FFEDE5]/70'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
+                            {isSafe ? (
+                              <CheckCircle2 className="w-4 h-4 text-[#146C43] shrink-0" />
+                            ) : (
+                              <AlertTriangle className="w-4 h-4 text-[#C85A28] shrink-0" />
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div
+                                className={`text-xs font-bold truncate leading-tight ${
+                                  isSafe ? 'text-[#1E2421]' : 'text-[#9E3E14]'
+                                }`}
+                              >
+                                {isSafe
+                                  ? `Dietary Profile: Safe${
+                                      dietShortLabel ? ` (${dietShortLabel})` : ` for ${activeProfile.name}`
+                                    }`
+                                  : `Alert (${activeProfile.name}): ${alertSummary}`}
+                              </div>
+                              {safety.dietarySuitability.summary && (
+                                <div className="text-[11px] text-[#646E68] truncate leading-tight mt-0.5">
+                                  {safety.dietarySuitability.summary}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          <ChevronDown
+                            className={`w-4 h-4 text-[#646E68] shrink-0 transition-transform duration-150 ${
+                              dietaryAccordionOpen ? 'rotate-180' : ''
+                            }`}
                           />
+                        </button>
+
+                        {dietaryAccordionOpen && (
+                          <div className="border-t border-[#F1ECE3] bg-[#FAF7F2]/65 px-3 py-2.5 space-y-2">
+                            {!isSafe && (
+                              <div className="text-xs font-semibold text-[#9E3E14] leading-snug">
+                                Flagged for {activeProfile.name}: {alertSummary}
+                              </div>
+                            )}
+                            {recipeDietaryFlag !== 'none' && (
+                              <DietaryTicks suitability={safety.dietarySuitability} compact />
+                            )}
+                            <DietaryCheckPanel
+                              title={focusedReaderMeta.recipe.title}
+                              ingredients={focusedReaderMeta.dietaryIngredientsList}
+                              profile={activeProfile}
+                              suitability={safety.dietarySuitability}
+                              compact
+                              embedded
+                              onResultChange={setReaderAiDietaryResult}
+                            />
+                          </div>
                         )}
                       </div>
-                    )}
-                  </section>
+                    );
+                  })()}
 
                   <ExpandedRecipeBody
                     variant={focusedReaderMeta.variant}
                     recipe={focusedReaderMeta.recipe}
-                    activeProfile={activeProfile}
-                    recipeDietaryFlag={recipeDietaryFlag}
-                    safety={focusedReaderMeta.safety}
                     activeMode={focusedReaderMeta.activeMode}
                     addedNotice={focusedReaderMeta.addedNotice}
                     targetServings={focusedReaderMeta.targetServings}
                     activeVariation={focusedReaderMeta.activeVariation}
                     hasVariations={focusedReaderMeta.hasVariations}
                     checklistNameSet={checklistNameSet}
+                    activeShopListLabel={activeShopListLabel}
+                    recipeListCount={focusedReaderMeta.recipeShopCount}
                     coveredBasket={
                       focusedReaderMeta.variant === 'find' ? selectedIngredients : EMPTY_BASKET
                     }
                     unitView={focusedReaderMeta.unitView}
-                    savedStatus={
-                      focusedReaderMeta.variant === 'find'
-                        ? focusedReaderMeta.savedEntry?.bookStatus ?? null
-                        : undefined
-                    }
                     isCopycat={
                       focusedReaderMeta.savedRecipe
                         ? isCopycatRecipe(focusedReaderMeta.savedRecipe)
                         : false
                     }
-                    isAppending={
-                      focusedReaderMeta.savedRecipe
-                        ? isAppendingRecipeId === focusedReaderMeta.savedRecipe.id
-                        : false
-                    }
-                    confirmRemove={
-                      focusedReaderMeta.savedRecipe
-                        ? confirmRemoveBookId === focusedReaderMeta.savedRecipe.id
-                        : false
-                    }
-                    onSaveSuggestion={handleSaveSuggestionToBook}
-                    onChangeBookStatus={handleChangeBookStatus}
-                    onOpenShare={handleOpenShareStable}
                     onTriggerAppend={handleTriggerAppendStable}
-                    onEditRecipe={handleEditRecipeStable}
-                    onToggleConfirmRemove={handleToggleConfirmRemove}
-                    onConfirmDelete={handleConfirmDeleteRecipe}
-                    onCancelRemove={handleCancelRemove}
                     onUpdateServings={updateTargetServings}
                     onChangeUnitView={handleChangeUnitView}
                     onChangeVariation={handleChangeVariation}
                     onChangeSwapMode={handleChangeSwapMode}
                     onAddNeeded={handleAddNeededForRecipe}
+                    onOpenRecipeShopList={handleOpenRecipeShopList}
                     onOpenChecklist={handleOpenChecklistTab}
                     onAddSingleToChecklist={addSingleToChecklist}
                     cookingTimers={cookingTimers}
@@ -4324,10 +6902,10 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                   />
                 </div>
 
-                {/* Landscape / Tablet+ Pinned Side Column for Cooking Timers */}
+                {/* Landscape / Tablet+ Pinned Independently Scrollable Cooking Timers */}
                 <aside
                   aria-label="Pinned cooking timers"
-                  className="hidden md:block md:col-span-4 md:sticky md:top-4"
+                  className="hidden md:block md:col-span-4 lg:col-span-3 md:h-full md:min-h-0 md:overflow-y-auto md:overscroll-contain md:pr-0.5"
                 >
                   <CookingTimersPanel
                     timers={cookingTimers}
@@ -4365,7 +6943,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
         >
           <form
             onSubmit={handleSaveCustomDraft}
-            className="w-full sm:max-w-2xl bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl max-h-[92vh] flex flex-col overflow-hidden"
+            className="w-full sm:max-w-2xl bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl max-h-[92dvh] flex flex-col overflow-hidden"
           >
             {/* Modal Sticky Header */}
             <div className="px-4 py-3.5 border-b border-[#EAE4D9] flex items-center justify-between gap-2 bg-[#FAF7F2]">
@@ -4398,29 +6976,76 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
             {/* Modal Scrollable Body */}
             <div className="p-4 overflow-y-auto space-y-4 flex-1">
               {customDraft.id && (
-                <div className="rounded-2xl bg-[#E7F2EC]/60 border border-[#146C43]/25 p-3 flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-[11px] text-[#1E2421]">
-                    <span className="font-extrabold">Missing part of this recipe?</span> Append
-                    another screenshot, photo, or PDF page to merge it in automatically.
+                <div className="rounded-2xl bg-[#E7F2EC]/60 border border-[#146C43]/25 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-[11px] text-[#1E2421] min-w-0 flex-1">
+                      <span className="font-extrabold">Missing pages?</span> Append up to{' '}
+                      {MAX_RECIPE_IMPORT_PAGES} photos, screenshots, or PDFs — auto-batched and
+                      merged cleanly.
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={Boolean(isAppendingRecipeId)}
+                        onClick={() => triggerAppendCameraToRecipe(customDraft.id!)}
+                        className="min-h-[36px] px-2.5 py-1.5 rounded-xl bg-[#146C43] hover:bg-[#198251] disabled:opacity-50 text-white text-[11px] font-extrabold inline-flex items-center gap-1.5"
+                      >
+                        <Camera className="w-3.5 h-3.5" />
+                        <span>Take Pages</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(isAppendingRecipeId)}
+                        onClick={() => triggerAppendToRecipe(customDraft.id!)}
+                        className="min-h-[36px] px-2.5 py-1.5 rounded-xl bg-white hover:bg-[#FAF7F2] disabled:opacity-50 border border-[#146C43]/30 text-[#146C43] text-[11px] font-extrabold inline-flex items-center gap-1.5"
+                      >
+                        {isAppendingRecipeId === customDraft.id ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>Merging...</span>
+                          </>
+                        ) : (
+                          <>
+                            <ImagePlus className="w-3.5 h-3.5" />
+                            <span>Choose Files</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    disabled={isAppendingRecipeId === customDraft.id}
-                    onClick={() => triggerAppendToRecipe(customDraft.id!)}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white hover:bg-[#FAF7F2] border border-[#146C43]/30 text-[#146C43] text-[11px] font-extrabold inline-flex items-center gap-1.5 shrink-0"
-                  >
-                    {isAppendingRecipeId === customDraft.id ? (
-                      <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>Merging...</span>
-                      </>
-                    ) : (
-                      <>
-                        <ImagePlus className="w-3.5 h-3.5" />
-                        <span>Append Photo / PDF</span>
-                      </>
-                    )}
-                  </button>
+                  {isAppendingRecipeId === customDraft.id && (
+                    <div className="flex items-center justify-between gap-2 rounded-xl bg-white/90 border border-[#146C43]/20 px-2.5 py-1.5 text-[11px] font-semibold text-[#146C43]">
+                      <span className="inline-flex items-center gap-1.5 truncate">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        <span className="truncate">
+                          {appendProgressText || 'Merging new pages...'}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => importAbortRef.current?.abort()}
+                        className="font-extrabold text-[#9E3E14] hover:underline shrink-0"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                  {appendError && (
+                    <div
+                      role="alert"
+                      className="rounded-xl bg-[#FFF6F2] border border-[#C85A28]/35 px-2.5 py-1.5 text-[11px] font-semibold text-[#9E3E14] flex items-center justify-between gap-2"
+                    >
+                      <span>{appendError}</span>
+                      <button
+                        type="button"
+                        onClick={() => setAppendError(null)}
+                        aria-label="Dismiss error"
+                        className="shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -4445,6 +7070,72 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                   aria-label="Recipe summary"
                   className="w-full min-h-[40px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] rounded-xl px-3 py-2 text-xs text-[#1E2421] outline-none"
                 />
+              </div>
+
+              {/* Optional Dish Photo */}
+              <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-3 flex items-center gap-3">
+                {sanitizeRecipePhotoUrl(customDraft.photoUrl) && (
+                  <img
+                    src={sanitizeRecipePhotoUrl(customDraft.photoUrl)}
+                    alt="Recipe dish preview"
+                    className="w-16 h-16 rounded-xl object-cover border border-[#DDD6C9] shrink-0 bg-white"
+                  />
+                )}
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="text-[11px] font-extrabold text-[#1E2421]">
+                    Dish photo <span className="font-semibold text-[#646E68]">(optional)</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isSavingDishPhoto}
+                      onClick={() => openDishCamera('editor_photo')}
+                      className="min-h-[34px] px-2.5 rounded-lg bg-white hover:bg-[#EFEAE1] border border-[#DDD6C9] text-[#1E2421] text-[11px] font-bold inline-flex items-center gap-1"
+                    >
+                      <Camera className="w-3.5 h-3.5 text-[#146C43]" />
+                      <span>Take Photo</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSavingDishPhoto}
+                      onClick={() => triggerDishPhotoPicker('editor')}
+                      className="min-h-[34px] px-2.5 rounded-lg bg-white hover:bg-[#EFEAE1] border border-[#DDD6C9] text-[#1E2421] text-[11px] font-bold inline-flex items-center gap-1"
+                    >
+                      {isSavingDishPhoto ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#146C43]" />
+                      ) : (
+                        <ImagePlus className="w-3.5 h-3.5 text-[#146C43]" />
+                      )}
+                      <span>{customDraft.photoUrl ? 'Change' : 'Choose Photo'}</span>
+                    </button>
+                    {customDraft.id && (
+                      <button
+                        type="button"
+                        disabled={isSavingDishPhoto}
+                        onClick={() => {
+                          setMassPhotoInitialRecipeId(customDraft.id!);
+                          setIsMassPhotoOpen(true);
+                        }}
+                        className="min-h-[34px] px-2.5 rounded-lg bg-white hover:bg-[#EFEAE1] border border-[#DDD6C9] text-[#1E2421] text-[11px] font-bold inline-flex items-center gap-1"
+                      >
+                        <Globe className="w-3.5 h-3.5 text-[#146C43]" />
+                        <span>Web Photo</span>
+                      </button>
+                    )}
+                    {customDraft.photoUrl && (
+                      <button
+                        type="button"
+                        disabled={isSavingDishPhoto}
+                        onClick={() =>
+                          setCustomDraft((prev) => ({ ...prev, photoUrl: undefined }))
+                        }
+                        className="min-h-[34px] px-2 rounded-lg text-[11px] font-bold text-[#9E3E14] hover:underline"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
 
               <div className="grid grid-cols-3 gap-2">
@@ -4526,31 +7217,93 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
 
                 <div className="flex flex-col justify-between">
                   <span className="block text-[10px] font-bold text-[#646E68] mb-1">
-                    Save in
+                    Optional flag
                   </span>
-                  <div className="inline-flex rounded-xl bg-[#EFEAE1] p-0.5">
+                  <div className="grid grid-cols-2 gap-1.5">
                     {(
                       [
-                        { id: 'favourite', label: 'Favourites' },
+                        { id: 'favourite', label: 'Favourite' },
                         { id: 'try_later', label: 'Try Later' },
                       ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() =>
-                          setCustomDraft((prev) => ({ ...prev, bookStatus: opt.id }))
-                        }
-                        className={`flex-1 min-h-[36px] px-3 py-1 rounded-lg text-[11px] font-bold transition-colors ${
-                          customDraft.bookStatus === opt.id
-                            ? 'bg-white text-[#146C43] shadow-2xs'
-                            : 'text-[#646E68]'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
+                    ).map((opt) => {
+                      const active = customDraft.bookStatus === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() =>
+                            setCustomDraft((prev) => ({
+                              ...prev,
+                              bookStatus: prev.bookStatus === opt.id ? 'saved' : opt.id,
+                            }))
+                          }
+                          className={`min-h-[40px] px-2.5 py-1 rounded-xl border text-[11px] font-bold inline-flex items-center justify-center gap-1 transition-colors ${
+                            active
+                              ? opt.id === 'favourite'
+                                ? 'bg-[#C85A28]/12 border-[#C85A28]/35 text-[#B04819]'
+                                : 'bg-[#E7F2EC] border-[#146C43]/35 text-[#146C43]'
+                              : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#DDD6C9] text-[#646E68]'
+                          }`}
+                        >
+                          {opt.id === 'favourite' ? (
+                            <Heart
+                              className={`w-3 h-3 ${active ? 'fill-[#C85A28] text-[#C85A28]' : ''}`}
+                            />
+                          ) : (
+                            <Bookmark
+                              className={`w-3 h-3 ${active ? 'fill-[#146C43]' : ''}`}
+                            />
+                          )}
+                          <span>{opt.label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
+                </div>
+              </div>
+
+              {/* Optional 1-5 Star Rating */}
+              <div className="flex items-center justify-between gap-2 rounded-xl bg-[#FAF7F2] border border-[#EAE4D9] px-3 py-2">
+                <span className="text-[11px] font-bold text-[#646E68]">
+                  Rating <span className="font-semibold">(optional)</span>
+                </span>
+                <div className="flex items-center gap-0.5" role="group" aria-label="Recipe rating">
+                  {[1, 2, 3, 4, 5].map((star) => {
+                    const current = customDraft.rating || 0;
+                    const filled = star <= current;
+                    const isActive = current === star;
+                    return (
+                      <button
+                        key={star}
+                        type="button"
+                        aria-pressed={isActive}
+                        aria-label={
+                          isActive
+                            ? `Clear ${star}-star rating`
+                            : `Rate ${star} out of 5 stars`
+                        }
+                        onClick={() =>
+                          setCustomDraft((prev) => ({
+                            ...prev,
+                            rating: prev.rating === star ? undefined : star,
+                          }))
+                        }
+                        className="min-w-[32px] min-h-[32px] rounded-lg hover:bg-white flex items-center justify-center transition-colors"
+                      >
+                        <Star
+                          className={`w-4 h-4 ${
+                            filled ? 'fill-[#D97706] text-[#D97706]' : 'text-[#C8C0B2]'
+                          }`}
+                        />
+                      </button>
+                    );
+                  })}
+                  {customDraft.rating ? (
+                    <span className="text-[11px] font-bold text-[#B45309] pl-1 tabular-nums">
+                      {customDraft.rating}/5
+                    </span>
+                  ) : null}
                 </div>
               </div>
 
@@ -4859,7 +7612,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
             }
           }}
         >
-          <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl overflow-hidden">
+          <div className="w-full sm:max-w-md max-h-[90dvh] overflow-y-auto bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl">
             <div className="px-4 py-3.5 border-b border-[#EAE4D9] flex items-center justify-between gap-2 bg-[#FAF7F2]">
               <div className="min-w-0">
                 <div className="text-[10px] font-extrabold uppercase tracking-wider text-[#146C43]">
@@ -4898,6 +7651,77 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                   : ''}
                 {` · ${shareModalContext.unitView === 'original' ? 'Original Units' : 'UK Units'}`}
               </div>
+
+              {shareModalContext.photoUrl && (() => {
+                const thumbUrl = getDisplayPhotoUrl(
+                  shareModalContext.recipe.id,
+                  shareModalContext.photoUrl
+                );
+                const isInlinePhoto = /^data:image\//i.test(shareModalContext.photoUrl);
+                const inlineOfflineDisabled = !shareBusy && !shareCloudId && isInlinePhoto;
+                const toggleDisabled = shareBusy || sharePhotoUpdating || inlineOfflineDisabled;
+                const isChecked = shareIncludePhoto && !inlineOfflineDisabled;
+                const caption = sharePhotoUpdating
+                  ? 'Updating shared link...'
+                  : inlineOfflineDisabled
+                    ? 'Sign in to include uploaded photos in a short cloud link.'
+                    : isChecked
+                      ? 'Shown when opened and saved to their Recipe Book.'
+                      : 'Hidden from this shared link.';
+
+                return (
+                  <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] px-3 py-2 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {thumbUrl && (
+                        <img
+                          src={thumbUrl}
+                          alt={shareModalContext.recipe.title}
+                          referrerPolicy="no-referrer"
+                          onError={() =>
+                            markPhotoBroken(
+                              shareModalContext.recipe.id,
+                              shareModalContext.photoUrl!
+                            )
+                          }
+                          className={`w-12 h-12 rounded-xl object-cover border border-[#EAE4D9] shrink-0 transition-opacity ${
+                            isChecked ? 'opacity-100' : 'opacity-45'
+                          }`}
+                        />
+                      )}
+                      <div className="min-w-0">
+                        <div className="text-xs font-extrabold text-[#1E2421] flex items-center gap-1.5">
+                          <span>Include recipe photo</span>
+                          {sharePhotoUpdating && (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#146C43] shrink-0" />
+                          )}
+                        </div>
+                        <p className="text-[11px] text-[#646E68] leading-snug">{caption}</p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={isChecked}
+                      aria-label="Include recipe photo"
+                      disabled={toggleDisabled}
+                      onClick={() => void handleToggleSharePhoto(!isChecked)}
+                      className="min-w-[44px] min-h-[44px] flex items-center justify-center shrink-0 disabled:opacity-50"
+                    >
+                      <span
+                        className={`w-11 h-6 rounded-full p-0.5 transition-colors flex items-center ${
+                          isChecked ? 'bg-[#146C43]' : 'bg-[#CFC8BA]'
+                        }`}
+                      >
+                        <span
+                          className={`w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
+                            isChecked ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      </span>
+                    </button>
+                  </div>
+                );
+              })()}
 
               {shareBusy && !shareLinkUrl ? (
                 <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] px-3.5 py-4 flex items-center justify-center gap-2 text-xs font-semibold text-[#646E68]">
@@ -5019,7 +7843,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
             }
           }}
         >
-          <div className="w-full sm:max-w-lg max-h-[85vh] bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl flex flex-col overflow-hidden">
+          <div className="w-full sm:max-w-lg max-h-[85dvh] bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl flex flex-col overflow-hidden">
             <div className="px-4 py-3.5 border-b border-[#EAE4D9] flex items-center justify-between gap-2 bg-[#FAF7F2] shrink-0">
               <div className="min-w-0">
                 <h3
@@ -5127,7 +7951,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
         >
           <form
             onSubmit={handleImportUrl}
-            className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl overflow-hidden"
+            className="w-full sm:max-w-md max-h-[90dvh] overflow-y-auto bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl"
           >
             <div className="px-4 py-3.5 border-b border-[#EAE4D9] flex items-center justify-between gap-2 bg-[#FAF7F2]">
               <h3
@@ -5147,7 +7971,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
             </div>
             <div className="p-4 space-y-3">
               <p className="text-xs text-[#646E68]">
-                Checks allergens against {activeProfile.name} and converts measurements to UK units automatically.
+                Checks allergens against {activeProfile.name} and converts cups, °F, and US terms automatically.
               </p>
               <input
                 id="recipe-url-import"
@@ -5207,25 +8031,31 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
           aria-labelledby="ocr-import-modal-title"
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#1E2421]/60 backdrop-blur-xs p-0 sm:p-4"
           onClick={(e) => {
-            if (e.target === e.currentTarget) {
+            if (e.target === e.currentTarget && !isImportingPaprika) {
               setBookActionPanel('none');
             }
           }}
         >
-          <div className="w-full sm:max-w-md max-h-[88vh] bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl flex flex-col overflow-hidden">
+          <div className="w-full sm:max-w-md max-h-[88dvh] bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl flex flex-col overflow-hidden">
             <div className="px-4 py-3.5 border-b border-[#EAE4D9] flex items-center justify-between gap-2 bg-[#FAF7F2] shrink-0">
               <h3
                 id="ocr-import-modal-title"
                 className="text-sm font-extrabold text-[#1E2421]"
               >
-                Scan Photo or PDF Recipe
+                Import Photo or File
               </h3>
               <button
                 type="button"
                 onClick={() => {
+                  if (isImportingPaprika) {
+                    importAbortRef.current?.abort();
+                    return;
+                  }
                   setBookActionPanel('none');
                   setStagedImportFiles([]);
                   setStagedCustomTitle('');
+                  setPaprikaQueue([]);
+                  setPaprikaTruncated(false);
                 }}
                 aria-label="Close recipe upload"
                 className="min-w-[40px] min-h-[40px] rounded-xl text-[#646E68] hover:text-[#1E2421] hover:bg-[#EFEAE1] flex items-center justify-center"
@@ -5236,16 +8066,24 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
 
             <div className="p-4 space-y-3 overflow-y-auto flex-1">
               <p className="text-xs text-[#646E68]">
-                Stage photos, screenshots, PDFs, or text files—combine multi-page recipes into one.
+                Stage up to {MAX_RECIPE_IMPORT_PAGES} photos, screenshots, PDFs, text files, or
+                Paprika exports — multi-page recipes auto-batch smoothly into one.
               </p>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <button
                   type="button"
-                  disabled={isImportingOcr || isStagingFiles || stagedImportFiles.length >= 6}
+                  disabled={
+                    isImportingOcr ||
+                    isStagingFiles ||
+                    isUnpackingPaprika ||
+                    isImportingPaprika ||
+                    stagedImportFiles.length >= MAX_RECIPE_IMPORT_PAGES
+                  }
                   onClick={() => {
                     setBookImportError(null);
                     setBookNotice(null);
+                    setCameraTarget('ocr');
                     setRecipeCameraOpen(true);
                   }}
                   className="min-h-[44px] px-3 py-2 rounded-xl bg-[#146C43] hover:bg-[#198251] disabled:opacity-55 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
@@ -5256,13 +8094,18 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                     <Camera className="w-4 h-4 shrink-0" />
                   )}
                   <span>
-                    {stagedImportFiles.length > 0 ? 'Add Photo' : 'Take Photo'}
+                    {stagedImportFiles.length > 0 ? 'Take More Photos' : 'Take Photos'}
                   </span>
                 </button>
 
+                {/* Unrestricted file picker ensures Android/iOS never grey out .paprikarecipe / .paprikarecipes */}
                 <label
                   className={`min-h-[44px] px-3 py-2 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#DDD6C9] text-[#1E2421] text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                    isImportingOcr || isStagingFiles || stagedImportFiles.length >= 6
+                    isImportingOcr ||
+                    isStagingFiles ||
+                    isUnpackingPaprika ||
+                    isImportingPaprika ||
+                    stagedImportFiles.length >= MAX_RECIPE_IMPORT_PAGES
                       ? 'opacity-55 pointer-events-none'
                       : ''
                   }`}
@@ -5270,12 +8113,17 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                   <input
                     type="file"
                     multiple
-                    accept="image/*,.pdf,application/pdf,.txt,.md,.html,.htm,.rtf,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                    disabled={isImportingOcr || isStagingFiles || stagedImportFiles.length >= 6}
+                    disabled={
+                      isImportingOcr ||
+                      isStagingFiles ||
+                      isUnpackingPaprika ||
+                      isImportingPaprika ||
+                      stagedImportFiles.length >= MAX_RECIPE_IMPORT_PAGES
+                    }
                     onChange={handleStageOcrFiles}
                     className="sr-only"
                   />
-                  {isStagingFiles ? (
+                  {isStagingFiles || isUnpackingPaprika ? (
                     <Loader2 className="w-4 h-4 animate-spin shrink-0 text-[#146C43]" />
                   ) : (
                     <>
@@ -5284,16 +8132,210 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                     </>
                   )}
                   <span className="truncate">
-                    {stagedImportFiles.length > 0 ? 'Add Files' : 'Choose Files'}
+                    {isUnpackingPaprika
+                      ? 'Reading file...'
+                      : stagedImportFiles.length > 0
+                        ? 'Add Files'
+                        : 'Choose Files'}
                   </span>
                 </label>
               </div>
+
+              {paprikaQueue.length > 0 && (() => {
+                const readyCount = paprikaQueue.filter((item) => !item.isDuplicate).length;
+                const duplicateCount = paprikaQueue.length - readyCount;
+                const embeddedPhotoCount = paprikaQueue.filter(
+                  (item) => !item.isDuplicate && item.hasEmbeddedPhoto
+                ).length;
+
+                return (
+                  <div className="space-y-2.5 pt-2 border-t border-[#F1ECE3]">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-extrabold text-[#1E2421] tabular-nums">
+                          Paprika Ready ({readyCount} new
+                          {duplicateCount > 0 ? ` · ${duplicateCount} skipped` : ''})
+                        </div>
+                        {embeddedPhotoCount > 0 && (
+                          <div className="text-[10px] font-semibold text-[#646E68] tabular-nums">
+                            Includes {embeddedPhotoCount} dish{' '}
+                            {embeddedPhotoCount === 1 ? 'photo' : 'photos'} (auto-compressed)
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isImportingPaprika}
+                        onClick={() => {
+                          setPaprikaQueue([]);
+                          setPaprikaTruncated(false);
+                        }}
+                        className="text-[11px] font-bold text-[#9E3E14] hover:underline shrink-0 disabled:opacity-40"
+                      >
+                        Clear
+                      </button>
+                    </div>
+
+                    {paprikaTruncated && (
+                      <div className="rounded-xl bg-[#FFF4EE] border border-[#C85A28]/25 px-2.5 py-1.5 text-[11px] font-semibold text-[#9E3E14]">
+                        Archive had more than {paprikaMaxPerImport} recipes — loaded the first{' '}
+                        {paprikaMaxPerImport} for this batch.
+                      </div>
+                    )}
+
+                    <div className="max-h-44 overflow-y-auto space-y-1 pr-0.5">
+                      {paprikaQueue.map((item) => (
+                        <div
+                          key={item.queueId}
+                          className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] ${
+                            item.isDuplicate
+                              ? 'bg-[#FAF7F2]/60 border-[#EAE4D9] text-[#646E68]'
+                              : 'bg-[#FAF7F2] border-[#EAE4D9] text-[#1E2421]'
+                          }`}
+                        >
+                          <span
+                            className={`font-bold truncate ${
+                              item.isDuplicate ? 'line-through opacity-75' : ''
+                            }`}
+                          >
+                            {item.name}
+                          </span>
+                          <span className="inline-flex items-center gap-1.5 shrink-0 text-[10px] font-bold">
+                            {!item.isDuplicate && item.rating >= 1 && item.rating <= 5 && (
+                              <span
+                                aria-label={`Rated ${Math.round(item.rating)} of 5`}
+                                className="inline-flex items-center gap-0.5 text-[#B45309] tabular-nums"
+                              >
+                                <Star className="w-2.5 h-2.5 fill-[#D97706] text-[#D97706]" />
+                                {Math.round(item.rating)}
+                              </span>
+                            )}
+                            {item.hasEmbeddedPhoto && !item.isDuplicate && (
+                              <Camera
+                                className="w-3 h-3 text-[#146C43]"
+                                aria-label="Includes photo"
+                              />
+                            )}
+                            {item.isDuplicate ? (
+                              <span className="text-[#9E3E14]">Duplicate · skip</span>
+                            ) : (
+                              <span className="text-[#146C43]">New</span>
+                            )}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+
+                    {readyCount > 0 && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold text-[#646E68]">Optional flag</span>
+                        <div
+                          role="group"
+                          aria-label="Paprika default flag"
+                          className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[#FAF7F2] border border-[#EAE4D9]"
+                        >
+                          {(
+                            [
+                              { id: 'saved', label: 'None' },
+                              { id: 'try_later', label: 'Try Later' },
+                              { id: 'favourite', label: 'Favourite' },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              disabled={isImportingPaprika}
+                              onClick={() => setPaprikaShelf(opt.id)}
+                              className={`min-h-[30px] px-2 rounded-md text-[11px] font-bold transition-colors whitespace-nowrap ${
+                                paprikaShelf === opt.id
+                                  ? 'bg-white text-[#146C43] border border-[#146C43]/25'
+                                  : 'text-[#646E68]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <p className="text-[11px] text-[#646E68] leading-snug">
+                      Each new recipe gets full AI UK metric conversion, °C fan temps, and
+                      dietary swap suggestions (with local fallback if AI is busy). Duplicates are
+                      skipped automatically.
+                    </p>
+
+                    <button
+                      type="button"
+                      disabled={isImportingPaprika || isUnpackingPaprika}
+                      onClick={handleImportPaprikaQueue}
+                      className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-[#146C43] hover:bg-[#198251] disabled:opacity-55 text-white text-xs font-extrabold inline-flex items-center justify-center gap-2 transition-colors"
+                    >
+                      {isImportingPaprika ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                          <span className="truncate tabular-nums">
+                            {paprikaProgress
+                              ? `Converting ${paprikaProgress.current} of ${paprikaProgress.total}...`
+                              : 'Importing Paprika...'}
+                          </span>
+                        </>
+                      ) : readyCount === 0 ? (
+                        <span>Done (Skip {duplicateCount} Duplicates)</span>
+                      ) : (
+                        <>
+                          <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            Import {readyCount} with AI UK Conversion
+                          </span>
+                        </>
+                      )}
+                    </button>
+
+                    {isImportingPaprika && paprikaProgress && (
+                      <div className="space-y-1.5">
+                        <div className="h-1.5 w-full rounded-full bg-[#EFEAE1] overflow-hidden">
+                          <div
+                            className="h-full bg-[#146C43] transition-all duration-300"
+                            style={{
+                              width: `${Math.max(
+                                6,
+                                Math.round(
+                                  ((paprikaProgress.current - 0.35) / paprikaProgress.total) * 100
+                                )
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2 px-0.5">
+                          <span className="text-[11px] text-[#646E68] truncate">
+                            {paprikaProgress.title}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => importAbortRef.current?.abort()}
+                            className="text-[11px] font-bold text-[#9E3E14] hover:underline shrink-0"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {stagedImportFiles.length > 0 && (
                 <div className="space-y-2.5 pt-2 border-t border-[#F1ECE3]">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-extrabold text-[#1E2421] tabular-nums">
-                      Staged Pages ({stagedImportFiles.length}/6)
+                      Staged Pages ({stagedImportFiles.length}/{MAX_RECIPE_IMPORT_PAGES})
+                      {stagedImportFiles.length > OCR_COMBINE_BATCH_SIZE &&
+                        ocrBatchMode === 'combine' && (
+                          <span className="ml-1.5 font-semibold text-[#146C43]">
+                            · Auto-batched ({Math.ceil(stagedImportFiles.length / OCR_COMBINE_BATCH_SIZE)} batches)
+                          </span>
+                        )}
                     </span>
                     <button
                       type="button"
@@ -5369,48 +8411,169 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                     ))}
                   </div>
 
-                  <input
-                    type="text"
-                    value={stagedCustomTitle}
-                    onChange={(e) => setStagedCustomTitle(e.target.value)}
-                    disabled={isImportingOcr}
-                    placeholder="Optional recipe title"
-                    aria-label="Optional recipe title"
-                    className="w-full min-h-[40px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] rounded-xl px-3 text-xs text-[#1E2421] outline-none"
-                  />
+                  {stagedImportFiles.length > 1 && (
+                    <div
+                      role="group"
+                      aria-label="Multiple files import mode"
+                      className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#FAF7F2] border border-[#EAE4D9]"
+                    >
+                      <button
+                        type="button"
+                        disabled={isImportingOcr}
+                        onClick={() => setOcrBatchMode('combine')}
+                        className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
+                          ocrBatchMode === 'combine'
+                            ? 'bg-white text-[#146C43] border border-[#146C43]/25 shadow-xs'
+                            : 'text-[#646E68] hover:text-[#1E2421]'
+                        }`}
+                      >
+                        Combine into 1
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isImportingOcr}
+                        onClick={() => setOcrBatchMode('separate')}
+                        className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
+                          ocrBatchMode === 'separate'
+                            ? 'bg-white text-[#146C43] border border-[#146C43]/25 shadow-xs'
+                            : 'text-[#646E68] hover:text-[#1E2421]'
+                        }`}
+                      >
+                        Separate recipes
+                      </button>
+                    </div>
+                  )}
+
+                  {!(stagedImportFiles.length > 1 && ocrBatchMode === 'separate') && (
+                    <input
+                      type="text"
+                      value={stagedCustomTitle}
+                      onChange={(e) => setStagedCustomTitle(e.target.value)}
+                      disabled={isImportingOcr}
+                      placeholder="Optional recipe title"
+                      aria-label="Optional recipe title"
+                      className="w-full min-h-[40px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] rounded-xl px-3 text-xs text-[#1E2421] outline-none"
+                    />
+                  )}
+
+                  <label
+                    className={`flex items-start gap-2.5 rounded-xl border px-3 py-2 cursor-pointer transition-colors ${
+                      ocrScanMode === 'deep'
+                        ? 'bg-[#E7F2EC]/70 border-[#146C43]/35'
+                        : 'bg-[#FAF7F2] border-[#EAE4D9] hover:border-[#DDD6C9]'
+                    } ${isImportingOcr ? 'opacity-60 pointer-events-none' : ''}`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={ocrScanMode === 'deep'}
+                      onChange={(e) => setOcrScanMode(e.target.checked ? 'deep' : 'auto')}
+                      disabled={isImportingOcr}
+                      className="mt-0.5 h-4 w-4 rounded accent-[#146C43] shrink-0"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[11px] font-extrabold text-[#1E2421] inline-flex items-center gap-1">
+                        <Sparkles className="w-3 h-3 text-[#146C43] shrink-0" />
+                        <span>AI Deep Scan</span>
+                      </div>
+                      <p className="text-[11px] text-[#646E68] leading-snug">
+                        Two-step reader for pastel cards, decorative fonts, handwriting, or 2-column screenshots.
+                      </p>
+                    </div>
+                  </label>
 
                   <button
                     type="button"
                     disabled={isImportingOcr || isStagingFiles}
-                    onClick={handleExtractStagedFiles}
+                    onClick={() => handleExtractStagedFiles()}
                     className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-[#146C43] hover:bg-[#198251] disabled:opacity-55 text-white text-xs font-extrabold inline-flex items-center justify-center gap-2 transition-colors"
                   >
                     {isImportingOcr ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                        <span>
-                          {importingFileName
-                            ? `Reading ${importingFileName}...`
-                            : 'Extracting Recipe...'}
+                        <span className="truncate">
+                          {ocrProgressText ||
+                            (importingFileName
+                              ? `Reading ${importingFileName}...`
+                              : 'Extracting Recipe...')}
                         </span>
                       </>
                     ) : (
                       <span>
                         {stagedImportFiles.length > 1
-                          ? `Extract & Combine (${stagedImportFiles.length} Files)`
-                          : 'Extract & Save Recipe'}
+                          ? ocrBatchMode === 'separate'
+                            ? `Extract & Save ${stagedImportFiles.length} Separate Recipes`
+                            : `Extract & Combine (${stagedImportFiles.length} Files)`
+                          : ocrScanMode === 'deep'
+                            ? 'Deep Scan & Save Recipe'
+                            : 'Extract & Save Recipe'}
                       </span>
                     )}
                   </button>
+
+                  {isImportingOcr && (
+                    <div className="space-y-1.5">
+                      {ocrBatchProgress && ocrBatchProgress.total > 1 && (
+                        <div className="h-1.5 w-full rounded-full bg-[#EFEAE1] overflow-hidden">
+                          <div
+                            className="h-full bg-[#146C43] transition-all duration-300"
+                            style={{
+                              width: `${Math.max(
+                                10,
+                                Math.round(
+                                  ((ocrBatchProgress.current - 0.35) / ocrBatchProgress.total) * 100
+                                )
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                      )}
+                      <div className="flex items-center justify-between gap-2 px-1">
+                        <span className="text-[11px] text-[#646E68] truncate tabular-nums">
+                          {importingFileName ? importingFileName : 'Working...'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            importAbortRef.current?.abort();
+                          }}
+                          className="text-[11px] font-bold text-[#9E3E14] hover:underline shrink-0"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
               {bookImportError && (
                 <div
                   role="alert"
-                  className="rounded-xl bg-[#C85A28]/12 border border-[#C85A28]/30 px-3 py-2 text-xs text-[#9E3E14] font-semibold"
+                  className="rounded-xl bg-[#C85A28]/12 border border-[#C85A28]/30 px-3 py-2.5 text-xs text-[#9E3E14] font-semibold space-y-2"
                 >
-                  {bookImportError}
+                  <p>{bookImportError}</p>
+                  {stagedImportFiles.length > 0 && !isImportingOcr && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleExtractStagedFiles(ocrScanMode)}
+                        className="min-h-[34px] px-3 rounded-lg bg-white border border-[#C85A28]/35 text-[#9E3E14] hover:bg-[#FFF8F4] text-[11px] font-extrabold inline-flex items-center gap-1"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Try Again</span>
+                      </button>
+                      {lastOcrAttemptMode !== 'deep' && (
+                        <button
+                          type="button"
+                          onClick={() => handleExtractStagedFiles('deep')}
+                          className="min-h-[34px] px-3 rounded-lg bg-[#146C43] hover:bg-[#198251] text-white text-[11px] font-extrabold inline-flex items-center gap-1"
+                        >
+                          <Sparkles className="w-3 h-3" />
+                          <span>Try AI Deep Scan</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -5418,25 +8581,329 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
         </div>
       )}
 
+      {/* PER-RECIPE SHOPPING LIST POPUP MODAL */}
+      {recipeListModalTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="recipe-shop-list-modal-title"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#1E2421]/60 backdrop-blur-xs p-0 sm:p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setRecipeListModalTarget(null);
+            }
+          }}
+        >
+          <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl max-h-[88dvh] flex flex-col overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#EAE4D9] flex items-center justify-between gap-2 bg-[#FAF7F2]">
+              <div className="min-w-0">
+                <h2
+                  id="recipe-shop-list-modal-title"
+                  className="text-sm font-extrabold text-[#1E2421] truncate"
+                >
+                  {recipeListModalTarget.recipe.title}
+                </h2>
+                <p className="text-[11px] text-[#646E68] truncate tabular-nums">
+                  {activeShopListLabel} · {recipeListPopupEntries.filter((e) => !e.checked).length} to buy
+                  {recipeListPopupEntries.some((e) => e.checked)
+                    ? ` · ${recipeListPopupEntries.filter((e) => e.checked).length} bought`
+                    : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRecipeListModalTarget(null)}
+                aria-label="Close recipe shopping list"
+                className="min-w-[44px] min-h-[44px] rounded-xl text-[#646E68] hover:text-[#1E2421] hover:bg-[#EFEAE1] flex items-center justify-center shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 overflow-y-auto flex-1 space-y-3">
+              {recipeListPopupEntries.length === 0 ? (
+                <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-5 text-center space-y-2.5">
+                  <ShoppingBasket className="w-7 h-7 text-[#8C948F] mx-auto" />
+                  <p className="text-xs font-bold text-[#1E2421]">
+                    No items from this recipe on {activeShopListLabel} yet.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleAddNeededForRecipe(
+                        recipeListModalTarget.recipe,
+                        recipeListModalTarget.coverBasket
+                      );
+                    }}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-[#146C43] hover:bg-[#198251] text-white text-xs font-extrabold inline-flex items-center gap-1.5"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Needed Ingredients</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="rounded-2xl bg-white border border-[#EAE4D9] divide-y divide-[#F1ECE3] overflow-hidden">
+                  {recipeListPopupEntries.map((entry) => (
+                    <div
+                      key={`${entry.kind}_${entry.id}`}
+                      className={`px-3 py-2 flex items-center justify-between gap-2 ${
+                        entry.checked ? 'bg-[#FAF7F2]/60 opacity-75' : ''
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleTogglePopupShopItem(entry)}
+                        aria-pressed={entry.checked}
+                        aria-label={
+                          entry.checked
+                            ? `Mark ${entry.name} as needed`
+                            : `Mark ${entry.name} as bought`
+                        }
+                        className="flex items-center gap-2.5 min-w-0 flex-1 min-h-[44px] text-left"
+                      >
+                        <span
+                          className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                            entry.checked
+                              ? 'bg-[#146C43] border-[#146C43] text-white'
+                              : 'bg-white border-[#C8C0B2]'
+                          }`}
+                        >
+                          {entry.checked && <Check className="w-3.5 h-3.5" />}
+                        </span>
+                        <span className="min-w-0">
+                          <span
+                            className={`text-xs font-bold block truncate ${
+                              entry.checked
+                                ? 'line-through text-[#646E68]'
+                                : 'text-[#1E2421]'
+                            }`}
+                          >
+                            {entry.name}
+                          </span>
+                          {(entry.amount || entry.quantityCount > 1 || entry.addedByName) && (
+                            <span className="text-[11px] text-[#646E68] block truncate tabular-nums">
+                              {[
+                                entry.amount,
+                                entry.quantityCount > 1 ? `Qty ${entry.quantityCount}` : '',
+                                entry.addedByName ? `By ${entry.addedByName}` : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </span>
+                          )}
+                        </span>
+                      </button>
+
+                      {entry.canDelete && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemovePopupShopItem(entry)}
+                          aria-label={`Remove ${entry.name} from ${activeShopListLabel}`}
+                          className="min-w-[44px] min-h-[44px] rounded-xl text-[#8C948F] hover:text-[#9E3E14] hover:bg-[#FAF7F2] flex items-center justify-center shrink-0"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="px-4 py-3 border-t border-[#EAE4D9] bg-[#FAF7F2] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleAddNeededForRecipe(
+                      recipeListModalTarget.recipe,
+                      recipeListModalTarget.coverBasket
+                    )
+                  }
+                  className="min-h-[40px] px-3 py-1.5 rounded-xl bg-white hover:bg-[#EFEAE1] border border-[#DDD6C9] text-xs font-bold text-[#146C43] inline-flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Missing</span>
+                </button>
+                {recipeListPopupEntries.some((e) => e.checked && e.canDelete) && (
+                  <button
+                    type="button"
+                    onClick={handleClearCheckedPopupItems}
+                    className="min-h-[40px] px-3 py-1.5 rounded-xl bg-white hover:bg-[#FAF7F2] border border-[#DDD6C9] text-xs font-bold text-[#9E3E14]"
+                  >
+                    Clear Checked
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={handleOpenChecklistTab}
+                className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#146C43] hover:bg-[#198251] text-white text-xs font-extrabold inline-flex items-center gap-1.5 ml-auto"
+              >
+                <ShoppingBasket className="w-3.5 h-3.5" />
+                <span>Open Full Shop</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Always-mounted hidden file inputs so Append Page & Dish Photo work inside any modal */}
+      <input
+        ref={appendFileInputRef}
+        type="file"
+        multiple
+        accept="image/*,.pdf,application/pdf,.txt,.md,.html,.htm,.rtf,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        onChange={handleAppendFilesToRecipe}
+        className="sr-only"
+        aria-hidden="true"
+      />
+      <input
+        ref={dishPhotoInputRef}
+        type="file"
+        accept="image/*"
+        onChange={handleDishPhotoFileSelected}
+        className="sr-only"
+        aria-hidden="true"
+      />
+
+      <MassAddPhotosModal
+        isOpen={isMassPhotoOpen}
+        recipes={recipeBook}
+        initialWebSearchRecipeId={massPhotoInitialRecipeId}
+        onAssignPhoto={(recipe, photoUrl, meta) => {
+          handleAssignReaderPhoto(recipe, photoUrl, meta);
+          if (isRecipeEditorOpen && customDraft.id === recipe.id) {
+            setCustomDraft((prev) => {
+              const shouldLink =
+                Boolean(photoUrl) &&
+                !String(prev.sourceUrl || '').trim() &&
+                Boolean(meta?.matchedSourceUrl) &&
+                String(meta?.matchedSourceUrl || '').startsWith('https://') &&
+                String(meta?.matchedSourceUrl || '').length <= 500;
+              return {
+                ...prev,
+                photoUrl,
+                ...(shouldLink ? { sourceUrl: meta!.matchedSourceUrl } : {}),
+              };
+            });
+          }
+        }}
+        onClose={() => {
+          setIsMassPhotoOpen(false);
+          setMassPhotoInitialRecipeId(null);
+        }}
+      />
+
       <InAppCameraModal
         isOpen={recipeCameraOpen}
-        title="Take Recipe Photo"
-        subtitle="Frame the ingredients or recipe page clearly, then tap Capture."
-        maxEdge={1280}
-        quality={0.82}
-        onCapture={(prepared) => {
-          setStagedImportFiles((prev) => {
-            if (prev.length >= 6) return prev;
-            return [
-              ...prev,
+        title={
+          cameraTarget === 'ocr'
+            ? 'Take Recipe Photos'
+            : cameraTarget === 'append_ocr'
+              ? 'Append Recipe Pages'
+              : 'Take Dish Photo'
+        }
+        subtitle={
+          cameraTarget === 'ocr' || cameraTarget === 'append_ocr'
+            ? 'Full frame shown · Snap each page, then tap Done.'
+            : 'Frame the finished food clearly, then tap shutter.'
+        }
+        maxEdge={cameraTarget === 'ocr' || cameraTarget === 'append_ocr' ? 1280 : 960}
+        quality={cameraTarget === 'ocr' || cameraTarget === 'append_ocr' ? 0.8 : 0.78}
+        multiCapture={cameraTarget === 'ocr' || cameraTarget === 'append_ocr'}
+        maxCaptures={MAX_RECIPE_IMPORT_PAGES}
+        existingCount={cameraTarget === 'ocr' ? stagedImportFiles.length : 0}
+        onBatchCapture={(items) => {
+          if (cameraTarget === 'ocr') {
+            setStagedImportFiles((prev) => {
+              const remaining = Math.max(0, MAX_RECIPE_IMPORT_PAGES - prev.length);
+              const toAdd = items.slice(0, remaining).map((prepared, idx) => ({
+                id: `stg_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+                fileName: `Recipe Photo ${prev.length + idx + 1}.jpg`,
+                mimeType: prepared.mimeType,
+                imageBase64: prepared.imageBase64,
+              }));
+              return [...prev, ...toAdd];
+            });
+            return;
+          }
+          if (cameraTarget === 'append_ocr') {
+            const targetId = appendTargetIdRef.current;
+            appendTargetIdRef.current = null;
+            if (!targetId || items.length === 0) return;
+            void appendPreparedPagesToRecipe(
+              targetId,
+              items.map((prepared, idx) => ({
+                fileName: `Appended Page ${idx + 1}.jpg`,
+                mimeType: prepared.mimeType,
+                imageBase64: prepared.imageBase64,
+              }))
+            );
+          }
+        }}
+        onCapture={async (prepared) => {
+          if (cameraTarget === 'ocr') {
+            setStagedImportFiles((prev) => {
+              if (prev.length >= MAX_RECIPE_IMPORT_PAGES) return prev;
+              return [
+                ...prev,
+                {
+                  id: `stg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                  fileName: `Recipe Photo ${prev.length + 1}.jpg`,
+                  mimeType: prepared.mimeType,
+                  imageBase64: prepared.imageBase64,
+                },
+              ];
+            });
+            return;
+          }
+          if (cameraTarget === 'append_ocr') {
+            const targetId = appendTargetIdRef.current;
+            appendTargetIdRef.current = null;
+            if (!targetId) return;
+            void appendPreparedPagesToRecipe(targetId, [
               {
-                id: `stg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                fileName: `Recipe Photo ${prev.length + 1}.jpg`,
+                fileName: 'Appended Page 1.jpg',
                 mimeType: prepared.mimeType,
                 imageBase64: prepared.imageBase64,
               },
-            ];
-          });
+            ]);
+            return;
+          }
+
+          setIsSavingDishPhoto(true);
+          try {
+            const compressed = await compressBase64DishPhoto(
+              prepared.imageBase64,
+              prepared.mimeType || 'image/jpeg'
+            );
+            if (!isMountedRef.current || !compressed) {
+              throw new Error('Could not compress captured dish photo.');
+            }
+            if (cameraTarget === 'editor_photo') {
+              setCustomDraft((prev) => ({ ...prev, photoUrl: compressed }));
+              showActionToast({ message: 'Dish photo attached', tone: 'success' });
+            } else if (focusedRecipeTarget?.source === 'book') {
+              const saved = savedRecipeById.get(focusedRecipeTarget.id);
+              if (saved) {
+                handleAssignReaderPhoto(saved, compressed);
+              }
+            }
+          } catch (err) {
+            if (isMountedRef.current) {
+              showActionToast({
+                message:
+                  err instanceof Error ? err.message : 'Could not save captured dish photo.',
+                tone: 'error',
+              });
+            }
+          } finally {
+            if (isMountedRef.current) {
+              setIsSavingDishPhoto(false);
+            }
+          }
         }}
         onClose={() => setRecipeCameraOpen(false)}
       />

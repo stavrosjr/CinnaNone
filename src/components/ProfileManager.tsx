@@ -26,6 +26,7 @@ import {
   subscribeOffCredentials,
   type OffCredentials,
 } from '../lib/offAuth';
+import { useBackHandler } from '../lib/useBackNavigation';
 import type {
   DietaryPreference,
   MeasurementUnitDefault,
@@ -67,6 +68,10 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   const [showNewProfileModal, setShowNewProfileModal] = useState(false);
   const [showAddCustomModal, setShowAddCustomModal] = useState(false);
   const [showOffAccountModal, setShowOffAccountModal] = useState(false);
+
+  useBackHandler(showNewProfileModal, () => setShowNewProfileModal(false), 30);
+  useBackHandler(showAddCustomModal, () => setShowAddCustomModal(false), 30);
+  useBackHandler(showOffAccountModal, () => setShowOffAccountModal(false), 30);
 
   const [customName, setCustomName] = useState('');
   const [customKind, setCustomKind] = useState<TriggerKind>('intolerance');
@@ -368,11 +373,11 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       {isFirstRunSetup && onCompleteFirstRunSetup && (
         <section
           aria-label="First-run allergen setup"
-          className="rounded-3xl bg-[#E7F2EC]/80 border border-[#146C43]/35 p-4 flex flex-wrap items-center justify-between gap-3 shadow-2xs"
+          className="rounded-3xl bg-[#E7F2EC]/80 border border-[#146C43]/35 p-3.5 flex flex-wrap items-center justify-between gap-2.5 shadow-2xs"
         >
           <div className="min-w-0 space-y-0.5">
             <h2 className="text-sm font-extrabold text-[#1E2421] font-display">
@@ -394,7 +399,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
       )}
 
       {/* Profile Switcher */}
-      <section className="bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-3">
+      <section className="bg-white rounded-3xl p-3.5 sm:p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div>
             <h2 className="text-lg font-extrabold text-[#1E2421] tracking-tight font-display">
@@ -477,12 +482,12 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
       </section>
 
       {/* Expandable Allergens & Intolerances (Elevated near top, expanded on 1st run, collapsed afterward) */}
-      <section className="bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-4">
+      <section className="bg-white rounded-3xl p-3.5 sm:p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-3">
         <button
           type="button"
           onClick={() => setIsAllergensExpanded((prev) => !prev)}
           aria-expanded={isAllergensExpanded}
-          className="w-full min-h-[48px] flex items-center justify-between gap-3 text-left"
+          className="w-full min-h-[44px] flex items-center justify-between gap-3 text-left"
         >
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-2 flex-wrap">
@@ -500,7 +505,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
             </p>
           </div>
 
-          <span className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E4DDD0] text-xs font-bold text-[#146C43] inline-flex items-center gap-1 whitespace-nowrap shrink-0">
+          <span className="min-h-[36px] px-3 py-1 rounded-xl bg-[#FAF7F2] border border-[#E4DDD0] text-xs font-bold text-[#146C43] inline-flex items-center gap-1 whitespace-nowrap shrink-0">
             <span>{isAllergensExpanded ? 'Hide' : 'Select'}</span>
             {isAllergensExpanded ? (
               <ChevronUp className="w-4 h-4" />
@@ -511,8 +516,8 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
         </button>
 
         {isAllergensExpanded && (
-          <div className="pt-3 border-t border-[#F1ECE3] space-y-4">
-            <div className="space-y-3">
+          <div className="pt-3 border-t border-[#F1ECE3] space-y-3">
+            <div className="space-y-2.5">
               <div>
                 <h4 className="text-xs font-extrabold uppercase tracking-wider text-[#1E2421]">
                   Food Allergens &amp; Intolerances
@@ -522,16 +527,16 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                 </p>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 items-start">
+              <div className="rounded-2xl border border-[#EAE4D9] overflow-hidden divide-y divide-[#F1ECE3] md:border-0 md:rounded-none md:overflow-visible md:divide-y-0 md:grid md:grid-cols-2 md:gap-2 md:items-start">
                 {foodPresetTriggers.map((trigger) => {
                   const isExpanded = expandedTriggerId === trigger.id;
                   return (
                     <div
                       key={trigger.id}
-                      className={`rounded-xl border p-2.5 transition-colors ${
+                      className={`p-2.5 md:rounded-xl md:border transition-colors ${
                         trigger.enabled
-                          ? 'border-[#146C43]/40 bg-[#E7F2EC]/55'
-                          : 'border-[#EAE4D9] bg-[#FAF7F2]'
+                          ? 'md:border-[#146C43]/40 bg-[#E7F2EC]/55'
+                          : 'md:border-[#EAE4D9] bg-[#FAF7F2]'
                       }`}
                     >
                       <button
@@ -629,16 +634,16 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                   </p>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 items-start">
+                <div className="rounded-2xl border border-[#EAE4D9] overflow-hidden divide-y divide-[#F1ECE3] md:border-0 md:rounded-none md:overflow-visible md:divide-y-0 md:grid md:grid-cols-2 md:gap-2 md:items-start">
                   {nonFoodPresetTriggers.map((trigger) => {
                     const isExpanded = expandedTriggerId === trigger.id;
                     return (
                       <div
                         key={trigger.id}
-                        className={`rounded-xl border p-2.5 transition-colors ${
+                        className={`p-2.5 md:rounded-xl md:border transition-colors ${
                           trigger.enabled
-                            ? 'border-[#146C43]/40 bg-[#E7F2EC]/55'
-                            : 'border-[#EAE4D9] bg-[#FAF7F2]'
+                            ? 'md:border-[#146C43]/40 bg-[#E7F2EC]/55'
+                            : 'md:border-[#EAE4D9] bg-[#FAF7F2]'
                         }`}
                       >
                         <button
@@ -748,7 +753,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
               </div>
 
               {customTriggers.length > 0 && (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 items-start">
+                <div className="rounded-2xl border border-[#EAE4D9] overflow-hidden divide-y divide-[#F1ECE3] md:border-0 md:rounded-none md:overflow-visible md:divide-y-0 md:grid md:grid-cols-2 md:gap-2 md:items-start">
                   {customTriggers.map((trigger) => {
                     const isEditingTerms = editingCustomId === trigger.id;
                     const localExtra = getSuggestedAliasesForIngredient(trigger.name).filter(
@@ -764,10 +769,10 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                     return (
                       <div
                         key={trigger.id}
-                        className={`p-2.5 rounded-xl border space-y-2 ${
+                        className={`p-2.5 md:rounded-xl md:border space-y-2 ${
                           trigger.enabled
-                            ? 'border-[#146C43]/40 bg-[#E7F2EC]/60'
-                            : 'border-[#EAE4D9] bg-[#FAF7F2]'
+                            ? 'md:border-[#146C43]/40 bg-[#E7F2EC]/60'
+                            : 'md:border-[#EAE4D9] bg-[#FAF7F2]'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
@@ -902,10 +907,10 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
       </section>
 
       {/* Flattened Preferences: Dietary & Recipe Measurements */}
-      <section className="bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9]">
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+      <section className="bg-white rounded-3xl p-3.5 sm:p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9]">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 items-start">
           {/* Dietary Requirement + Matching Switches */}
-          <div className="space-y-3">
+          <div className="space-y-2.5">
             <div className="space-y-1.5">
               <h3 className="text-xs font-extrabold text-[#1E2421]">
                 Dietary Preference
@@ -1020,7 +1025,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                       : 'text-[#646E68] hover:text-[#1E2421]'
                   }`}
                 >
-                  UK Metric (g, ml, °C)
+                  UK (g, ml, °C)
                 </button>
                 <button
                   type="button"
@@ -1098,7 +1103,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md bg-white rounded-3xl p-5 border border-[#EAE4D9] shadow-2xl space-y-4"
+            className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white rounded-3xl p-5 border border-[#EAE4D9] shadow-2xl space-y-4"
           >
             <div className="flex items-center justify-between gap-2">
               <h3
@@ -1168,7 +1173,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg max-h-[88vh] overflow-y-auto bg-white rounded-3xl p-5 border border-[#EAE4D9] shadow-2xl space-y-4"
+            className="w-full max-w-lg max-h-[88dvh] overflow-y-auto bg-white rounded-3xl p-5 border border-[#EAE4D9] shadow-2xl space-y-4"
           >
             <div className="flex items-center justify-between gap-2">
               <div>
@@ -1333,7 +1338,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md bg-white rounded-3xl p-5 border border-[#EAE4D9] shadow-2xl space-y-4"
+            className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white rounded-3xl p-5 border border-[#EAE4D9] shadow-2xl space-y-4"
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2.5">

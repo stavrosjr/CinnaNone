@@ -568,6 +568,7 @@ service cloud.firestore {
           'cookTimeMinutes',
           'servings',
           'bookStatus',
+          'rating',
           'category',
           'source',
           'sourceUrl',
@@ -591,7 +592,8 @@ service cloud.firestore {
         && data.prepTimeMinutes is int && data.prepTimeMinutes >= 0 && data.prepTimeMinutes <= 360
         && data.cookTimeMinutes is int && data.cookTimeMinutes >= 0 && data.cookTimeMinutes <= 480
         && data.servings is int && data.servings >= 1 && data.servings <= 24
-        && data.bookStatus in ['favourite', 'try_later']
+        && data.bookStatus in ['saved', 'favourite', 'try_later']
+        && (!('rating' in data) || (data.rating is int && data.rating >= 0 && data.rating <= 5))
         && (!('category' in data) || data.category in [
           'Mains & Dinners',
           'Pasta & Rice',
@@ -616,6 +618,15 @@ service cloud.firestore {
         && data.notes is string && data.notes.size() <= 400
         && data.savedAt is timestamp
         && data.updatedAt == request.time;
+    }
+
+    function isValidRecipePhotoUrl(val) {
+      return val is string
+        && (
+          val == ''
+          || (val.size() <= 500 && val.matches('^https://.*'))
+          || (val.size() <= 140000 && val.matches('^data:image/(jpeg|jpg|png|webp);base64,.*'))
+        );
     }
 
     function isValidSharedRecipe(data, shareId) {
@@ -652,6 +663,7 @@ service cloud.firestore {
           'stepVariations',
           'originalSteps',
           'notes',
+          'photoUrl',
           'sharedAt'
         ])
         && isValidId(data.shareId)
@@ -682,6 +694,7 @@ service cloud.firestore {
         && (!('stepVariations' in data) || isValidStringList(data.stepVariations, 30))
         && isValidStringList(data.originalSteps, 30)
         && data.notes is string && data.notes.size() <= 400
+        && (!('photoUrl' in data) || isValidRecipePhotoUrl(data.photoUrl))
         && data.sharedAt is timestamp;
     }
 
@@ -903,7 +916,9 @@ service cloud.firestore {
         && data.kind in ['prefs', 'profile', 'scan', 'pantry', 'shopping', 'restock', 'recipe']
         && data.clientUpdatedAt is int && data.clientUpdatedAt >= 0
         && data.deleted is bool
-        && data.payload is string && data.payload.size() <= 32000
+        && data.payload is string
+        && ((data.kind == 'recipe' && data.payload.size() <= 180000)
+          || (data.kind != 'recipe' && data.payload.size() <= 32000))
         && data.updatedAt == request.time;
     }
 
@@ -1191,6 +1206,7 @@ service cloud.firestore {
             'cookTimeMinutes',
             'servings',
             'bookStatus',
+            'rating',
             'category',
             'source',
             'sourceUrl',
@@ -1257,7 +1273,8 @@ service cloud.firestore {
           'steps',
           'stepVariations',
           'originalSteps',
-          'notes'
+          'notes',
+          'photoUrl'
         ]);
       allow delete: if isVerifiedOwner(existing().ownerUid) && isValidId(shareId);
     }

@@ -18,6 +18,7 @@ import {
   User as UserIcon,
   X,
 } from 'lucide-react';
+import { ActionToastHost } from './components/ActionToastHost';
 import { APP_TOUR_STEPS, AppTourModal, type TourTab } from './components/AppTourModal';
 import { BarcodeScanner, type ScannerInputMode } from './components/BarcodeScanner';
 import { ChangelogModal } from './components/ChangelogModal';
@@ -47,6 +48,7 @@ import {
   deleteFamilyListFromCloud,
   deleteFamilyListItemFromCloud,
   fetchFamilyInviteFromCloud,
+  fetchFamilyListItemsFromCloud,
   fetchSharedRecipeFromCloud,
   importRecipeChecklistToFamilyList,
   joinFamilyListWithInviteInCloud,
@@ -84,9 +86,14 @@ import {
   type CloudSyncWriteEnvelope,
   type ParsedCloudSyncRecord,
 } from './lib/unifiedSync';
-import { classifyRecipeCategory, decodeSharedRecipeUrlParam } from './lib/recipeUtils';
+import {
+  classifyRecipeCategory,
+  decodeSharedRecipeUrlParam,
+  formatCopycatTitle,
+} from './lib/recipeUtils';
 import { fetchRestockItemPrices } from './lib/restockPrices';
 import { scrollPageToTop } from './lib/scrollUtils';
+import { useBackHandler, useTabBackNavigation } from './lib/useBackNavigation';
 import {
   buildInitialRestockItem,
   buildInitialShoppingListItem,
@@ -285,6 +292,13 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>(() =>
     loadPersistedTab(initialFirstRunSetup)
   );
+  const [tabHistory, setTabHistory] = useState<AppTab[]>(() => [
+    loadPersistedTab(initialFirstRunSetup),
+  ]);
+  const tabHistoryRef = useRef<AppTab[]>(tabHistory);
+  tabHistoryRef.current = tabHistory;
+  const prevTrackedTabRef = useRef<AppTab>(activeTab);
+  const isSteppingBackTabRef = useRef(false);
   const [scanInputMode, setScanInputMode] = useState<ScannerInputMode>(() => {
     try {
       return sessionStorage.getItem(ACTIVE_TAB_SESSION_KEY) === 'text' ? 'paste' : 'barcode';
@@ -344,6 +358,13 @@ export default function App() {
     section: 'buy_again' | 'shopping_list' | 'watch';
     nonce: number;
   } | null>(null);
+  const [pendingSharedShopText, setPendingSharedShopText] = useState<{
+    text: string;
+    nonce: number;
+  } | null>(null);
+  const handleConsumePendingSharedShopText = useCallback(() => {
+    setPendingSharedShopText(null);
+  }, []);
 
   // Persistent Cooking Timers state
   const [cookingTimers, setCookingTimers] = useState<CookingTimer[]>(() => loadCookingTimers());
@@ -870,7 +891,7 @@ export default function App() {
         setSharedModalError(null);
         setSharedModalRecipe({
           ...decoded,
-          bookStatus: 'try_later',
+          bookStatus: 'saved',
           source: 'url',
           savedAt: now,
           updatedAt: now,
@@ -902,6 +923,42 @@ export default function App() {
     setFamilyInviteModalOpen(true);
     setPendingShopSection({ section: 'shopping_list', nonce: Date.now() });
     setActiveTab('shop');
+  }, []);
+
+  // Detect incoming PWA Web Share Target params (?share_text=...&share_title=...&share_url=...) from WhatsApp/SMS/Notes
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const sharedTitle = params.get('share_title')?.trim() || '';
+    const sharedText = params.get('share_text')?.trim() || '';
+    const sharedUrl = params.get('share_url')?.trim() || '';
+    if (!sharedTitle && !sharedText && !sharedUrl) return;
+
+    const combined = [sharedTitle, sharedText, sharedUrl]
+      .filter((part, idx, arr) => Boolean(part) && arr.indexOf(part) === idx)
+      .join('\n')
+      .slice(0, 4000);
+
+    try {
+      params.delete('share_title');
+      params.delete('share_text');
+      params.delete('share_url');
+      const qs = params.toString();
+      window.history.replaceState(
+        {},
+        '',
+        `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`
+      );
+    } catch {
+      // Ignore history errors
+    }
+
+    if (combined) {
+      const nonce = Date.now();
+      setPendingSharedShopText({ text: combined, nonce });
+      setPendingShopSection({ section: 'shopping_list', nonce });
+      setActiveTab('shop');
+    }
   }, []);
 
   // Load family invite details once signed in
@@ -2034,6 +2091,28 @@ export default function App() {
     [authUser, recordSyncMutation, pushEnvelopesForUser]
   );
 
+  const migratedCopycatIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const toRename = recipeBook.filter((r) => {
+      if (migratedCopycatIdsRef.current.has(r.id)) return false;
+      const isCopycat = r.source === 'copycat' || r.category === 'Copycat Recipes';
+      if (!isCopycat) return false;
+      const nextTitle = formatCopycatTitle(r.title);
+      return Boolean(nextTitle) && nextTitle !== r.title;
+    });
+    if (toRename.length === 0) return;
+
+    const nowIso = new Date().toISOString();
+    for (const r of toRename) {
+      migratedCopycatIdsRef.current.add(r.id);
+      handleSaveRecipeToBook({
+        ...r,
+        title: formatCopycatTitle(r.title),
+        updatedAt: nowIso,
+      });
+    }
+  }, [recipeBook, handleSaveRecipeToBook]);
+
   const handleSaveSharedRecipe = useCallback(
     (recipe: SavedRecipe, status: RecipeBookStatus) => {
       const now = new Date().toISOString();
@@ -2463,6 +2542,35 @@ export default function App() {
     pushEnvelopesForUser(authUser?.uid, envelopes);
   }, [authUser, recordSyncMutation, pushEnvelopesForUser]);
 
+  const handleRemoveRestockItems = useCallback(
+    (itemIds: string[]) => {
+      const idSet = new Set(itemIds);
+      if (idSet.size === 0) return;
+
+      const nowMs = Date.now();
+      const envelopes: CloudSyncWriteEnvelope[] = Array.from(idSet).map((id) => {
+        const recId = restockRecordId(id);
+        recordSyncMutation({
+          recordId: recId,
+          kind: 'restock',
+          timestampMs: nowMs,
+          deleted: true,
+        });
+        return {
+          recordId: recId,
+          kind: 'restock',
+          clientUpdatedAt: nowMs,
+          deleted: true,
+          payload: '{}',
+        };
+      });
+
+      setRestockList((prev) => prev.filter((item) => !idSet.has(item.id)));
+      pushEnvelopesForUser(authUser?.uid, envelopes);
+    },
+    [authUser, recordSyncMutation, pushEnvelopesForUser]
+  );
+
   const fetchAndApplyRestockPriceInBackground = useCallback(
     (target: RestockItem) => {
       const controller = new AbortController();
@@ -2568,58 +2676,14 @@ export default function App() {
     );
   }, [currentProduct, restockList]);
 
-  // Wrap Recipe Checklist additions so newly added recipe ingredients also mirror into the owner's Central Family List
+  // Update Personal recipe checklist strictly on the local/personal list (never auto-mirror to Family List)
   const handleRecipeChecklistChange = useCallback(
     (updater: React.SetStateAction<RecipeChecklistItem[]>) => {
       const prev = localRecipeChecklistRef.current;
       const next = typeof updater === 'function' ? updater(prev) : updater;
       setRecipeChecklist(next);
-
-      if (!authUser) return;
-      const ownerCentralList =
-        activeFamilyListRef?.role === 'owner'
-          ? activeFamilyListRef
-          : joinedFamilyListsRef.current.find((l) => l.role === 'owner') || null;
-      if (!ownerCentralList) return;
-
-      const prevIds = new Set(prev.map((c) => c.id));
-      const additions = next.filter((c) => !prevIds.has(c.id));
-      if (additions.length === 0) return;
-
-      const existingKeys = new Set(
-        familyItemsRef.current
-          .filter((i) => i.addedByUid === authUser.uid)
-          .map((i) => i.name.trim().toLowerCase().replace(/\s+/g, ' '))
-      );
-
-      for (const added of additions) {
-        const key = added.name.trim().toLowerCase().replace(/\s+/g, ' ');
-        if (!key || existingKeys.has(key)) continue;
-        existingKeys.add(key);
-        const nowIso = new Date().toISOString();
-        void upsertFamilyListItemToCloud(ownerCentralList.listId, {
-          listId: ownerCentralList.listId,
-          itemId: `fam_${authUser.uid.slice(0, 8)}_${added.id}`,
-          ownerUid: ownerCentralList.ownerUid,
-          addedByUid: authUser.uid,
-          addedByName: ownerCentralList.displayName,
-          addedByColor: ownerCentralList.colorKey,
-          name: added.name,
-          amount: added.amount || '',
-          note: '',
-          recipeTitle: added.recipeTitle || 'Recipe',
-          checked: Boolean(added.checked),
-          checkedByName: '',
-          priceQuotes: added.priceQuotes,
-          priceCheckedAt: added.priceCheckedAt || '',
-          matchedProductTitle: added.matchedProductTitle || '',
-          matchedPackSize: added.matchedPackSize || '',
-          createdAt: added.addedAt || nowIso,
-          updatedAt: nowIso,
-        });
-      }
     },
-    [authUser, activeFamilyListRef]
+    []
   );
 
   const handleCreateFamilyList = useCallback(
@@ -2747,22 +2811,62 @@ export default function App() {
   );
 
   const handleImportPersonalToFamily = useCallback(
-    async (listRef: JoinedFamilyListRef, mode: 'copy' | 'move' = 'copy') => {
+    async (
+      listRef: JoinedFamilyListRef,
+      mode: 'copy' | 'move' = 'copy',
+      selection?: {
+        restockIds?: string[];
+        checklistIds?: string[];
+        existingItemsOverride?: FamilyListItem[];
+      }
+    ) => {
       if (!authUser) return 0;
+
+      const restockIdSet = selection?.restockIds ? new Set(selection.restockIds) : null;
+      const checklistIdSet = selection?.checklistIds ? new Set(selection.checklistIds) : null;
+
+      const restockToImport = restockIdSet
+        ? localRestockListRef.current.filter((r) => restockIdSet.has(r.id))
+        : localRestockListRef.current;
+      const checklistToImport = checklistIdSet
+        ? localRecipeChecklistRef.current.filter((c) => checklistIdSet.has(c.id))
+        : localRecipeChecklistRef.current;
+
+      const existingItems =
+        selection?.existingItemsOverride ??
+        (activeFamilyListRef?.listId === listRef.listId
+          ? familyItemsRef.current
+          : await fetchFamilyListItemsFromCloud(
+              listRef.listId,
+              authUser.uid,
+              listRef.role === 'owner'
+            ));
+
       const count = await importRecipeChecklistToFamilyList({
         uid: authUser.uid,
         listRef,
-        checklist: localRecipeChecklistRef.current,
-        restockItems: localRestockListRef.current,
-        existingItems: familyItemsRef.current,
+        checklist: checklistToImport,
+        restockItems: restockToImport,
+        existingItems,
       });
+
       if (mode === 'move') {
-        handleClearAllRestock();
-        setRecipeChecklist([]);
+        if (selection) {
+          if (restockToImport.length > 0) {
+            handleRemoveRestockItems(restockToImport.map((r) => r.id));
+          }
+          if (checklistToImport.length > 0) {
+            const movedChecklistIds = new Set(checklistToImport.map((c) => c.id));
+            setRecipeChecklist((prev) => prev.filter((c) => !movedChecklistIds.has(c.id)));
+          }
+        } else {
+          handleClearAllRestock();
+          setRecipeChecklist([]);
+        }
       }
       return count;
     },
-    [authUser, handleClearAllRestock]
+    [authUser, activeFamilyListRef, handleClearAllRestock, handleRemoveRestockItems]
   );
 
   const handleExportFamilyToPersonal = useCallback(
@@ -2782,7 +2886,7 @@ export default function App() {
           priceCheckedAt: fi.priceCheckedAt || '',
           priceStatus: fi.priceStatus,
           matchedProductTitle: fi.matchedProductTitle,
-          bought: false,
+          bought: Boolean(fi.checked),
         });
         if (!fi.priceQuotes || fi.priceQuotes.length === 0) {
           fetchAndApplyRestockPriceInBackground(added);
@@ -2908,6 +3012,62 @@ export default function App() {
     }
   }, [isFirstRunSetup, activeTab]);
 
+  useEffect(() => {
+    if (prevTrackedTabRef.current === activeTab) {
+      isSteppingBackTabRef.current = false;
+      return;
+    }
+    prevTrackedTabRef.current = activeTab;
+    if (isSteppingBackTabRef.current) {
+      isSteppingBackTabRef.current = false;
+      return;
+    }
+    setTabHistory((prev) => {
+      if (prev[prev.length - 1] === activeTab) return prev;
+      const next = [...prev, activeTab];
+      const trimmed = next.length > 12 ? next.slice(next.length - 12) : next;
+      tabHistoryRef.current = trimmed;
+      return trimmed;
+    });
+  }, [activeTab]);
+
+  const handleStepBackTab = useCallback(() => {
+    if (isFirstRunSetup) return;
+    const current = tabHistoryRef.current;
+    if (current.length <= 1) return;
+    const next = current.slice(0, -1);
+    const targetTab = next[next.length - 1];
+    tabHistoryRef.current = next;
+    setTabHistory(next);
+    if (targetTab && targetTab !== prevTrackedTabRef.current) {
+      isSteppingBackTabRef.current = true;
+      setActiveTab(targetTab);
+    }
+  }, [isFirstRunSetup]);
+
+  useTabBackNavigation(isFirstRunSetup ? 0 : tabHistory.length - 1, handleStepBackTab);
+  useBackHandler(profileMenuOpen, () => setProfileMenuOpen(false), 10);
+  useBackHandler(
+    isResultOpen,
+    () => {
+      clearModalSession();
+      setIsResultOpen(false);
+    },
+    30
+  );
+  useBackHandler(
+    sharedModalOpen,
+    () => {
+      setSharedModalOpen(false);
+      setSharedModalRecipe(null);
+      setSharedModalError(null);
+    },
+    30
+  );
+  useBackHandler(familyInviteModalOpen, handleCloseFamilyInviteModal, 30);
+  useBackHandler(tourOpen, () => handleCloseTour(), 30);
+  useBackHandler(changelogOpen, () => setChangelogOpen(false), 30);
+
   const activeTriggers = activeProfile.triggers.filter((t) => t.enabled);
 
   const needsDetailsCount = useMemo(() => {
@@ -2994,11 +3154,11 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#EFECE6] text-[#1E2421] flex justify-center items-start sm:p-3 lg:p-6">
-      <div className="w-full max-w-md sm:max-w-6xl min-h-screen sm:min-h-[calc(100vh-1.5rem)] lg:min-h-[calc(100vh-3rem)] bg-[#FAF7F2] sm:rounded-[28px] lg:rounded-[36px] sm:shadow-[0_12px_40px_rgba(30,36,33,0.08)] sm:border sm:border-[#E4DFD5] flex flex-col overflow-x-clip relative">
+    <div className="min-h-dvh w-full max-w-full bg-[#EFECE6] text-[#1E2421] flex justify-center items-start sm:p-3 lg:p-6 overflow-x-clip">
+      <div className="w-full max-w-none sm:max-w-6xl xl:max-w-7xl min-h-dvh sm:min-h-[calc(100dvh-1.5rem)] lg:min-h-[calc(100dvh-3rem)] bg-[#FAF7F2] sm:rounded-[28px] lg:rounded-[36px] sm:shadow-[0_12px_40px_rgba(30,36,33,0.08)] sm:border sm:border-[#E4DFD5] flex flex-col overflow-x-clip relative">
         {/* Sticky Top App Header + Active Cooking Timers Strip */}
         <div className="sticky top-0 z-30 sm:rounded-t-[28px] lg:rounded-t-[36px] overflow-x-clip">
-          <header className="bg-[#FAF7F2]/95 backdrop-blur-md border-b border-[#EAE4D9] px-4 py-3 sm:py-2 lg:px-6 lg:py-3 flex items-center justify-between gap-2">
+          <header className="bg-[#FAF7F2]/95 backdrop-blur-md border-b border-[#EAE4D9] pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-4 sm:py-2 lg:px-6 lg:py-3 flex items-center justify-between gap-2">
             <button
               type="button"
               onClick={() => handleSelectTab('scan')}
@@ -3253,8 +3413,8 @@ export default function App() {
             aria-label="Primary side navigation"
             className={`hidden sm:flex sm:flex-col sm:justify-between sm:w-20 lg:w-52 shrink-0 border-r border-[#EAE4D9] bg-white/85 backdrop-blur-md px-2 lg:px-3 py-3 gap-3 sm:sticky overflow-y-auto sm:rounded-bl-[28px] lg:rounded-bl-[36px] ${
               cookingTimers.length > 0
-                ? 'sm:top-[92px] lg:top-[100px] sm:h-[calc(100vh-116px)] lg:h-[calc(100vh-148px)]'
-                : 'sm:top-[51px] lg:top-[59px] sm:h-[calc(100vh-75px)] lg:h-[calc(100vh-107px)]'
+                ? 'sm:top-[92px] lg:top-[100px] sm:h-[calc(100dvh-116px)] lg:h-[calc(100dvh-148px)]'
+                : 'sm:top-[51px] lg:top-[59px] sm:h-[calc(100dvh-75px)] lg:h-[calc(100dvh-107px)]'
             }`}
           >
             <div className="flex flex-col gap-1.5">
@@ -3326,23 +3486,10 @@ export default function App() {
                 );
               })}
             </div>
-
-            <div className="pt-2.5 border-t border-[#EAE4D9] flex flex-col gap-1.5">
-              <button
-                type="button"
-                onClick={handleOpenTour}
-                className="min-h-[44px] px-1.5 lg:px-3 py-2 rounded-2xl flex flex-col lg:flex-row items-center justify-center lg:justify-start gap-1 lg:gap-2.5 text-[#646E68] hover:text-[#1E2421] hover:bg-[#FAF7F2] transition-colors"
-              >
-                <Compass className="w-4 h-4 text-[#C85A28] shrink-0" />
-                <span className="text-[10px] lg:text-xs font-semibold whitespace-nowrap truncate">
-                  Tour
-                </span>
-              </button>
-            </div>
           </aside>
 
           {/* Main Scrollable Content */}
-          <main className="flex-1 min-w-0 px-4 pt-3.5 pb-24 sm:px-5 sm:pt-4 sm:pb-6 lg:px-6 space-y-3.5">
+          <main className="flex-1 min-w-0 px-3 sm:px-5 lg:px-6 pt-3 pb-24 sm:pb-6 space-y-3">
           {authNotice && (
             <div
               role="status"
@@ -3375,17 +3522,17 @@ export default function App() {
 
           {/* Streamlined Scan Front Page */}
           {activeTab === 'scan' && (
-            <div className="space-y-3.5">
+            <div className="space-y-3">
               <section
                 ref={scanSectionRef}
                 aria-label="Scan"
-                className="bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-3.5"
+                className="bg-white rounded-3xl p-3 sm:p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-2.5"
               >
-                {/* Merged Top Header: Title + Active Profile Switcher & Triggers */}
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <h1 className="text-lg font-extrabold text-[#1E2421] tracking-tight font-display">
+                {/* Unified Top Header: Title + Profile Switcher + Compact Edit */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <h1 className="text-lg font-extrabold text-[#1E2421] tracking-tight font-display whitespace-nowrap">
                         Scan
                       </h1>
                       {profiles.length > 1 && (
@@ -3393,7 +3540,7 @@ export default function App() {
                           aria-label="Switch active dietary profile"
                           value={activeProfile.id}
                           onChange={(e) => handleSelectProfile(e.target.value)}
-                          className="font-extrabold text-[#146C43] bg-[#FAF7F2] border border-[#E4DDD0] rounded-lg px-2 py-0.5 cursor-pointer outline-none text-xs"
+                          className="max-w-[180px] min-h-[32px] font-bold text-[#146C43] bg-[#FAF7F2] border border-[#DDD6C9] rounded-xl px-2 py-0.5 cursor-pointer outline-none text-xs truncate"
                         >
                           {profiles.map((p) => (
                             <option key={p.id} value={p.id}>
@@ -3403,40 +3550,40 @@ export default function App() {
                         </select>
                       )}
                     </div>
-                    <p className="text-xs text-[#646E68] leading-snug">
-                      <span className="font-semibold text-[#1E2421]">{activeProfile.name}</span>
-                      {activeProfile.dietaryPreference &&
-                        activeProfile.dietaryPreference !== 'none' && (
-                          <>
-                            {' · '}
-                            <span className="font-semibold text-[#146C43]">
-                              {activeProfile.dietaryPreference === 'vegan'
-                                ? 'Vegan'
-                                : 'Vegetarian'}
-                            </span>
-                          </>
-                        )}
-                      {' · '}
-                      {activeTriggers.length > 0
-                        ? activeTriggers.map((t) => t.name).join(' · ')
-                        : 'No triggers active'}
-                    </p>
-                  </div>
 
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('profile')}
-                    className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#E4DDD0] text-xs font-bold text-[#146C43] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                  >
-                    <SlidersHorizontal className="w-3.5 h-3.5" />
-                    Edit
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('profile')}
+                      className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#DDD6C9] text-xs font-bold text-[#146C43] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                      <span>Edit</span>
+                    </button>
+                  </div>
+                  <p className="text-xs text-[#646E68] leading-snug truncate">
+                    <span className="font-semibold text-[#1E2421]">{activeProfile.name}</span>
+                    {activeProfile.dietaryPreference &&
+                      activeProfile.dietaryPreference !== 'none' && (
+                        <>
+                          {' · '}
+                          <span className="font-semibold text-[#146C43]">
+                            {activeProfile.dietaryPreference === 'vegan'
+                              ? 'Vegan'
+                              : 'Vegetarian'}
+                          </span>
+                        </>
+                      )}
+                    {' · '}
+                    {activeTriggers.length > 0
+                      ? activeTriggers.map((t) => t.name).join(' · ')
+                      : 'No triggers active'}
+                  </p>
                 </div>
 
                 {/* Single Unified Search & Barcode Bar */}
                 <form onSubmit={handleUnifiedLookupSubmit} className="space-y-1.5">
                   <div className="flex items-center gap-2">
-                    <div className="relative flex-1">
+                    <div className="relative flex-1 min-w-0">
                       <Search className="w-4 h-4 text-[#8C948F] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
                         type="search"
@@ -3477,9 +3624,9 @@ export default function App() {
 
                 {/* Streamlined Scan Inputs: Camera/Label/Paste (with Search Results when active) */}
                 <div
-                  className={`pt-3.5 border-t border-[#F1ECE3] ${
+                  className={`pt-3 border-t border-[#F1ECE3] ${
                     isScanSearchActive
-                      ? 'flex flex-col sm:grid sm:grid-cols-12 sm:gap-5 sm:items-start gap-4'
+                      ? 'flex flex-col sm:grid sm:grid-cols-12 sm:gap-5 sm:items-start gap-3.5'
                       : ''
                   }`}
                 >
@@ -3552,7 +3699,6 @@ export default function App() {
               onDeleteScan={handleDeleteScan}
               onClearAllScans={handleClearAllScans}
               onGoToScanner={() => setActiveTab('scan')}
-              onStartTour={handleOpenTour}
               onUpdateProduct={handleUpdateProduct}
               likedBarcodes={likedBarcodes}
               onToggleLikeProduct={handleToggleHistoryLikeProduct}
@@ -3601,6 +3747,8 @@ export default function App() {
               onRemoveShoppingListItem={handleRemoveShoppingListItem}
               onUpdateShoppingListSnapshot={handleUpdateShoppingListSnapshot}
               requestedSection={pendingShopSection}
+              pendingSharedText={pendingSharedShopText}
+              onConsumePendingSharedText={handleConsumePendingSharedShopText}
               onGoToHistory={() => setActiveTab('history')}
             />
           )}
@@ -3613,6 +3761,13 @@ export default function App() {
               shoppingList={shoppingList}
               checklist={recipeChecklist}
               onChangeChecklist={handleRecipeChecklistChange}
+              restockList={restockList}
+              onUpdateRestockItem={handleUpdateRestockItem}
+              onRemoveRestockItem={handleRemoveRestockItem}
+              activeFamilyList={activeFamilyListRef}
+              familyItems={familyItems}
+              onUpsertFamilyItem={handleUpsertFamilyItem}
+              onDeleteFamilyItem={handleDeleteFamilyItem}
               recipeBook={recipeBook}
               defaultMeasurementUnit={defaultMeasurementUnit}
               onChangeDefaultMeasurementUnit={handleChangeDefaultMeasurementUnit}
@@ -3678,7 +3833,7 @@ export default function App() {
         {/* Bottom Navigation Bar (Portrait Mobile Only) */}
         <nav
           aria-label="Primary navigation"
-          className="sm:hidden sticky bottom-0 z-30 bg-white/95 backdrop-blur-md border-t border-[#EAE4D9] px-1.5 py-1.5 flex items-end justify-around gap-1"
+          className="sm:hidden sticky bottom-0 z-30 bg-white/95 backdrop-blur-md border-t border-[#EAE4D9] pt-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))] pl-[max(0.375rem,env(safe-area-inset-left))] pr-[max(0.375rem,env(safe-area-inset-right))] flex items-end justify-around gap-1"
         >
           {navItems.map(({ id, label, Icon, badge }) => {
             const isActive = activeTab === id;
@@ -3857,6 +4012,7 @@ export default function App() {
           onClose={() => setChangelogOpen(false)}
         />
       </div>
+      <ActionToastHost />
       <OfflineIndicator />
     </div>
   );

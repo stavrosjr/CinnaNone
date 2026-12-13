@@ -483,7 +483,13 @@
         },
         "bookStatus": {
           "type": "string",
-          "enum": ["favourite", "try_later"]
+          "enum": ["saved", "favourite", "try_later"]
+        },
+        "rating": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5,
+          "description": "Optional user star rating (1-5 stars; 0 or omitted means unrated)."
         },
         "category": {
           "type": "string",
@@ -646,6 +652,11 @@
         "notes": {
           "type": "string",
           "maxLength": 400
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 140000,
+          "description": "Optional sanitized dish photo: empty string when hidden, https:// URL (<= 500 chars), or compressed inline raster data:image/(jpeg|jpg|png|webp);base64,... (<= 140,000 chars)."
         },
         "sharedAt": {
           "type": "string",
@@ -1142,7 +1153,8 @@
         },
         "payload": {
           "type": "string",
-          "maxLength": 32000
+          "maxLength": 180000,
+          "description": "JSON-serialized entity payload (max 180000 bytes for recipe records with optional compressed dish photo, 32000 bytes for all other record kinds)."
         },
         "updatedAt": {
           "type": "string",

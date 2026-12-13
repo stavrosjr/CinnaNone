@@ -25,6 +25,10 @@
   html,
   body {
     overflow-anchor: none;
+    max-width: 100%;
+    overflow-x: clip;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
   }
 
   html {
@@ -37,6 +41,14 @@
   h1, h2, h3, .font-display {
     font-family: var(--font-display);
   }
+}
+
+/* Prevent iOS/iPadOS WebKit focus auto-zoom without enlarging Android Chrome or desktop controls */
+html.ios-device input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]),
+html.ios-device textarea,
+html.ios-device select {
+  font-size: 16px;
+  line-height: 1.4;
 }
 
 .tabular-nums {

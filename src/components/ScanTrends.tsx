@@ -170,9 +170,9 @@ export const ScanTrends: React.FC<ScanTrendsProps> = ({
 
   if (rows.length === 0) {
     return (
-      <section className="bg-white rounded-2xl p-5 border border-[#EAE4D9] shadow-xs text-center space-y-1.5">
-        <div className="w-10 h-10 rounded-xl bg-[#FAF7F2] text-[#146C43] flex items-center justify-center mx-auto">
-          <BarChart3 className="w-5 h-5" />
+      <section className="bg-white rounded-2xl p-4 border border-[#EAE4D9] shadow-xs text-center space-y-1.5">
+        <div className="w-9 h-9 rounded-xl bg-[#FAF7F2] text-[#146C43] flex items-center justify-center mx-auto">
+          <BarChart3 className="w-4 h-4" />
         </div>
         <h3 className="text-sm font-bold text-[#1E2421]">Scan Trends</h3>
         <p className="text-xs text-[#646E68] max-w-xs mx-auto">
@@ -185,7 +185,7 @@ export const ScanTrends: React.FC<ScanTrendsProps> = ({
   return (
     <section
       aria-label="Scan Trends"
-      className="bg-white rounded-3xl p-4 border border-[#EAE4D9] shadow-xs space-y-4"
+      className="bg-white rounded-3xl p-3.5 sm:p-4 border border-[#EAE4D9] shadow-xs space-y-3"
     >
       {/* Header + Time Range Segmented Filter */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -229,24 +229,24 @@ export const ScanTrends: React.FC<ScanTrendsProps> = ({
 
       {/* Compact KPI Strip */}
       <div className="grid grid-cols-3 gap-2">
-        <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-3">
+        <div className="rounded-2xl bg-[#FAF7F2] p-2.5">
           <span className="block text-[10px] font-semibold text-[#646E68] uppercase">Total</span>
-          <span className="block text-lg font-extrabold text-[#1E2421] tabular-nums">
+          <span className="block text-base sm:text-lg font-extrabold text-[#1E2421] tabular-nums">
             {summary.total}
           </span>
         </div>
 
-        <div className="rounded-2xl bg-[#E7F2EC] p-3">
+        <div className="rounded-2xl bg-[#E7F2EC] p-2.5">
           <span className="block text-[10px] font-semibold text-[#146C43] uppercase">Safe</span>
-          <span className="block text-lg font-extrabold text-[#146C43] tabular-nums">
+          <span className="block text-base sm:text-lg font-extrabold text-[#146C43] tabular-nums">
             {summary.safe}{' '}
             <span className="text-[11px] font-semibold opacity-80">({summary.safePct}%)</span>
           </span>
         </div>
 
-        <div className="rounded-2xl bg-[#C85A28]/12 p-3">
+        <div className="rounded-2xl bg-[#C85A28]/12 p-2.5">
           <span className="block text-[10px] font-semibold text-[#B04819] uppercase">Avoid</span>
-          <span className="block text-lg font-extrabold text-[#B04819] tabular-nums">
+          <span className="block text-base sm:text-lg font-extrabold text-[#B04819] tabular-nums">
             {summary.avoid}
           </span>
         </div>
@@ -254,13 +254,13 @@ export const ScanTrends: React.FC<ScanTrendsProps> = ({
 
       {/* Two Recharts Visualisations */}
       {rangedRows.length === 0 ? (
-        <div className="rounded-2xl bg-[#FAF7F2] p-4 text-center text-xs text-[#646E68]">
+        <div className="rounded-2xl bg-[#FAF7F2] p-3.5 text-center text-xs text-[#646E68]">
           No scans in this window. Switch to &ldquo;All&rdquo; to view older scans.
         </div>
       ) : (
-        <div className="space-y-3.5">
+        <div className="space-y-3">
           {/* Chart 1: Product Categories */}
-          <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-3.5 space-y-1.5">
+          <div className="rounded-2xl bg-[#FAF7F2] p-3 space-y-1">
             <div className="flex items-center justify-between gap-2">
               <h4 className="text-xs font-bold text-[#1E2421]">
                 Product Categories
@@ -279,7 +279,7 @@ export const ScanTrends: React.FC<ScanTrendsProps> = ({
               Tap a bar to filter your scan history
             </p>
 
-            <div className="h-[210px] w-full pt-1">
+            <div className="h-[195px] w-full pt-1">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart
                   data={categoryData}
@@ -348,7 +348,7 @@ export const ScanTrends: React.FC<ScanTrendsProps> = ({
           </div>
 
           {/* Chart 2: Safe vs Avoid Over Time */}
-          <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-3.5 space-y-1.5">
+          <div className="rounded-2xl bg-[#FAF7F2] p-3 space-y-1">
             <div>
               <h4 className="text-xs font-bold text-[#1E2421]">
                 Safe vs Avoid Over Time
@@ -358,7 +358,7 @@ export const ScanTrends: React.FC<ScanTrendsProps> = ({
               </p>
             </div>
 
-            <div className="h-[200px] w-full pt-1">
+            <div className="h-[190px] w-full pt-1">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart
                   data={timelineData}

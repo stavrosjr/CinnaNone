@@ -20,6 +20,7 @@ import {
   PRODUCT_TYPES,
 } from './allergenEngine';
 import { db } from './firebase';
+import { sanitizeRecipePhotoUrl } from './imageUtils';
 import { classifyRecipeCategory, normalizeRecipeCategory } from './recipeUtils';
 import {
   buildInitialRestockItem,
@@ -53,6 +54,7 @@ import type {
 } from '../types/allergen';
 
 const MAX_PAYLOAD_UTF8_BYTES = 31500;
+const MAX_RECIPE_PAYLOAD_UTF8_BYTES = 175000;
 const BATCH_CHUNK_SIZE = 25;
 const FALLBACK_CONCURRENCY = 5;
 
@@ -785,19 +787,34 @@ export function decodeRestockPayload(json: string): RestockItem | null {
 }
 
 export function encodeRecipePayload(recipe: SavedRecipe): string {
-  const build = (maxNoteLen: number, includeOriginalSteps: boolean) =>
+  const safePhoto = sanitizeRecipePhotoUrl(recipe.photoUrl);
+  const safeRating =
+    typeof recipe.rating === 'number' &&
+    Number.isFinite(recipe.rating) &&
+    Math.round(recipe.rating) >= 1 &&
+    Math.round(recipe.rating) <= 5
+      ? Math.round(recipe.rating)
+      : undefined;
+  const build = (maxNoteLen: number, includeOriginalSteps: boolean, includePhoto: boolean) =>
     JSON.stringify({
       ...recipe,
+      rating: safeRating,
+      photoUrl: includePhoto ? safePhoto : undefined,
       category: normalizeRecipeCategory(recipe.category) || classifyRecipeCategory(recipe),
       notes: recipe.notes ? recipe.notes.slice(0, maxNoteLen) : undefined,
       originalSteps: includeOriginalSteps ? recipe.originalSteps : undefined,
     });
-  let out = build(4000, true);
-  if (utf8ByteLength(out) <= MAX_PAYLOAD_UTF8_BYTES) return out;
-  out = build(1000, false);
-  if (utf8ByteLength(out) <= MAX_PAYLOAD_UTF8_BYTES) return out;
+  let out = build(4000, true, true);
+  if (utf8ByteLength(out) <= MAX_RECIPE_PAYLOAD_UTF8_BYTES) return out;
+  out = build(1000, false, true);
+  if (utf8ByteLength(out) <= MAX_RECIPE_PAYLOAD_UTF8_BYTES) return out;
+  // Last-resort trim if an exceptionally long recipe + photo still exceeds 175 KB
+  out = build(1000, false, false);
+  if (utf8ByteLength(out) <= MAX_RECIPE_PAYLOAD_UTF8_BYTES) return out;
   return JSON.stringify({
     ...recipe,
+    rating: safeRating,
+    photoUrl: undefined,
     category: normalizeRecipeCategory(recipe.category) || classifyRecipeCategory(recipe),
     notes: recipe.notes ? recipe.notes.slice(0, 400) : undefined,
     originalSteps: undefined,
@@ -835,7 +852,18 @@ export function decodeRecipePayload(json: string): SavedRecipe | null {
       ? raw.steps.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
       : [];
     const bookStatus: RecipeBookStatus =
-      raw.bookStatus === 'try_later' ? 'try_later' : 'favourite';
+      raw.bookStatus === 'favourite'
+        ? 'favourite'
+        : raw.bookStatus === 'try_later'
+          ? 'try_later'
+          : 'saved';
+    const rating =
+      typeof raw.rating === 'number' &&
+      Number.isFinite(raw.rating) &&
+      Math.round(raw.rating) >= 1 &&
+      Math.round(raw.rating) <= 5
+        ? Math.round(raw.rating)
+        : undefined;
     const source: SavedRecipeSource =
       raw.source === 'custom' ||
       raw.source === 'url' ||
@@ -860,9 +888,11 @@ export function decodeRecipePayload(json: string): SavedRecipe | null {
       steps: cleanSteps,
       stepVariations: Array.isArray(raw.stepVariations) ? raw.stepVariations : undefined,
       bookStatus,
+      rating,
       category: normalizeRecipeCategory(raw.category),
       source,
       sourceUrl: typeof raw.sourceUrl === 'string' ? raw.sourceUrl : undefined,
+      photoUrl: sanitizeRecipePhotoUrl(raw.photoUrl),
       hasNonUkOrigin: Boolean(raw.hasNonUkOrigin),
       originalTemperatureNote:
         typeof raw.originalTemperatureNote === 'string'
@@ -905,9 +935,10 @@ function enqueueEnvelopeWrite<T>(uid: string, recordId: string, task: () => Prom
 
 function buildFirestoreEnvelopeDoc(uid: string, env: CloudSyncWriteEnvelope) {
   const cleanId = sanitizeSyncId(env.recordId, 128);
+  const maxBytes = env.kind === 'recipe' ? 180000 : 32000;
   const safePayload = env.deleted
     ? '{}'
-    : typeof env.payload === 'string' && utf8ByteLength(env.payload) <= 32000
+    : typeof env.payload === 'string' && utf8ByteLength(env.payload) <= maxBytes
       ? env.payload
       : '{}';
 
@@ -1486,7 +1517,19 @@ export async function fetchLegacyCloudSnapshot(
           Array.isArray(data.originalSteps) && data.originalSteps.length > 0
             ? data.originalSteps.map(String)
             : undefined,
-        bookStatus: data.bookStatus === 'try_later' ? 'try_later' : 'favourite',
+        bookStatus:
+          data.bookStatus === 'favourite'
+            ? 'favourite'
+            : data.bookStatus === 'try_later'
+              ? 'try_later'
+              : 'saved',
+        rating:
+          typeof data.rating === 'number' &&
+          Number.isFinite(data.rating) &&
+          Math.round(data.rating) >= 1 &&
+          Math.round(data.rating) <= 5
+            ? Math.round(data.rating)
+            : undefined,
         category: normalizeRecipeCategory(data.category),
         source:
           data.source === 'custom' ||

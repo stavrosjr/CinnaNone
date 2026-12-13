@@ -1,4 +1,5 @@
 import { isNonFoodProduct } from './allergenEngine';
+import { sanitizeRecipePhotoUrl } from './imageUtils';
 import {
   RECIPE_CATEGORIES,
   type ProductData,
@@ -128,6 +129,93 @@ export function isGenericPlaceholderSwap(swap: string): boolean {
     lower === 'vegetarian alternative' ||
     lower === 'plant-based alternative'
   );
+}
+
+const UNICODE_FRACTION_MAP: Record<string, string> = {
+  '½': '1/2',
+  '¼': '1/4',
+  '¾': '3/4',
+  '⅓': '1/3',
+  '⅔': '2/3',
+  '⅛': '1/8',
+  '⅜': '3/8',
+  '⅝': '5/8',
+  '⅞': '7/8',
+};
+
+export function normalizeConversionCompareText(raw?: string): string {
+  if (typeof raw !== 'string') return '';
+  let text = raw.trim().toLowerCase();
+  if (!text) return '';
+  text = text.replace(/[½¼¾⅓⅔⅛⅜⅝⅞]/g, (ch) => ` ${UNICODE_FRACTION_MAP[ch] || ch} `);
+  return text
+    .replace(/×/g, 'x')
+    .replace(/\s+/g, ' ')
+    .replace(/[.,;:!?]+$/g, '')
+    .trim();
+}
+
+export function isGlossOnlyConversionNote(note?: string): boolean {
+  const cleaned = normalizeConversionCompareText(note);
+  if (!cleaned) return false;
+  return (
+    /^(?:uk\s+|british\s+)?(?:term|word|name)\s+for\b/i.test(cleaned) ||
+    /\bis\s+(?:the\s+)?(?:uk|british)\s+(?:term|word|name|spelling)\s+for\b/i.test(cleaned) ||
+    /^(?:already\s+(?:uk|metric)|same\s+(?:as|in\s+uk))\b/i.test(cleaned)
+  );
+}
+
+export function isMeaningfulIngredientConversion(
+  ing: Pick<
+    RecipeIngredientItem,
+    'item' | 'amount' | 'originalItem' | 'originalAmount' | 'ukEquivalentNote' | 'isUkConverted'
+  >
+): boolean {
+  if (!ing.isUkConverted) return false;
+
+  const curItem = normalizeConversionCompareText(ing.item);
+  const origItem = normalizeConversionCompareText(ing.originalItem);
+  const curAmount = normalizeConversionCompareText(ing.amount);
+  const origAmount = normalizeConversionCompareText(ing.originalAmount);
+
+  const hasItemDiff = Boolean(origItem) && origItem !== curItem;
+  const hasAmountDiff = Boolean(origAmount) && origAmount !== curAmount;
+
+  // When original text is present and neither item nor amount actually changed, suppress false-positive note
+  if ((origItem || origAmount) && !hasItemDiff && !hasAmountDiff) {
+    return false;
+  }
+
+  // If the note is purely explaining a British synonym ("UK term for cornstarch") without an actual item rename or unit change, suppress it
+  if (isGlossOnlyConversionNote(ing.ukEquivalentNote) && !hasItemDiff && !hasAmountDiff) {
+    return false;
+  }
+
+  return true;
+}
+
+export function hasMeaningfulRecipeConversion(recipe: {
+  ingredients: RecipeIngredientItem[];
+  steps?: string[];
+  originalSteps?: string[];
+  originalTemperatureNote?: string;
+}): boolean {
+  if (recipe.ingredients.some((i) => isMeaningfulIngredientConversion(i))) {
+    return true;
+  }
+  if (
+    recipe.originalTemperatureNote &&
+    /\b\d+\s*°?\s*F\b/i.test(recipe.originalTemperatureNote)
+  ) {
+    return true;
+  }
+  const curSteps = (recipe.steps || []).map((s) => normalizeConversionCompareText(s)).filter(Boolean);
+  const origSteps = (recipe.originalSteps || [])
+    .map((s) => normalizeConversionCompareText(s))
+    .filter(Boolean);
+  if (origSteps.length === 0) return false;
+  if (origSteps.length !== curSteps.length) return true;
+  return origSteps.some((step, idx) => step !== curSteps[idx]);
 }
 
 const VEGETARIAN_SUBSTITUTE_PHRASE =
@@ -456,13 +544,25 @@ function base64UrlToBytes(b64Url: string): Uint8Array {
   return bytes;
 }
 
-export function encodeSharedRecipeUrlParam(recipe: RecipeSuggestion & {
-  category?: RecipeCategory;
-  hasNonUkOrigin?: boolean;
-  originalTemperatureNote?: string;
-  originalSteps?: string[];
-  notes?: string;
-}): string {
+function sanitizeHttpsRecipePhotoUrl(raw: unknown): string | undefined {
+  const safe = sanitizeRecipePhotoUrl(raw);
+  if (!safe || !safe.startsWith('https://')) return undefined;
+  return safe;
+}
+
+export function encodeSharedRecipeUrlParam(
+  recipe: RecipeSuggestion & {
+    category?: RecipeCategory;
+    hasNonUkOrigin?: boolean;
+    originalTemperatureNote?: string;
+    originalSteps?: string[];
+    notes?: string;
+    photoUrl?: string;
+  },
+  options?: { includePhoto?: boolean }
+): string {
+  const safeHttpsPhoto =
+    options?.includePhoto !== false ? sanitizeHttpsRecipePhotoUrl(recipe.photoUrl) : undefined;
   const compact = {
     t: recipe.title.trim().slice(0, 120),
     s: (recipe.summary || '').trim().slice(0, 240),
@@ -473,6 +573,7 @@ export function encodeSharedRecipeUrlParam(recipe: RecipeSuggestion & {
     uk: Boolean(recipe.hasNonUkOrigin),
     tn: (recipe.originalTemperatureNote || '').trim().slice(0, 140),
     nt: (recipe.notes || '').trim().slice(0, 400),
+    ph: safeHttpsPhoto,
     ing: (recipe.ingredients || []).slice(0, 35).map((i) => ({
       i: i.item.trim().slice(0, 180),
       a: (i.amount || '').trim().slice(0, 60),
@@ -505,6 +606,7 @@ export function decodeSharedRecipeUrlParam(raw: string): (RecipeSuggestion & {
   originalTemperatureNote?: string;
   originalSteps?: string[];
   notes?: string;
+  photoUrl?: string;
 }) | null {
   try {
     if (!raw || raw.length > 24000) return null;
@@ -574,6 +676,7 @@ export function decodeSharedRecipeUrlParam(raw: string): (RecipeSuggestion & {
       originalTemperatureNote:
         typeof parsed.tn === 'string' && parsed.tn.trim() ? parsed.tn.trim().slice(0, 140) : undefined,
       notes: typeof parsed.nt === 'string' && parsed.nt.trim() ? parsed.nt.trim().slice(0, 400) : undefined,
+      photoUrl: typeof parsed.ph === 'string' ? sanitizeHttpsRecipePhotoUrl(parsed.ph) : undefined,
     };
   } catch {
     return null;
@@ -732,4 +835,26 @@ export function isCopycatRecipe(recipe: {
     /\bcopycat\b/i.test(recipe.title || '')
   );
 }
+
+export function formatCopycatTitle(rawTitle: string): string {
+  const trimmed = String(rawTitle || '').replace(/\s+/g, ' ').trim();
+  if (!trimmed) return '';
+
+  const base = trimmed
+    .replace(
+      /^(?:(?:homemade|diy)\s+)?copycat(?:\s+(?:recipe|version))?(?:\s+of|\s*[:\-–—])?\s+/i,
+      ''
+    )
+    .replace(/\s*\((?:(?:homemade|diy)\s+)?copycat(?:\s+(?:recipe|version))?\)\s*$/i, '')
+    .replace(/\s*(?:[-–—:]\s*)?(?:(?:homemade|diy)\s+)?copycat(?:\s+(?:recipe|version))?\s*$/i, '')
+    .trim();
+
+  if (!base) return trimmed.slice(0, 120);
+
+  const suffix = ' (Copycat)';
+  const maxBaseLen = 120 - suffix.length;
+  const boundedBase = base.length > maxBaseLen ? base.slice(0, maxBaseLen).trim() : base;
+  return `${boundedBase}${suffix}`;
+}
+
 

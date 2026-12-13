@@ -1,11 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Flame,
   Loader2,
   RefreshCw,
-  Sparkles,
 } from 'lucide-react';
 import {
   evaluateNutrition,
@@ -127,7 +127,7 @@ export const NutritionSection: React.FC<NutritionSectionProps> = ({
         <div className="flex items-center justify-between gap-2">
           <div>
             <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#1E2421]">
-              Nutrition &amp; UK Traffic Lights
+              Nutrition &amp; Traffic Lights
             </h3>
             <p className="text-[11px] text-[#646E68] mt-0.5">
               {backfillUnavailable
@@ -237,7 +237,7 @@ export const NutritionSection: React.FC<NutritionSectionProps> = ({
                 key={claim.label}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#E7F2EC] border border-[#146C43]/25 text-[#146C43] text-[11px] font-bold"
               >
-                <Sparkles className="w-3 h-3 shrink-0" />
+                <CheckCircle2 className="w-3 h-3 shrink-0" />
                 {claim.label}
               </span>
             ))}
@@ -343,7 +343,7 @@ export const NutritionSection: React.FC<NutritionSectionProps> = ({
                   {evaluated.hasFullPackColumn && (
                     <th className="py-2 px-2 text-right whitespace-nowrap">Full Pack</th>
                   )}
-                  <th className="py-2 pl-2 pr-3 text-right">UK Guide</th>
+                  <th className="py-2 pl-2 pr-3 text-right">Daily Guide</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#F1ECE3] text-xs">
@@ -406,10 +406,10 @@ export const NutritionSection: React.FC<NutritionSectionProps> = ({
           </div>
 
           <p className="text-[11px] text-[#646E68] leading-snug">
-            UK Food Standards Agency thresholds applied per {evaluated.effectiveBasis} (
+            Food Standards Agency thresholds applied per {evaluated.effectiveBasis} (
             {evaluated.isDrink ? 'drinks' : 'solid foods'}).
             {hasAnyPortionCap
-              ? ' *Rated High because a single declared serving exceeds the UK per-portion cap.'
+              ? ' *Rated High because a single declared serving exceeds the per-portion cap.'
               : ''}
           </p>
         </div>

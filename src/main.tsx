@@ -3,6 +3,16 @@ import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import './index.css';
 
+if (typeof navigator !== 'undefined' && typeof document !== 'undefined') {
+  const ua = navigator.userAgent || '';
+  const isIos =
+    /iP(?:hone|od|ad)/i.test(ua) ||
+    (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
+  if (isIos) {
+    document.documentElement.classList.add('ios-device');
+  }
+}
+
 // Tier 1 Google Maps Platform Demo Key Quota Defense
 (window as Window & { gm_authFailure?: () => void }).gm_authFailure = () => {
   window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));

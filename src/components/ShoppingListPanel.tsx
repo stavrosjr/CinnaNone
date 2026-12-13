@@ -1,28 +1,41 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeftRight,
   Check,
+  ChefHat,
   ChevronDown,
   ChevronUp,
+  ClipboardPaste,
   Cloud,
   Copy,
   Edit3,
   ExternalLink,
+  Heart,
+  History,
+  Image,
   Link2,
+  ListChecks,
   Loader2,
   LogOut,
+  MessageSquarePlus,
+  MessageSquareText,
   Minus,
   Package,
   Plus,
   RefreshCw,
+  Repeat,
   RotateCcw,
+  ScanLine,
   Search,
   Share2,
   ShoppingBasket,
+  Store,
   Trash2,
   UserMinus,
   Users,
   X,
 } from 'lucide-react';
+import { showActionToast } from '../lib/actionToast';
 import { fetchIngredientPricesCached } from '../lib/clientPriceCache';
 import {
   filterQuotesBySupermarkets,
@@ -36,7 +49,14 @@ import {
   getFamilyMemberColorStyle,
   MAIN_UK_SUPERMARKETS,
 } from '../lib/storage';
+import { useBackHandler } from '../lib/useBackNavigation';
 import { FamilyColorPicker } from './FamilyColorPicker';
+import {
+  FamilyListTransferModal,
+  type PersonalTransferSelection,
+  type TransferDirection,
+} from './FamilyListTransferModal';
+import { InShopScreen, type InShopItemEntry } from './InShopScreen';
 import type {
   FamilyInvite,
   FamilyListItem,
@@ -55,6 +75,7 @@ export interface ShoppingListPanelProps {
   onChangeChecklist: React.Dispatch<React.SetStateAction<RecipeChecklistItem[]>>;
   restockList: RestockItem[];
   onUpdateRestockItem: (itemId: string, patch: Partial<RestockItem>) => void;
+  onRestoreRestockItem?: (draft: Partial<RestockItem> & { name: string }) => RestockItem;
   onRemoveRestockItem: (itemId: string) => void;
   onClearBoughtRestock: () => void;
   onClearAllRestock: () => void;
@@ -113,13 +134,141 @@ export interface ShoppingListPanelProps {
   onDeleteFamilyItem: (listId: string, itemId: string) => Promise<void>;
   onImportPersonalToFamily: (
     listRef: JoinedFamilyListRef,
-    mode?: 'copy' | 'move'
+    mode?: 'copy' | 'move',
+    selection?: PersonalTransferSelection
   ) => Promise<number>;
   onExportFamilyToPersonal: (
     listRef: JoinedFamilyListRef,
     items: FamilyListItem[],
     mode: 'copy' | 'move'
   ) => Promise<number>;
+  onOpenQuickList?: () => void;
+  onOpenMessageImport?: (mode?: 'text' | 'screenshot') => void;
+  recentlyAddedIds?: Set<string>;
+}
+
+interface ShoppingSourceMeta {
+  isRecipe: boolean;
+  label: string;
+  Icon: React.ComponentType<{ className?: string }>;
+  toneClass: string;
+}
+
+function classifyShoppingSource(
+  rawSource: string | undefined,
+  entryKind?: 'family' | 'restock' | 'checklist'
+): ShoppingSourceMeta | null {
+  const label = (rawSource || '').trim();
+  if (!label) return null;
+
+  if (entryKind === 'checklist') {
+    return {
+      isRecipe: true,
+      label,
+      Icon: ChefHat,
+      toneClass: 'text-[#146C43]',
+    };
+  }
+
+  const lower = label.toLowerCase();
+
+  if (lower === 'quick list') {
+    return {
+      isRecipe: false,
+      label,
+      Icon: ListChecks,
+      toneClass: 'text-[#55605A]',
+    };
+  }
+  if (lower === 'shared message' || lower === 'whatsapp message' || lower === 'pasted list') {
+    return {
+      isRecipe: false,
+      label,
+      Icon: MessageSquareText,
+      toneClass: 'text-[#55605A]',
+    };
+  }
+  if (
+    lower === 'chat screenshot' ||
+    lower === 'whatsapp screenshot' ||
+    lower === 'screenshot'
+  ) {
+    return {
+      isRecipe: false,
+      label,
+      Icon: Image,
+      toneClass: 'text-[#55605A]',
+    };
+  }
+  if (lower === 'barcode scan' || /·\s*barcode scan$/i.test(lower)) {
+    return {
+      isRecipe: false,
+      label,
+      Icon: ScanLine,
+      toneClass: 'text-[#55605A]',
+    };
+  }
+  if (
+    lower === 'frequently bought' ||
+    lower === 'quick pick' ||
+    /·\s*quick pick$/i.test(lower)
+  ) {
+    return {
+      isRecipe: false,
+      label,
+      Icon: Repeat,
+      toneClass: 'text-[#55605A]',
+    };
+  }
+  if (
+    lower === 'price watch' ||
+    lower === 'custom price watch' ||
+    /·\s*price watch$/i.test(lower)
+  ) {
+    return {
+      isRecipe: false,
+      label,
+      Icon: Heart,
+      toneClass: 'text-[#9E3E14]',
+    };
+  }
+  if (lower === 'history' || lower === 'scan history' || /·\s*history$/i.test(lower)) {
+    return {
+      isRecipe: false,
+      label,
+      Icon: History,
+      toneClass: 'text-[#55605A]',
+    };
+  }
+  if (
+    lower === 'shopping list' ||
+    lower === 'shop' ||
+    lower === 'open food facts' ||
+    lower === 'supermarket search' ||
+    lower === 'product search' ||
+    lower === 'uk supermarket' ||
+    lower === 'uk supermarkets' ||
+    lower === 'saved offline' ||
+    lower === 'offline cache' ||
+    lower === 'local cache' ||
+    /·\s*(shop|open food facts|supermarkets?|supermarket search|product search|search|saved offline|offline cache|local cache|tesco|sainsbury'?s?|asda|morrisons|aldi|lidl|waitrose|ocado|co-?op|iceland|m&s)$/i.test(
+      lower
+    )
+  ) {
+    return {
+      isRecipe: false,
+      label,
+      Icon: ShoppingBasket,
+      toneClass: 'text-[#55605A]',
+    };
+  }
+
+  return {
+    isRecipe: true,
+    label,
+    Icon: ChefHat,
+    toneClass: 'text-[#146C43]',
+  };
 }
 
 interface UnifiedShoppingEntry {
@@ -188,6 +337,7 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
   onChangeChecklist,
   restockList,
   onUpdateRestockItem,
+  onRestoreRestockItem,
   onRemoveRestockItem,
   onClearBoughtRestock,
   onClearAllRestock,
@@ -220,6 +370,9 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
   onDeleteFamilyItem,
   onImportPersonalToFamily,
   onExportFamilyToPersonal,
+  onOpenQuickList,
+  onOpenMessageImport,
+  recentlyAddedIds,
 }) => {
   const [expandedPriceItemIds, setExpandedPriceItemIds] = useState<Set<string>>(new Set());
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
@@ -229,6 +382,7 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
   const [isRefreshingPrices, setIsRefreshingPrices] = useState(false);
   const [loadingPriceIds, setLoadingPriceIds] = useState<Set<string>>(new Set());
   const [contributorFilter, setContributorFilter] = useState<string>('all');
+  const [recipeFilter, setRecipeFilter] = useState<'all' | 'recipes' | string>('all');
 
   // Family setup & management UI state
   const [showFamilySetup, setShowFamilySetup] = useState(false);
@@ -255,6 +409,20 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
   const [isDeletingList, setIsDeletingList] = useState(false);
   const [isTransferring, setIsTransferring] = useState(false);
 
+  const [isInShopOpen, setIsInShopOpen] = useState(false);
+  const [transferModal, setTransferModal] = useState<{
+    isOpen: boolean;
+    direction: TransferDirection;
+    targetFamilyListId: string | null;
+  }>({
+    isOpen: false,
+    direction: 'personal_to_family',
+    targetFamilyListId: null,
+  });
+  const [quickTransferEntryId, setQuickTransferEntryId] = useState<string | null>(null);
+  const [quickTransferTargetId, setQuickTransferTargetId] = useState<string>('');
+  const [isQuickTransferring, setIsQuickTransferring] = useState(false);
+
   const isMountedRef = useRef(true);
   const fetchingPriceIdsRef = useRef<Set<string>>(new Set());
   const priceFetchControllersRef = useRef<Set<AbortController>>(new Set());
@@ -270,11 +438,20 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
   const isFamilyMode = Boolean(activeFamilyList && isSignedIn && currentUid);
   const isCentralOwner = Boolean(activeFamilyList && activeFamilyList.role === 'owner');
 
+  useBackHandler(showFamilySetup && isSignedIn, () => setShowFamilySetup(false), 30);
+  useBackHandler(
+    showManageFamily && isFamilyMode && Boolean(activeFamilyList),
+    () => setShowManageFamily(false),
+    30
+  );
+
   useEffect(() => {
     setContributorFilter('all');
+    setRecipeFilter('all');
     setConfirmLeaveList(false);
     setConfirmDeleteList(false);
     setConfirmClearAll(false);
+    setQuickTransferEntryId(null);
     setFamilyActionMessage(null);
     if (activeFamilyList) {
       setEditingTitleDraft(activeFamilyList.title);
@@ -460,12 +637,69 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
     return Array.from(counts.values());
   }, [isFamilyMode, isCentralOwner, familyMembers, unifiedItems, currentUid]);
 
-  const filteredItems = useMemo(() => {
-    if (!isFamilyMode || !isCentralOwner || contributorFilter === 'all') {
-      return unifiedItems;
+  const sourceFilterOptions = useMemo(() => {
+    const map = new Map<string, { title: string; count: number; isRecipe: boolean }>();
+    for (const item of unifiedItems) {
+      const meta = classifyShoppingSource(item.recipeTitle, item.kind);
+      if (!meta) continue;
+      const existing = map.get(meta.label);
+      if (existing) {
+        existing.count += 1;
+        if (meta.isRecipe) existing.isRecipe = true;
+      } else {
+        map.set(meta.label, { title: meta.label, count: 1, isRecipe: meta.isRecipe });
+      }
     }
-    return unifiedItems.filter((item) => item.addedByUid === contributorFilter);
-  }, [unifiedItems, isFamilyMode, isCentralOwner, contributorFilter]);
+    return Array.from(map.values()).sort(
+      (a, b) => b.count - a.count || a.title.localeCompare(b.title)
+    );
+  }, [unifiedItems]);
+
+  const recipeSourceOptions = useMemo(
+    () => sourceFilterOptions.filter((o) => o.isRecipe),
+    [sourceFilterOptions]
+  );
+
+  const listSourceOptions = useMemo(
+    () => sourceFilterOptions.filter((o) => !o.isRecipe),
+    [sourceFilterOptions]
+  );
+
+  const totalRecipeItemCount = useMemo(
+    () =>
+      unifiedItems.filter((item) => Boolean(classifyShoppingSource(item.recipeTitle, item.kind)?.isRecipe))
+        .length,
+    [unifiedItems]
+  );
+
+  useEffect(() => {
+    if (recipeFilter === 'recipes' && totalRecipeItemCount === 0) {
+      setRecipeFilter('all');
+      return;
+    }
+    if (
+      recipeFilter !== 'all' &&
+      recipeFilter !== 'recipes' &&
+      !sourceFilterOptions.some((o) => o.title === recipeFilter)
+    ) {
+      setRecipeFilter('all');
+    }
+  }, [recipeFilter, sourceFilterOptions, totalRecipeItemCount]);
+
+  const filteredItems = useMemo(() => {
+    let list = unifiedItems;
+    if (isFamilyMode && isCentralOwner && contributorFilter !== 'all') {
+      list = list.filter((item) => item.addedByUid === contributorFilter);
+    }
+    if (recipeFilter === 'recipes') {
+      list = list.filter((item) =>
+        Boolean(classifyShoppingSource(item.recipeTitle, item.kind)?.isRecipe)
+      );
+    } else if (recipeFilter !== 'all') {
+      list = list.filter((item) => (item.recipeTitle?.trim() || '') === recipeFilter);
+    }
+    return list;
+  }, [unifiedItems, isFamilyMode, isCentralOwner, contributorFilter, recipeFilter]);
 
   const uncheckedItems = useMemo(
     () => filteredItems.filter((item) => !item.checked),
@@ -519,7 +753,7 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
           typeof item.loyaltyPrice === 'number' && item.loyaltyPrice > 0
             ? item.loyaltyPrice
             : item.bestPrice;
-        fallbackStoreName = item.bestStoreName || 'Best UK price';
+        fallbackStoreName = item.bestStoreName || 'Best price';
         fallbackLoyaltyScheme =
           item.loyaltyPrice && item.loyaltyScheme ? item.loyaltyScheme : undefined;
       }
@@ -554,37 +788,119 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
   }, [uncheckedItems, quotesById]);
 
   const toggleItemChecked = (entry: UnifiedShoppingEntry) => {
+    const nextChecked = !entry.checked;
     if (entry.kind === 'family' && activeFamilyList && entry.rawFamily) {
-      const nextChecked = !entry.rawFamily.checked;
-      void onUpsertFamilyItem(activeFamilyList.listId, {
-        ...entry.rawFamily,
+      const prevFamily = entry.rawFamily;
+      const targetListId = activeFamilyList.listId;
+      void onUpsertFamilyItem(targetListId, {
+        ...prevFamily,
         checked: nextChecked,
         checkedByName: nextChecked ? activeFamilyList.displayName : '',
         updatedAt: new Date().toISOString(),
       });
+      if (nextChecked) {
+        showActionToast({
+          message: `Crossed off "${entry.name}"`,
+          tone: 'neutral',
+          durationMs: 3200,
+          undoLabel: 'Undo',
+          onUndo: () => {
+            void onUpsertFamilyItem(targetListId, {
+              ...prevFamily,
+              checked: false,
+              checkedByName: '',
+              updatedAt: new Date().toISOString(),
+            });
+          },
+        });
+      }
       return;
     }
 
     if (entry.kind === 'restock' && entry.rawRestock) {
-      onUpdateRestockItem(entry.rawRestock.id, { bought: !entry.rawRestock.bought });
+      const itemId = entry.rawRestock.id;
+      onUpdateRestockItem(itemId, { bought: nextChecked });
+      if (nextChecked) {
+        showActionToast({
+          message: `Crossed off "${entry.name}"`,
+          tone: 'neutral',
+          durationMs: 3200,
+          undoLabel: 'Undo',
+          onUndo: () => {
+            onUpdateRestockItem(itemId, { bought: false });
+          },
+        });
+      }
       return;
     }
 
     onChangeChecklist((prev) =>
-      prev.map((item) => (item.id === entry.id ? { ...item, checked: !item.checked } : item))
+      prev.map((item) => (item.id === entry.id ? { ...item, checked: nextChecked } : item))
     );
+    if (nextChecked) {
+      showActionToast({
+        message: `Crossed off "${entry.name}"`,
+        tone: 'neutral',
+        durationMs: 3200,
+        undoLabel: 'Undo',
+        onUndo: () => {
+          onChangeChecklist((prev) =>
+            prev.map((item) => (item.id === entry.id ? { ...item, checked: false } : item))
+          );
+        },
+      });
+    }
   };
 
   const removeItem = (entry: UnifiedShoppingEntry) => {
     if (entry.kind === 'family' && activeFamilyList && entry.rawFamily) {
-      void onDeleteFamilyItem(activeFamilyList.listId, entry.rawFamily.itemId);
+      const removedFamily = entry.rawFamily;
+      const targetListId = activeFamilyList.listId;
+      void onDeleteFamilyItem(targetListId, removedFamily.itemId);
+      showActionToast({
+        message: `Removed "${entry.name}"`,
+        tone: 'neutral',
+        undoLabel: 'Undo',
+        onUndo: () => {
+          void onUpsertFamilyItem(targetListId, {
+            ...removedFamily,
+            updatedAt: new Date().toISOString(),
+          });
+        },
+      });
       return;
     }
     if (entry.kind === 'restock' && entry.rawRestock) {
-      onRemoveRestockItem(entry.rawRestock.id);
+      const removedRestock = entry.rawRestock;
+      onRemoveRestockItem(removedRestock.id);
+      if (onRestoreRestockItem) {
+        showActionToast({
+          message: `Removed "${entry.name}"`,
+          tone: 'neutral',
+          undoLabel: 'Undo',
+          onUndo: () => {
+            onRestoreRestockItem(removedRestock);
+          },
+        });
+      }
       return;
     }
+    const removedChecklist = entry.rawPersonal;
     onChangeChecklist((prev) => prev.filter((item) => item.id !== entry.id));
+    if (removedChecklist) {
+      showActionToast({
+        message: `Removed "${entry.name}"`,
+        tone: 'neutral',
+        undoLabel: 'Undo',
+        onUndo: () => {
+          onChangeChecklist((prev) =>
+            prev.some((item) => item.id === removedChecklist.id)
+              ? prev
+              : [removedChecklist, ...prev]
+          );
+        },
+      });
+    }
   };
 
   const updateEntryQuantity = (entry: UnifiedShoppingEntry, nextQty: number) => {
@@ -841,6 +1157,10 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
         try {
           await navigator.clipboard.writeText(url);
           setCopiedInviteCode(created.inviteCode);
+          showActionToast({
+            message: 'Invite link created and copied',
+            tone: 'success',
+          });
           window.setTimeout(() => setCopiedInviteCode(null), 2500);
         } catch {
           // Clipboard may require explicit click below
@@ -856,6 +1176,10 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
     try {
       await navigator.clipboard.writeText(url);
       setCopiedInviteCode(invite.inviteCode);
+      showActionToast({
+        message: 'Invite link copied to clipboard',
+        tone: 'success',
+      });
       window.setTimeout(() => setCopiedInviteCode(null), 2500);
     } catch {
       setFamilyActionMessage(url);
@@ -938,39 +1262,32 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
   const anyRefreshingPrices = isRefreshingPrices || isRefreshingRestock;
 
   return (
-    <section className="space-y-3">
-      {/* Family Sharing Header & Switcher */}
-      <div className="rounded-3xl bg-white border border-[#EAE4D9] p-3.5 space-y-2.5 shadow-[0_4px_20px_rgba(30,36,33,0.04)]">
+    <section className="space-y-2">
+      {/* Compact Family Sharing Header & Switcher */}
+      <div className="rounded-2xl bg-white border border-[#EAE4D9] px-3 py-2 shadow-[0_2px_12px_rgba(30,36,33,0.03)]">
         {!isSignedIn || joinedFamilyLists.length === 0 ? (
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <div className="min-w-0 flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-[#E7F2EC] text-[#146C43] flex items-center justify-center shrink-0">
-                <Users className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs font-extrabold text-[#1E2421]">
-                  Family Shared Lists
-                </div>
-                <p className="text-[11px] text-[#646E68] truncate">
-                  Share a list so family members add items together.
-                </p>
-              </div>
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0 flex items-center gap-2">
+              <Users className="w-4 h-4 text-[#146C43] shrink-0" />
+              <span className="text-xs font-bold text-[#1E2421] truncate">
+                Family Shared Lists
+              </span>
             </div>
 
             {!isSignedIn ? (
               <button
                 type="button"
                 onClick={onSignIn}
-                className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#FAF7F2] hover:bg-[#E7F2EC] border border-[#DDD6C9] text-xs font-bold text-[#146C43] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                className="min-h-[34px] px-2.5 py-1 rounded-xl bg-[#FAF7F2] hover:bg-[#E7F2EC] border border-[#DDD6C9] text-[11px] font-bold text-[#146C43] inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
               >
                 <Cloud className="w-3.5 h-3.5" />
-                Sign In to Share
+                <span>Sign In to Share</span>
               </button>
             ) : (
               <button
                 type="button"
                 onClick={() => setShowFamilySetup(true)}
-                className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#146C43] hover:bg-[#198251] text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                className="min-h-[34px] px-2.5 py-1 rounded-xl bg-[#146C43] hover:bg-[#198251] text-white text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>New Family List</span>
@@ -978,13 +1295,13 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
             )}
           </div>
         ) : (
-          <div className="space-y-2.5">
+          <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0 flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-[#E7F2EC] text-[#146C43] flex items-center justify-center shrink-0">
-                  <Users className="w-4 h-4" />
+              <div className="min-w-0 flex items-center gap-2">
+                <div className="w-7 h-7 rounded-lg bg-[#E7F2EC] text-[#146C43] flex items-center justify-center shrink-0">
+                  <Users className="w-3.5 h-3.5" />
                 </div>
-                <div className="min-w-0">
+                <div className="min-w-0 leading-tight">
                   <div className="text-xs font-extrabold text-[#1E2421] truncate">
                     {activeFamilyList
                       ? activeFamilyList.role === 'owner'
@@ -992,54 +1309,77 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                         : `${activeFamilyList.title} · My List`
                       : 'Personal Shopping List'}
                   </div>
-                  <div className="text-[11px] text-[#646E68] truncate">
+                  <div className="text-[10px] text-[#646E68] truncate">
                     {activeFamilyList
                       ? activeFamilyList.role === 'owner'
-                        ? `Central list · ${familyMembers.length} ${familyMembers.length === 1 ? 'member' : 'members'}`
-                        : `As ${activeFamilyList.displayName} · Feeds central list`
+                        ? `Central · ${familyMembers.length} ${familyMembers.length === 1 ? 'member' : 'members'}`
+                        : `As ${activeFamilyList.displayName} · ${familyMembers.length} ${familyMembers.length === 1 ? 'member' : 'members'}`
                       : 'Private & cloud-synced'}
                   </div>
                 </div>
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
+                {joinedFamilyLists.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTransferModal({
+                        isOpen: true,
+                        direction:
+                          isFamilyMode && personalTotalCount === 0
+                            ? 'family_to_personal'
+                            : isFamilyMode && exportableFamilyItems.length > 0
+                              ? 'family_to_personal'
+                              : 'personal_to_family',
+                        targetFamilyListId:
+                          activeFamilyList?.listId || joinedFamilyLists[0]?.listId || null,
+                      })
+                    }
+                    aria-label="Copy or move individual items between Personal and Family lists"
+                    className="min-h-[34px] px-2.5 py-1 rounded-xl bg-[#FAF7F2] hover:bg-[#E7F2EC] border border-[#DDD6C9] text-[11px] font-bold text-[#146C43] inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                  >
+                    <ArrowLeftRight className="w-3 h-3" />
+                    <span>Transfer</span>
+                  </button>
+                )}
                 {activeFamilyList ? (
                   <button
                     type="button"
                     onClick={() => setShowManageFamily(true)}
                     aria-label={`Edit ${activeFamilyList.title}`}
-                    className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#FAF7F2] hover:bg-[#E7F2EC] border border-[#DDD6C9] text-xs font-bold text-[#146C43] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                    className="min-h-[34px] px-2.5 py-1 rounded-xl bg-[#FAF7F2] hover:bg-[#E7F2EC] border border-[#DDD6C9] text-[11px] font-bold text-[#146C43] inline-flex items-center gap-1 whitespace-nowrap transition-colors"
                   >
-                    <Edit3 className="w-3.5 h-3.5" />
+                    <Edit3 className="w-3 h-3" />
                     <span>Edit</span>
                   </button>
                 ) : (
                   <button
                     type="button"
                     onClick={() => setShowFamilySetup(true)}
-                    className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#146C43] hover:bg-[#198251] text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                    className="min-h-[34px] px-2.5 py-1 rounded-xl bg-[#146C43] hover:bg-[#198251] text-white text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
                   >
-                    <Plus className="w-3.5 h-3.5" />
+                    <Plus className="w-3 h-3" />
                     <span>New Family List</span>
                   </button>
                 )}
               </div>
             </div>
 
-            {/* Clear List Switcher Tabs */}
+            {/* Compact List Switcher Tabs */}
             <div
               role="tablist"
               aria-label="Switch between shopping lists"
-              className="flex items-center gap-1.5 overflow-x-auto pb-1 pt-2 border-t border-[#F1ECE3] no-scrollbar"
+              className="flex items-center gap-1.5 overflow-x-auto pt-1.5 border-t border-[#F1ECE3] no-scrollbar"
             >
               <button
                 type="button"
                 role="tab"
                 aria-selected={activeFamilyListId === null}
                 onClick={() => onSelectFamilyListId(null)}
-                className={`min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-extrabold transition-colors whitespace-nowrap shrink-0 tabular-nums inline-flex items-center gap-1.5 ${
+                className={`min-h-[32px] px-2.5 py-1 rounded-lg border text-[11px] font-extrabold transition-colors whitespace-nowrap shrink-0 tabular-nums inline-flex items-center gap-1 ${
                   activeFamilyListId === null
-                    ? 'bg-[#1E2421] border-[#1E2421] text-white shadow-2xs'
+                    ? 'bg-[#1E2421] border-[#1E2421] text-white'
                     : 'bg-[#FAF7F2] border-[#E4DDD0] text-[#4B544F] hover:border-[#1E2421]/35 hover:text-[#1E2421]'
                 }`}
               >
@@ -1055,14 +1395,14 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                     role="tab"
                     aria-selected={isSelected}
                     onClick={() => onSelectFamilyListId(listRef.listId)}
-                    className={`min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-extrabold transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+                    className={`min-h-[32px] px-2.5 py-1 rounded-lg border text-[11px] font-extrabold transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
                       isSelected
-                        ? 'bg-[#146C43] border-[#146C43] text-white shadow-2xs'
+                        ? 'bg-[#146C43] border-[#146C43] text-white'
                         : 'bg-[#FAF7F2] border-[#E4DDD0] text-[#4B544F] hover:border-[#146C43]/45 hover:text-[#1E2421]'
                     }`}
                   >
                     <span
-                      className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/60"
+                      className="w-2 h-2 rounded-full shrink-0 border border-white/60"
                       style={{ backgroundColor: listSwatch.swatchHex }}
                     />
                     <span className="truncate max-w-[140px]">{listRef.title}</span>
@@ -1075,7 +1415,6 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
             </div>
           </div>
         )}
-
       </div>
 
       {/* Create New Family List Modal */}
@@ -1091,7 +1430,7 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
             }
           }}
         >
-          <div className="w-full max-w-md bg-white rounded-[28px] border border-[#E4DFD5] shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
+          <div className="w-full max-w-md bg-white rounded-[28px] border border-[#E4DFD5] shadow-2xl overflow-hidden flex flex-col max-h-[88dvh]">
             <div className="px-4 py-3 border-b border-[#EAE4D9] bg-[#FAF7F2] flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <Users className="w-4 h-4 text-[#146C43] shrink-0" />
@@ -1213,7 +1552,7 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
             }
           }}
         >
-          <div className="w-full max-w-lg bg-white rounded-[28px] border border-[#E4DFD5] shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
+          <div className="w-full max-w-lg bg-white rounded-[28px] border border-[#E4DFD5] shadow-2xl overflow-hidden flex flex-col max-h-[88dvh]">
             <div className="px-4 py-3 border-b border-[#EAE4D9] bg-[#FAF7F2] flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
                 <Edit3 className="w-4 h-4 text-[#146C43] shrink-0" />
@@ -1473,7 +1812,23 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                           : `${personalTotalCount} in Personal`}
                         )
                       </span>
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isTransferring}
+                          onClick={() => {
+                            setShowManageFamily(false);
+                            setTransferModal({
+                              isOpen: true,
+                              direction: 'personal_to_family',
+                              targetFamilyListId: activeFamilyList.listId,
+                            });
+                          }}
+                          className="min-h-[36px] px-3 py-1 rounded-lg bg-[#146C43] hover:bg-[#198251] disabled:opacity-55 text-white text-xs font-bold whitespace-nowrap inline-flex items-center gap-1"
+                        >
+                          <ListChecks className="w-3.5 h-3.5" />
+                          <span>Choose Items…</span>
+                        </button>
                         <button
                           type="button"
                           disabled={isTransferring}
@@ -1490,9 +1845,9 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                               setIsTransferring(false);
                             }
                           }}
-                          className="min-h-[36px] px-3 py-1 rounded-lg bg-[#E7F2EC] hover:bg-[#D5E9DE] disabled:opacity-55 text-[#146C43] text-xs font-bold whitespace-nowrap"
+                          className="min-h-[36px] px-2.5 py-1 rounded-lg bg-[#E7F2EC] hover:bg-[#D5E9DE] disabled:opacity-55 text-[#146C43] text-xs font-bold whitespace-nowrap"
                         >
-                          Copy to Family
+                          Copy All
                         </button>
                         <button
                           type="button"
@@ -1510,9 +1865,9 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                               setIsTransferring(false);
                             }
                           }}
-                          className="min-h-[36px] px-3 py-1 rounded-lg bg-[#146C43] hover:bg-[#198251] disabled:opacity-55 text-white text-xs font-bold whitespace-nowrap"
+                          className="min-h-[36px] px-2.5 py-1 rounded-lg bg-white hover:bg-[#EFEAE1] disabled:opacity-55 border border-[#DDD6C9] text-[#1E2421] text-xs font-bold whitespace-nowrap"
                         >
-                          Move to Family
+                          Move All
                         </button>
                       </div>
                     </div>
@@ -1524,7 +1879,23 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                         {activeFamilyList.title} → Personal ({exportableFamilyItems.length}{' '}
                         {exportableFamilyItems.length === 1 ? 'item' : 'items'})
                       </span>
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isTransferring}
+                          onClick={() => {
+                            setShowManageFamily(false);
+                            setTransferModal({
+                              isOpen: true,
+                              direction: 'family_to_personal',
+                              targetFamilyListId: activeFamilyList.listId,
+                            });
+                          }}
+                          className="min-h-[36px] px-3 py-1 rounded-lg bg-[#1E2421] hover:bg-[#2F3733] disabled:opacity-55 text-white text-xs font-bold whitespace-nowrap inline-flex items-center gap-1"
+                        >
+                          <ListChecks className="w-3.5 h-3.5" />
+                          <span>Choose Items…</span>
+                        </button>
                         <button
                           type="button"
                           disabled={isTransferring}
@@ -1543,9 +1914,9 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                               setIsTransferring(false);
                             }
                           }}
-                          className="min-h-[36px] px-3 py-1 rounded-lg bg-white hover:bg-[#EFEAE1] disabled:opacity-55 border border-[#DDD6C9] text-[#1E2421] text-xs font-bold whitespace-nowrap"
+                          className="min-h-[36px] px-2.5 py-1 rounded-lg bg-white hover:bg-[#EFEAE1] disabled:opacity-55 border border-[#DDD6C9] text-[#1E2421] text-xs font-bold whitespace-nowrap"
                         >
-                          Copy to Personal
+                          Copy All
                         </button>
                         <button
                           type="button"
@@ -1565,9 +1936,9 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                               setIsTransferring(false);
                             }
                           }}
-                          className="min-h-[36px] px-3 py-1 rounded-lg bg-[#1E2421] hover:bg-[#2F3733] disabled:opacity-55 text-white text-xs font-bold whitespace-nowrap"
+                          className="min-h-[36px] px-2.5 py-1 rounded-lg bg-white hover:bg-[#EFEAE1] disabled:opacity-55 border border-[#DDD6C9] text-[#1E2421] text-xs font-bold whitespace-nowrap"
                         >
-                          Move to Personal
+                          Move All
                         </button>
                       </div>
                     </div>
@@ -1666,9 +2037,9 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
       )}
 
       {unifiedItems.length === 0 ? (
-        <div className="rounded-3xl bg-white border border-[#EAE4D9] p-7 text-center space-y-3">
-          <div className="w-12 h-12 rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] text-[#146C43] flex items-center justify-center mx-auto">
-            <ShoppingBasket className="w-6 h-6" />
+        <div className="rounded-3xl bg-white border border-[#EAE4D9] p-5 text-center space-y-2.5">
+          <div className="w-11 h-11 rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] text-[#146C43] flex items-center justify-center mx-auto">
+            <ShoppingBasket className="w-5 h-5" />
           </div>
           <h3 className="text-sm font-extrabold text-[#1E2421]">
             {isFamilyMode && activeFamilyList
@@ -1677,104 +2048,230 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                 : `Your list for ${activeFamilyList.title} is empty`
               : 'Your Shopping List is empty'}
           </h3>
-          <p className="text-xs text-[#646E68] max-w-xs mx-auto">
+          <p className="text-xs text-[#646E68] max-w-xs mx-auto leading-relaxed">
             {isFamilyMode && activeFamilyList
               ? isCentralOwner
-                ? 'Use the Shop bar above to search products, scan barcodes, or type items — or share your family invite link so others can add straight to the central list.'
-                : 'Use the Shop bar above to add items you need — they appear straight on the central shopping list highlighted with your name.'
-              : 'Search UK supermarkets, scan barcodes, type items in the Shop bar, or add recipe ingredients to compare store prices and tick items off.'}
+                ? 'Type a quick list, paste from WhatsApp, scan barcodes, or share your family invite link.'
+                : 'Type a quick list, paste a message, or search products above — items appear straight on the central list.'
+              : 'Search supermarkets, type a quick list like WhatsApp, or paste a copied message or screenshot.'}
           </p>
-          {isCentralOwner && (
+          {(onOpenQuickList || onOpenMessageImport || isCentralOwner) && (
             <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setShowManageFamily(true)}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#DDD6C9] text-xs font-bold text-[#146C43] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
-              >
-                <Share2 className="w-4 h-4" />
-                <span>Share Family Link</span>
-              </button>
+              {onOpenQuickList && (
+                <button
+                  type="button"
+                  onClick={onOpenQuickList}
+                  className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#146C43] hover:bg-[#198251] text-xs font-bold text-white inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                >
+                  <MessageSquarePlus className="w-4 h-4 shrink-0" />
+                  <span>Type Quick List</span>
+                </button>
+              )}
+              {onOpenMessageImport && (
+                <button
+                  type="button"
+                  onClick={() => onOpenMessageImport('text')}
+                  className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#DDD6C9] text-xs font-bold text-[#146C43] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                >
+                  <ClipboardPaste className="w-4 h-4 shrink-0" />
+                  <span>Paste from WhatsApp</span>
+                </button>
+              )}
+              {isCentralOwner && (
+                <button
+                  type="button"
+                  onClick={() => setShowManageFamily(true)}
+                  className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#DDD6C9] text-xs font-bold text-[#1E2421] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                >
+                  <Share2 className="w-4 h-4 shrink-0 text-[#146C43]" />
+                  <span>Share Family Link</span>
+                </button>
+              )}
             </div>
           )}
         </div>
       ) : (
-        <div className="space-y-3">
-          {/* Unified Estimated Basket Summary Card */}
-          <div className="rounded-2xl bg-[#E7F2EC]/75 border border-[#146C43]/20 p-3.5 flex items-center justify-between gap-2.5">
-            <div className="min-w-0">
-              <div className="text-[11px] font-bold uppercase tracking-wider text-[#146C43]">
-                {isFamilyMode && activeFamilyList && !isCentralOwner
-                  ? 'Estimated My List Basket'
-                  : 'Estimated Shopping Basket'}
-              </div>
-              <div className="flex items-baseline gap-2 mt-0.5 flex-wrap">
-                <span className="text-xl font-extrabold text-[#1E2421] tabular-nums">
-                  {formatPriceGBP(basketCostSummary.neededTotal)}
-                </span>
-                <span className="text-[11px] font-semibold text-[#646E68] tabular-nums">
-                  {selectedSupermarkets.length === 0
-                    ? `${basketCostSummary.neededPricedCount} of ${basketCostSummary.neededCount} items priced · All UK stores`
-                    : `${basketCostSummary.neededPricedCount} of ${basketCostSummary.neededCount} items priced (${selectedSupermarkets.length}/${MAIN_UK_SUPERMARKETS.length} stores)`}
-                </span>
-              </div>
+        <div className="space-y-2">
+          {/* Compact Estimated Basket Summary Bar */}
+          <div className="rounded-2xl bg-[#E7F2EC]/75 border border-[#146C43]/20 px-3 py-2 flex items-center justify-between gap-2">
+            <div className="min-w-0 flex items-baseline gap-2 flex-wrap leading-tight">
+              <span className="text-base sm:text-lg font-extrabold text-[#1E2421] tabular-nums">
+                {formatPriceGBP(basketCostSummary.neededTotal)}
+              </span>
+              <span className="text-[11px] font-semibold text-[#4B544F] tabular-nums truncate">
+                {isFamilyMode && activeFamilyList && !isCentralOwner ? 'My est.' : 'Est.'} ·{' '}
+                {selectedSupermarkets.length === 0
+                  ? `${basketCostSummary.neededPricedCount}/${basketCostSummary.neededCount} priced · All stores`
+                  : `${basketCostSummary.neededPricedCount}/${basketCostSummary.neededCount} priced (${selectedSupermarkets.length}/${MAIN_UK_SUPERMARKETS.length})`}
+              </span>
             </div>
 
-            <button
-              type="button"
-              onClick={handleRefreshAllPrices}
-              disabled={anyRefreshingPrices}
-              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white hover:bg-[#FAF7F2] disabled:opacity-60 border border-[#146C43]/25 text-xs font-bold text-[#146C43] inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap transition-colors"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${anyRefreshingPrices ? 'animate-spin' : ''}`} />
-              <span>{anyRefreshingPrices ? 'Checking...' : 'Refresh Prices'}</span>
-            </button>
-          </div>
-
-          {/* Contributor Filter Bar for Central Family List Organiser */}
-          {isFamilyMode && isCentralOwner && contributorTabs.length > 1 && (
-            <div
-              role="tablist"
-              aria-label="Filter items by family member"
-              className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#EFEAE1]"
-            >
+            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                role="tab"
-                aria-selected={contributorFilter === 'all'}
-                onClick={() => setContributorFilter('all')}
-                className={`min-h-[36px] px-3 py-1 rounded-lg text-xs font-bold whitespace-nowrap transition-colors tabular-nums ${
-                  contributorFilter === 'all'
-                    ? 'bg-white text-[#1E2421] shadow-xs'
-                    : 'text-[#646E68] hover:text-[#1E2421]'
-                }`}
+                onClick={() => setIsInShopOpen(true)}
+                aria-label="Open distraction-free In Shop checklist"
+                className="min-h-[34px] px-3 py-1 rounded-xl bg-[#146C43] hover:bg-[#198251] text-white text-[11px] font-extrabold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap shadow-2xs transition-colors"
               >
-                All ({unifiedItems.length})
+                <Store className="w-3.5 h-3.5 shrink-0" />
+                <span>In Shop</span>
               </button>
-              {contributorTabs.map((tab) => {
-                const cStyle = getFamilyMemberColorStyle(tab.colorKey);
-                const isSelected = contributorFilter === tab.uid;
-                return (
+
+              <button
+                type="button"
+                onClick={handleRefreshAllPrices}
+                disabled={anyRefreshingPrices}
+                aria-label="Refresh supermarket prices"
+                className="min-h-[34px] px-2.5 py-1 rounded-xl bg-white hover:bg-[#FAF7F2] disabled:opacity-60 border border-[#146C43]/25 text-[11px] font-bold text-[#146C43] inline-flex items-center gap-1 shrink-0 whitespace-nowrap transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${anyRefreshingPrices ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">
+                  {anyRefreshingPrices ? 'Checking…' : 'Refresh'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {/* Contributor & Source Filters */}
+          {((isFamilyMode && isCentralOwner && contributorTabs.length > 1) ||
+            sourceFilterOptions.length > 1 ||
+            totalRecipeItemCount > 0) && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {isFamilyMode && isCentralOwner && contributorTabs.length > 1 && (
+                <div
+                  role="tablist"
+                  aria-label="Filter items by family member"
+                  className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#EFEAE1]"
+                >
                   <button
-                    key={tab.uid}
                     type="button"
                     role="tab"
-                    aria-selected={isSelected}
-                    onClick={() => setContributorFilter(tab.uid)}
-                    style={isSelected ? { color: cStyle.textHex } : undefined}
-                    className={`min-h-[36px] px-3 py-1 rounded-lg text-xs font-bold whitespace-nowrap transition-colors inline-flex items-center gap-1.5 tabular-nums ${
-                      isSelected ? 'bg-white shadow-xs' : 'text-[#646E68] hover:text-[#1E2421]'
+                    aria-selected={contributorFilter === 'all'}
+                    onClick={() => setContributorFilter('all')}
+                    className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-bold whitespace-nowrap transition-colors tabular-nums ${
+                      contributorFilter === 'all'
+                        ? 'bg-white text-[#1E2421] shadow-xs'
+                        : 'text-[#646E68] hover:text-[#1E2421]'
                     }`}
                   >
-                    <span
-                      className="w-2.5 h-2.5 rounded-xs shrink-0"
-                      style={{ backgroundColor: cStyle.swatchHex }}
-                    />
-                    <span>
-                      {tab.name} ({tab.count})
-                    </span>
+                    All ({unifiedItems.length})
                   </button>
-                );
-              })}
+                  {contributorTabs.map((tab) => {
+                    const cStyle = getFamilyMemberColorStyle(tab.colorKey);
+                    const isSelected = contributorFilter === tab.uid;
+                    return (
+                      <button
+                        key={tab.uid}
+                        type="button"
+                        role="tab"
+                        aria-selected={isSelected}
+                        onClick={() => setContributorFilter(tab.uid)}
+                        style={isSelected ? { color: cStyle.textHex } : undefined}
+                        className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-bold whitespace-nowrap transition-colors inline-flex items-center gap-1.5 tabular-nums ${
+                          isSelected ? 'bg-white shadow-xs' : 'text-[#646E68] hover:text-[#1E2421]'
+                        }`}
+                      >
+                        <span
+                          className="w-2.5 h-2.5 rounded-xs shrink-0"
+                          style={{ backgroundColor: cStyle.swatchHex }}
+                        />
+                        <span>
+                          {tab.name} ({tab.count})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {(sourceFilterOptions.length > 1 || totalRecipeItemCount > 0) && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {totalRecipeItemCount > 0 && (
+                    <div
+                      role="group"
+                      aria-label="Quick filter by recipe items"
+                      className="inline-flex items-center gap-0.5 p-0.5 rounded-xl bg-[#EFEAE1]"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={recipeFilter === 'all'}
+                        onClick={() => setRecipeFilter('all')}
+                        className={`min-h-[32px] px-2.5 py-1 rounded-[10px] text-[11px] font-bold whitespace-nowrap transition-colors tabular-nums ${
+                          recipeFilter === 'all'
+                            ? 'bg-white text-[#1E2421] shadow-2xs'
+                            : 'text-[#646E68] hover:text-[#1E2421]'
+                        }`}
+                      >
+                        All Items
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={recipeFilter === 'recipes'}
+                        onClick={() =>
+                          setRecipeFilter((prev) => (prev === 'recipes' ? 'all' : 'recipes'))
+                        }
+                        className={`min-h-[32px] px-2.5 py-1 rounded-[10px] text-[11px] font-bold whitespace-nowrap transition-colors inline-flex items-center gap-1 tabular-nums ${
+                          recipeFilter === 'recipes'
+                            ? 'bg-white text-[#146C43] shadow-2xs'
+                            : 'text-[#646E68] hover:text-[#1E2421]'
+                        }`}
+                      >
+                        <ChefHat className="w-3.5 h-3.5 shrink-0 text-[#146C43]" />
+                        <span>Recipes ({totalRecipeItemCount})</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {sourceFilterOptions.length > 1 && (
+                    <select
+                      aria-label="Filter items by source"
+                      value={
+                        recipeFilter !== 'all' && recipeFilter !== 'recipes' ? recipeFilter : ''
+                      }
+                      onChange={(e) =>
+                        setRecipeFilter(e.target.value ? e.target.value : 'all')
+                      }
+                      className="min-h-[34px] max-w-[195px] rounded-xl bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] px-2.5 py-1 text-[11px] font-bold text-[#1E2421] outline-none"
+                    >
+                      <option value="">Any source…</option>
+                      {recipeSourceOptions.length > 0 && listSourceOptions.length > 0 ? (
+                        <>
+                          <optgroup label="Recipes">
+                            {recipeSourceOptions.map((opt) => (
+                              <option key={opt.title} value={opt.title}>
+                                {opt.title} ({opt.count})
+                              </option>
+                            ))}
+                          </optgroup>
+                          <optgroup label="Lists & Imports">
+                            {listSourceOptions.map((opt) => (
+                              <option key={opt.title} value={opt.title}>
+                                {opt.title} ({opt.count})
+                              </option>
+                            ))}
+                          </optgroup>
+                        </>
+                      ) : (
+                        sourceFilterOptions.map((opt) => (
+                          <option key={opt.title} value={opt.title}>
+                            {opt.title} ({opt.count})
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  )}
+
+                  {recipeFilter !== 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => setRecipeFilter('all')}
+                      className="text-[11px] font-bold text-[#9E3E14] hover:underline px-1"
+                    >
+                      Show all
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -1852,24 +2349,33 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                       ? safetyByBarcode.get(item.barcode)
                       : null;
 
+                  const isRecentlyAdded = Boolean(recentlyAddedIds?.has(item.id));
+                  const sourceMeta = classifyShoppingSource(item.recipeTitle, item.kind);
+
                   return (
                     <div
                       key={item.id}
                       style={
-                        isFromOtherMember
+                        isFromOtherMember && !isRecentlyAdded
                           ? { backgroundColor: contributorStyle.tintRgba }
                           : undefined
                       }
-                      className={isFromOtherMember ? '' : 'bg-white'}
+                      className={`transition-colors duration-700 ${
+                        isRecentlyAdded
+                          ? 'bg-[#E7F2EC]/65'
+                          : isFromOtherMember
+                            ? ''
+                            : 'bg-white'
+                      }`}
                     >
-                      <div className="flex items-center gap-2 pl-2.5 pr-2.5 py-2.5 hover:bg-[#FAF7F2]/60 transition-colors">
+                      <div className="flex items-start gap-1.5 pl-1.5 pr-1.5 py-2 hover:bg-[#FAF7F2]/60 transition-colors">
                         <button
                           type="button"
                           role="checkbox"
                           aria-checked={false}
                           aria-label={`Mark ${item.name} as bought`}
                           onClick={() => toggleItemChecked(item)}
-                          className="min-w-[44px] min-h-[44px] flex items-center justify-center shrink-0 group"
+                          className="w-9 h-9 mt-0.5 flex items-center justify-center shrink-0 group rounded-lg"
                         >
                           <span className="w-5 h-5 rounded-md border-2 border-[#C7BEB0] group-hover:border-[#146C43] bg-white flex items-center justify-center transition-colors" />
                         </button>
@@ -1881,14 +2387,14 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                                 toggleExpandedPriceItem(item.id);
                               }
                             }}
-                            className={`flex items-start gap-2.5 ${
+                            className={`flex items-start gap-2 ${
                               filteredQuotes.length > 0 || item.kind === 'restock'
                                 ? 'cursor-pointer'
                                 : ''
                             }`}
                           >
                             {item.imageUrl && (
-                              <div className="w-10 h-10 rounded-xl bg-[#FAF7F2] border border-[#EAE4D9] overflow-hidden flex items-center justify-center shrink-0 mt-0.5">
+                              <div className="w-9 h-9 rounded-xl bg-[#FAF7F2] border border-[#EAE4D9] overflow-hidden flex items-center justify-center shrink-0 mt-0.5">
                                 <img
                                   src={item.imageUrl}
                                   alt={item.name}
@@ -1906,52 +2412,106 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                                   </span>
                                 ) : null}
                                 <span>{item.name}</span>
+                                {isRecentlyAdded && (
+                                  <span className="ml-1.5 text-[10px] font-bold text-[#146C43]">
+                                    · Just added
+                                  </span>
+                                )}
                               </div>
 
-                              {(item.brand || item.packSize || item.note) && (
+                              {(item.brand ||
+                                item.packSize ||
+                                item.note ||
+                                isLoadingPrice ||
+                                bestQuote ||
+                                anyStoreBest ||
+                                (item.priceStatus === 'unavailable' &&
+                                  effectiveUnitPrice === null)) && (
                                 <div className="text-[11px] text-[#646E68] truncate">
                                   {[item.brand, item.packSize, item.note]
                                     .filter(Boolean)
                                     .join(' · ')}
+                                  {(item.brand || item.packSize || item.note) &&
+                                  (isLoadingPrice ||
+                                    bestQuote ||
+                                    anyStoreBest ||
+                                    (item.priceStatus === 'unavailable' &&
+                                      effectiveUnitPrice === null))
+                                    ? ' · '
+                                    : ''}
+                                  {isLoadingPrice ? (
+                                    <span className="text-[#646E68] font-medium">
+                                      Checking prices...
+                                    </span>
+                                  ) : bestQuote ? (
+                                    <span className="text-[#146C43] font-semibold">
+                                      {bestQuote.packSize && !item.packSize
+                                        ? `${bestQuote.packSize} · `
+                                        : ''}
+                                      {bestQuote.loyaltyScheme && bestQuote.loyaltyPrice
+                                        ? `${bestQuote.loyaltyScheme} price`
+                                        : `${filteredQuotes.length} ${
+                                            filteredQuotes.length === 1 ? 'store' : 'stores'
+                                          }`}
+                                    </span>
+                                  ) : anyStoreBest ? (
+                                    <span className="text-[#9E3E14] font-medium">
+                                      Not at selected stores ({anyStoreBest.storeName}{' '}
+                                      {formatPriceGBP(getEffectiveQuotePrice(anyStoreBest))})
+                                    </span>
+                                  ) : item.priceStatus === 'unavailable' &&
+                                    effectiveUnitPrice === null ? (
+                                    <span className="text-[#8C948F]">No price quote found</span>
+                                  ) : null}
                                 </div>
                               )}
 
                               {(showContributorHighlight ||
-                                item.recipeTitle ||
+                                sourceMeta ||
                                 (item.dietaryMode && item.dietaryMode !== 'standard')) && (
-                                <div className="flex items-center gap-1.5 text-[11px] truncate">
+                                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] leading-snug">
                                   {showContributorHighlight && item.addedByName && (
                                     <span
                                       style={{ color: contributorStyle.textHex }}
-                                      className="inline-flex items-center gap-1 font-extrabold shrink-0"
+                                      className="inline-flex items-center gap-1 font-bold shrink-0"
                                     >
                                       <span
                                         style={{
                                           backgroundColor: contributorStyle.swatchHex,
                                           color: contributorStyle.badgeTextHex,
                                         }}
-                                        className="w-4 h-4 rounded-sm text-[9px] font-extrabold inline-flex items-center justify-center"
+                                        className="w-3.5 h-3.5 rounded-xs text-[9px] font-extrabold inline-flex items-center justify-center"
                                       >
                                         {contributorInitial}
                                       </span>
                                       <span>
                                         {item.addedByUid === currentUid
-                                          ? `From ${item.addedByName} (Me)`
-                                          : `From ${item.addedByName}`}
+                                          ? `${item.addedByName} (Me)`
+                                          : item.addedByName}
                                       </span>
                                     </span>
                                   )}
-                                  {showContributorHighlight && item.recipeTitle && (
-                                    <span className="text-[#B5AEA2]">·</span>
-                                  )}
-                                  {item.recipeTitle && (
-                                    <span className="text-[#646E68] truncate">
-                                      {item.recipeTitle}
-                                      {item.dietaryMode && item.dietaryMode !== 'standard'
-                                        ? ' · Vegetarian'
-                                        : ''}
+                                  {showContributorHighlight && item.addedByName && sourceMeta && (
+                                    <span aria-hidden="true" className="text-[#B8B0A3]">
+                                      ·
                                     </span>
                                   )}
+                                  {sourceMeta && (() => {
+                                    const SourceIcon = sourceMeta.Icon;
+                                    return (
+                                      <span
+                                        className={`inline-flex items-center gap-1 text-[10.5px] font-semibold max-w-full min-w-0 ${sourceMeta.toneClass}`}
+                                      >
+                                        <SourceIcon className="w-3 h-3 shrink-0" />
+                                        <span className="truncate">
+                                          {sourceMeta.label}
+                                          {item.dietaryMode && item.dietaryMode !== 'standard'
+                                            ? ' · Vegetarian'
+                                            : ''}
+                                        </span>
+                                      </span>
+                                    );
+                                  })()}
                                 </div>
                               )}
 
@@ -1974,49 +2534,22 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                                   </div>
                                 );
                               })()}
-
-                              <div className="text-[11px] truncate">
-                                {isLoadingPrice ? (
-                                  <span className="text-[#646E68] font-medium">
-                                    Checking supermarket prices...
-                                  </span>
-                                ) : bestQuote ? (
-                                  <span className="text-[#146C43] font-semibold">
-                                    {bestQuote.packSize && !item.packSize
-                                      ? `${bestQuote.packSize} · `
-                                      : ''}
-                                    {bestQuote.loyaltyScheme && bestQuote.loyaltyPrice
-                                      ? `${bestQuote.loyaltyScheme} price`
-                                      : `${filteredQuotes.length} ${
-                                          filteredQuotes.length === 1 ? 'store' : 'stores'
-                                        }`}
-                                  </span>
-                                ) : anyStoreBest ? (
-                                  <span className="text-[#9E3E14] font-medium">
-                                    Not at selected stores ({anyStoreBest.storeName}{' '}
-                                    {formatPriceGBP(getEffectiveQuotePrice(anyStoreBest))})
-                                  </span>
-                                ) : item.priceStatus === 'unavailable' &&
-                                  effectiveUnitPrice === null ? (
-                                  <span className="text-[#8C948F]">No price quote found</span>
-                                ) : null}
-                              </div>
                             </div>
                           </div>
 
                           {/* Quantity Stepper on ALL List Modes + Note Editor for Restock & Family */}
-                          <div className="flex items-center gap-2.5 pt-0.5">
+                          <div className="flex items-center gap-2 pt-0.5">
                             <div className="inline-flex items-center rounded-xl bg-[#FAF7F2] border border-[#E4DDD0]">
                               <button
                                 type="button"
                                 aria-label={`Decrease quantity for ${item.name}`}
                                 disabled={item.quantityCount <= 1}
                                 onClick={() => updateEntryQuantity(item, item.quantityCount - 1)}
-                                className="w-8 h-8 flex items-center justify-center text-[#4B544F] hover:text-[#1E2421] disabled:opacity-35"
+                                className="w-7 h-7 flex items-center justify-center text-[#4B544F] hover:text-[#1E2421] disabled:opacity-35"
                               >
                                 <Minus className="w-3 h-3" />
                               </button>
-                              <span className="min-w-[20px] px-1 text-center text-[11px] font-extrabold text-[#1E2421] tabular-nums">
+                              <span className="min-w-[18px] px-1 text-center text-[11px] font-extrabold text-[#1E2421] tabular-nums">
                                 {item.quantityCount}
                               </span>
                               <button
@@ -2024,7 +2557,7 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                                 aria-label={`Increase quantity for ${item.name}`}
                                 disabled={item.quantityCount >= 99}
                                 onClick={() => updateEntryQuantity(item, item.quantityCount + 1)}
-                                className="w-8 h-8 flex items-center justify-center text-[#4B544F] hover:text-[#1E2421] disabled:opacity-35"
+                                className="w-7 h-7 flex items-center justify-center text-[#4B544F] hover:text-[#1E2421] disabled:opacity-35"
                               >
                                 <Plus className="w-3 h-3" />
                               </button>
@@ -2041,7 +2574,7 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                                     setEditingNoteDraft(item.note || '');
                                   }
                                 }}
-                                className="text-[11px] font-semibold text-[#646E68] hover:text-[#1E2421]"
+                                className="text-[11px] font-semibold text-[#646E68] hover:text-[#1E2421] py-1 px-1"
                               >
                                 {item.note ? 'Edit note' : 'Add note'}
                               </button>
@@ -2049,7 +2582,7 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1 shrink-0">
+                        <div className="flex items-center gap-0.5 shrink-0 pt-0.5">
                           {isLoadingPrice ? (
                             <span
                               aria-label="Loading price"
@@ -2063,7 +2596,7 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                               onClick={() => toggleExpandedPriceItem(item.id)}
                               aria-expanded={isPriceExpanded}
                               aria-label={`Show store prices for ${item.name}`}
-                              className="min-h-[44px] px-2 py-1 rounded-xl hover:bg-[#FAF7F2] text-right transition-colors flex items-center gap-1"
+                              className="min-h-[38px] px-1.5 py-1 rounded-xl hover:bg-[#FAF7F2] text-right transition-colors flex items-center gap-1"
                             >
                               <div>
                                 <div className="text-sm font-extrabold text-[#1E2421] tabular-nums leading-tight">
@@ -2097,32 +2630,233 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                                   void fetchPriceForEntry(item);
                                 }
                               }}
-                              className="min-h-[44px] px-2.5 py-1 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#E4DDD0] text-[11px] font-bold text-[#146C43] whitespace-nowrap transition-colors shrink-0"
+                              className="min-h-[38px] px-2.5 py-1 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#E4DDD0] text-[11px] font-bold text-[#146C43] inline-flex items-center gap-1 whitespace-nowrap transition-colors shrink-0"
                             >
-                              {item.priceStatus === 'unavailable' ? 'Check stores' : 'Get price'}
+                              {item.priceStatus === 'unavailable' && filteredQuotes.length === 0 ? (
+                                <>
+                                  <RefreshCw className="w-3 h-3" />
+                                  <span>Retry</span>
+                                </>
+                              ) : filteredQuotes.length > 0 ? (
+                                'Compare stores'
+                              ) : (
+                                'Get price'
+                              )}
                             </button>
-                          ) : onSearchItemPrice ? (
-                            <button
-                              type="button"
-                              onClick={() => onSearchItemPrice(item.name)}
-                              title={`Search UK supermarket prices for ${item.name}`}
-                              aria-label={`Search prices for ${item.name}`}
-                              className="min-w-[44px] min-h-[44px] rounded-xl text-[#646E68] hover:text-[#146C43] hover:bg-[#E7F2EC]/60 flex items-center justify-center transition-colors"
-                            >
-                              <Search className="w-4 h-4" />
-                            </button>
-                          ) : null}
+                          ) : (
+                            <div className="flex items-center gap-0.5 shrink-0">
+                              {item.priceStatus === 'unavailable' && (
+                                <button
+                                  type="button"
+                                  onClick={() => void fetchPriceForEntry(item)}
+                                  className="min-h-[36px] px-2 py-1 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#E4DDD0] text-[11px] font-bold text-[#146C43] inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                                >
+                                  <RefreshCw className="w-3 h-3" />
+                                  <span>Retry</span>
+                                </button>
+                              )}
+                              {onSearchItemPrice && (
+                                <button
+                                  type="button"
+                                  onClick={() => onSearchItemPrice(item.name)}
+                                  title={`Search supermarket prices for ${item.name}`}
+                                  aria-label={`Search prices for ${item.name}`}
+                                  className="w-9 h-9 rounded-xl text-[#646E68] hover:text-[#146C43] hover:bg-[#E7F2EC]/60 flex items-center justify-center transition-colors"
+                                >
+                                  <Search className="w-4 h-4" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {isSignedIn &&
+                            joinedFamilyLists.length > 0 &&
+                            (!isFamilyMode ||
+                              isCentralOwner ||
+                              item.addedByUid === currentUid) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingNoteId(null);
+                                  setQuickTransferTargetId((prev) =>
+                                    prev && joinedFamilyLists.some((l) => l.listId === prev)
+                                      ? prev
+                                      : joinedFamilyLists[0]?.listId || ''
+                                  );
+                                  setQuickTransferEntryId((prev) =>
+                                    prev === item.id ? null : item.id
+                                  );
+                                }}
+                                aria-expanded={quickTransferEntryId === item.id}
+                                aria-label={
+                                  isFamilyMode
+                                    ? `Copy or move ${item.name} to Personal list`
+                                    : `Copy or move ${item.name} to Family list`
+                                }
+                                title={
+                                  isFamilyMode
+                                    ? 'Copy or move to Personal list'
+                                    : 'Copy or move to Family list'
+                                }
+                                className={`w-9 h-9 rounded-xl flex items-center justify-center transition-colors ${
+                                  quickTransferEntryId === item.id
+                                    ? 'bg-[#E7F2EC] text-[#146C43]'
+                                    : 'text-[#646E68] hover:text-[#146C43] hover:bg-[#E7F2EC]/60'
+                                }`}
+                              >
+                                <ArrowLeftRight className="w-4 h-4" />
+                              </button>
+                            )}
 
                           <button
                             type="button"
                             onClick={() => removeItem(item)}
                             aria-label={`Remove ${item.name}`}
-                            className="min-w-[44px] min-h-[44px] rounded-xl text-[#8C948F] hover:text-[#9E3E14] hover:bg-[#C85A28]/10 flex items-center justify-center transition-colors"
+                            className="w-9 h-9 rounded-xl text-[#8C948F] hover:text-[#9E3E14] hover:bg-[#C85A28]/10 flex items-center justify-center transition-colors"
                           >
                             <Trash2 className="w-4 h-4" />
                           </button>
                         </div>
                       </div>
+
+                      {/* Inline Quick Transfer Action */}
+                      {quickTransferEntryId === item.id &&
+                        isSignedIn &&
+                        joinedFamilyLists.length > 0 && (
+                          <div className="px-3.5 pb-2.5 pt-2 bg-[#FAF7F2] border-t border-[#F1ECE3] flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                              <ArrowLeftRight className="w-3.5 h-3.5 text-[#146C43] shrink-0" />
+                              {isFamilyMode ? (
+                                <span className="text-[11px] font-semibold text-[#1E2421] truncate">
+                                  Send to <strong>Personal List</strong>
+                                </span>
+                              ) : joinedFamilyLists.length === 1 ? (
+                                <span className="text-[11px] font-semibold text-[#1E2421] truncate">
+                                  Send to <strong>{joinedFamilyLists[0].title}</strong>
+                                </span>
+                              ) : (
+                                <select
+                                  aria-label="Target family list"
+                                  value={quickTransferTargetId}
+                                  onChange={(e) => setQuickTransferTargetId(e.target.value)}
+                                  className="min-h-[34px] max-w-[190px] rounded-lg bg-white border border-[#DDD6C9] px-2 py-1 text-[11px] font-bold text-[#1E2421] outline-none"
+                                >
+                                  {joinedFamilyLists.map((l) => (
+                                    <option key={l.listId} value={l.listId}>
+                                      {l.title}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={isQuickTransferring}
+                                onClick={async () => {
+                                  setIsQuickTransferring(true);
+                                  try {
+                                    if (isFamilyMode && activeFamilyList && item.rawFamily) {
+                                      await onExportFamilyToPersonal(
+                                        activeFamilyList,
+                                        [item.rawFamily],
+                                        'copy'
+                                      );
+                                      showActionToast({
+                                        message: `Copied "${item.name}" to Personal list`,
+                                        tone: 'success',
+                                      });
+                                    } else {
+                                      const target =
+                                        joinedFamilyLists.find(
+                                          (l) => l.listId === quickTransferTargetId
+                                        ) || joinedFamilyLists[0];
+                                      if (target) {
+                                        const count = await onImportPersonalToFamily(
+                                          target,
+                                          'copy',
+                                          item.kind === 'restock'
+                                            ? { restockIds: [item.id], checklistIds: [] }
+                                            : { restockIds: [], checklistIds: [item.id] }
+                                        );
+                                        showActionToast({
+                                          message:
+                                            count > 0
+                                              ? `Copied "${item.name}" to ${target.title}`
+                                              : `"${item.name}" is already in ${target.title}`,
+                                          tone: count > 0 ? 'success' : 'neutral',
+                                        });
+                                      }
+                                    }
+                                    setQuickTransferEntryId(null);
+                                  } finally {
+                                    if (isMountedRef.current) {
+                                      setIsQuickTransferring(false);
+                                    }
+                                  }
+                                }}
+                                className="min-h-[32px] px-2.5 py-1 rounded-lg bg-[#E7F2EC] hover:bg-[#D5E9DE] disabled:opacity-50 text-[#146C43] text-[11px] font-bold whitespace-nowrap"
+                              >
+                                Copy
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isQuickTransferring}
+                                onClick={async () => {
+                                  setIsQuickTransferring(true);
+                                  try {
+                                    if (isFamilyMode && activeFamilyList && item.rawFamily) {
+                                      await onExportFamilyToPersonal(
+                                        activeFamilyList,
+                                        [item.rawFamily],
+                                        'move'
+                                      );
+                                      showActionToast({
+                                        message: `Moved "${item.name}" to Personal list`,
+                                        tone: 'success',
+                                      });
+                                    } else {
+                                      const target =
+                                        joinedFamilyLists.find(
+                                          (l) => l.listId === quickTransferTargetId
+                                        ) || joinedFamilyLists[0];
+                                      if (target) {
+                                        await onImportPersonalToFamily(
+                                          target,
+                                          'move',
+                                          item.kind === 'restock'
+                                            ? { restockIds: [item.id], checklistIds: [] }
+                                            : { restockIds: [], checklistIds: [item.id] }
+                                        );
+                                        showActionToast({
+                                          message: `Moved "${item.name}" to ${target.title}`,
+                                          tone: 'success',
+                                        });
+                                      }
+                                    }
+                                    setQuickTransferEntryId(null);
+                                  } finally {
+                                    if (isMountedRef.current) {
+                                      setIsQuickTransferring(false);
+                                    }
+                                  }
+                                }}
+                                className="min-h-[32px] px-2.5 py-1 rounded-lg bg-[#146C43] hover:bg-[#198251] disabled:opacity-50 text-white text-[11px] font-bold whitespace-nowrap"
+                              >
+                                Move
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setQuickTransferEntryId(null)}
+                                aria-label="Cancel item transfer"
+                                className="w-8 h-8 rounded-lg text-[#646E68] hover:text-[#1E2421] hover:bg-[#EFEAE1] flex items-center justify-center"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
 
                       {/* Inline Note Editor */}
                       {isEditingNote && (
@@ -2227,7 +2961,7 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                           {filteredQuotes.length === 0 ? (
                             <div className="text-xs text-[#646E68] py-1">
                               No store quotes cached yet. Tap Refresh or Compare All Stores to
-                              search UK retailers.
+                              search retailers.
                             </div>
                           ) : (
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
@@ -2316,14 +3050,14 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                   const unitPrice = quoteEntry?.fallbackUnitPrice;
                   const cStyle = getFamilyMemberColorStyle(item.addedByColor);
                   return (
-                    <div key={item.id} className="flex items-center gap-2.5 px-3 py-2.5">
+                    <div key={item.id} className="flex items-center gap-2 px-2.5 py-1.5">
                       <button
                         type="button"
                         role="checkbox"
                         aria-checked={true}
                         aria-label={`Put ${item.name} back on Shopping List`}
                         onClick={() => toggleItemChecked(item)}
-                        className="flex-1 min-w-0 min-h-[44px] py-0.5 flex items-center gap-3 text-left"
+                        className="flex-1 min-w-0 min-h-[40px] py-0.5 flex items-center gap-2.5 text-left"
                       >
                         <span className="w-5 h-5 rounded-md bg-[#146C43] text-white flex items-center justify-center shrink-0">
                           <Check className="w-3.5 h-3.5 stroke-[2.5]" />
@@ -2340,20 +3074,59 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
                             ) : null}
                             <span>{item.name}</span>
                           </div>
-                          <div className="text-[10px] text-[#8A928D] truncate">
-                            {isFamilyMode && item.addedByName ? (
-                              <span style={{ color: cStyle.textHex }}>
-                                From {item.addedByName}
-                                {item.checkedByName
-                                  ? ` · Crossed off by ${item.checkedByName}`
-                                  : ''}
-                              </span>
-                            ) : (
-                              [item.brand, item.packSize, item.recipeTitle]
-                                .filter(Boolean)
-                                .join(' · ') || 'Bought'
-                            )}
-                          </div>
+                          {(() => {
+                            const boughtSource = classifyShoppingSource(item.recipeTitle, item.kind);
+                            const BoughtSourceIcon = boughtSource?.Icon;
+                            return (
+                              <div className="text-[10px] text-[#8A928D] flex items-center gap-1 min-w-0 truncate">
+                                {isFamilyMode && item.addedByName ? (
+                                  <>
+                                    <span
+                                      style={{ color: cStyle.textHex }}
+                                      className="truncate shrink-0"
+                                    >
+                                      {item.addedByName}
+                                      {item.checkedByName
+                                        ? ` · Crossed off by ${item.checkedByName}`
+                                        : ''}
+                                    </span>
+                                    {boughtSource && BoughtSourceIcon && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="inline-flex items-center gap-0.5 min-w-0 truncate">
+                                          <BoughtSourceIcon className="w-2.5 h-2.5 shrink-0" />
+                                          <span className="truncate">{boughtSource.label}</span>
+                                        </span>
+                                      </>
+                                    )}
+                                  </>
+                                ) : (
+                                  <>
+                                    {[item.brand, item.packSize].filter(Boolean).length > 0 && (
+                                      <span className="truncate">
+                                        {[item.brand, item.packSize].filter(Boolean).join(' · ')}
+                                      </span>
+                                    )}
+                                    {boughtSource && BoughtSourceIcon ? (
+                                      <>
+                                        {[item.brand, item.packSize].filter(Boolean).length > 0 && (
+                                          <span aria-hidden="true">·</span>
+                                        )}
+                                        <span className="inline-flex items-center gap-0.5 min-w-0 truncate">
+                                          <BoughtSourceIcon className="w-2.5 h-2.5 shrink-0" />
+                                          <span className="truncate">{boughtSource.label}</span>
+                                        </span>
+                                      </>
+                                    ) : (
+                                      [item.brand, item.packSize].filter(Boolean).length === 0 && (
+                                        <span>Bought</span>
+                                      )
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </div>
                       </button>
 
@@ -2388,6 +3161,59 @@ export const ShoppingListPanel: React.FC<ShoppingListPanelProps> = ({
           )}
         </div>
       )}
+
+      {/* Distraction-Free In-Shop Mode Overlay */}
+      <InShopScreen
+        isOpen={isInShopOpen}
+        listTitle={
+          isFamilyMode && activeFamilyList ? activeFamilyList.title : 'Personal Shopping List'
+        }
+        isFamilyMode={isFamilyMode}
+        items={filteredItems.map<InShopItemEntry>((item) => ({
+          id: item.id,
+          name: item.name,
+          quantityCount: item.quantityCount,
+          amount: item.amount || item.packSize || '',
+          checked: item.checked,
+          addedByName: item.addedByName,
+          addedByColor: item.addedByColor,
+        }))}
+        onToggleItem={(id) => {
+          const match = unifiedItems.find((entry) => entry.id === id);
+          if (match) toggleItemChecked(match);
+        }}
+        onClearChecked={clearCheckedItems}
+        onClose={() => setIsInShopOpen(false)}
+      />
+
+      {/* Multi-Select Individual Item Transfer Modal (Personal <-> Family) */}
+      <FamilyListTransferModal
+        isOpen={transferModal.isOpen}
+        initialDirection={transferModal.direction}
+        joinedFamilyLists={joinedFamilyLists}
+        activeFamilyListId={activeFamilyListId}
+        initialFamilyListId={transferModal.targetFamilyListId}
+        currentUid={currentUid}
+        restockList={restockList}
+        checklist={checklist}
+        activeFamilyItems={familyItems}
+        onImportPersonalToFamily={(listRef, mode, selection) =>
+          onImportPersonalToFamily(listRef, mode, selection)
+        }
+        onExportFamilyToPersonal={onExportFamilyToPersonal}
+        onComplete={(msg) =>
+          showActionToast({
+            message: msg,
+            tone: 'success',
+          })
+        }
+        onClose={() =>
+          setTransferModal((prev) => ({
+            ...prev,
+            isOpen: false,
+          }))
+        }
+      />
     </section>
   );
 };

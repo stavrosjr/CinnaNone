@@ -2,11 +2,14 @@ import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Copy, Download, Share, Smartphone, WifiOff, X } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
+import { useBackHandler } from '../lib/useBackNavigation';
 
 export const PWAInstallButton: React.FC = () => {
   const { isInstallable, isInstalled, platform, isEmbeddedFrame, install } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+
+  useBackHandler(showGuide, () => setShowGuide(false), 30);
 
   useEffect(() => {
     if (!showGuide) return;
@@ -140,7 +143,7 @@ export const PWAInstallButton: React.FC = () => {
             onClick={() => setShowGuide(false)}
           >
             <div
-              className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-3xl bg-[#FAF7F2] p-5 border border-[#E4DFD5] shadow-xl space-y-4"
+              className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-3xl bg-[#FAF7F2] p-5 border border-[#E4DFD5] shadow-xl space-y-4"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-start justify-between gap-3">

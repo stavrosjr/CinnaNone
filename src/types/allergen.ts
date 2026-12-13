@@ -188,9 +188,21 @@ export interface AiDietaryFinding {
   vegetarianAlternative?: string;
 }
 
+export type AiAllergenFindingStatus = 'contains_trigger' | 'possible_trigger';
+
+export interface AiAllergenFinding {
+  ingredient: string;
+  matchedTriggers: string[];
+  status: AiAllergenFindingStatus;
+  reason: string;
+  safeAlternative?: string;
+}
+
 export interface AiDietaryCheckResult {
   vegetarianStatus: 'vegetarian' | 'non_vegetarian' | 'maybe_vegetarian';
   veganStatus: 'vegan' | 'non_vegan' | 'maybe_vegan';
+  allergenStatus?: 'clear' | 'possible_trigger' | 'contains_trigger';
+  allergenFindings?: AiAllergenFinding[];
   summary: string;
   findings: AiDietaryFinding[];
   checkedAt: string;
@@ -366,14 +378,16 @@ export interface RecipeSuggestion {
   stepVariations?: RecipeVariationOption[];
 }
 
-export type RecipeBookStatus = 'favourite' | 'try_later';
+export type RecipeBookStatus = 'saved' | 'favourite' | 'try_later';
 
 export type SavedRecipeSource = 'ai' | 'custom' | 'url' | 'ocr' | 'copycat';
 
 export interface SavedRecipe extends RecipeSuggestion {
   bookStatus: RecipeBookStatus;
+  rating?: number;
   source: SavedRecipeSource;
   sourceUrl?: string;
+  photoUrl?: string;
   hasNonUkOrigin?: boolean;
   originalTemperatureNote?: string;
   originalSteps?: string[];
