@@ -4,6 +4,7 @@ import { normalizeRecipeCategory } from './recipeUtils';
 import type {
   AiDietaryCheckResult,
   DietaryPreference,
+  HouseholdMemberTag,
   MeasurementUnitDefault,
   PantryMark,
   RecipeChecklistItem,
@@ -199,6 +200,22 @@ export function loadRecipeBook(): SavedRecipe[] {
             ? r.originalSteps.filter((s): s is string => typeof s === 'string')
             : undefined,
           notes: typeof r.notes === 'string' ? r.notes : undefined,
+          taggedMembers: Array.isArray(r.taggedMembers)
+            ? (r.taggedMembers as unknown[])
+                .filter(
+                  (tm): tm is HouseholdMemberTag =>
+                    Boolean(tm) &&
+                    typeof (tm as HouseholdMemberTag).memberId === 'string' &&
+                    typeof (tm as HouseholdMemberTag).name === 'string' &&
+                    (tm as HouseholdMemberTag).memberId.trim().length > 0 &&
+                    (tm as HouseholdMemberTag).name.trim().length > 0
+                )
+                .slice(0, 20)
+                .map((tm) => ({
+                  memberId: tm.memberId.trim().slice(0, 128),
+                  name: tm.name.trim().slice(0, 60),
+                }))
+            : undefined,
           savedAt: typeof r.savedAt === 'string' ? r.savedAt : new Date().toISOString(),
           updatedAt: typeof r.updatedAt === 'string' ? r.updatedAt : new Date().toISOString(),
         };
@@ -791,6 +808,14 @@ export function loadRecipeChecklist(): RecipeChecklistItem[] {
             typeof item.matchedProductTitle === 'string' ? item.matchedProductTitle : undefined,
           matchedPackSize:
             typeof item.matchedPackSize === 'string' ? item.matchedPackSize : undefined,
+          forMemberId:
+            typeof item.forMemberId === 'string' && item.forMemberId.trim()
+              ? item.forMemberId.trim().slice(0, 128)
+              : undefined,
+          forMemberName:
+            typeof item.forMemberName === 'string' && item.forMemberName.trim()
+              ? item.forMemberName.trim().slice(0, 60)
+              : undefined,
         };
       });
   } catch {
@@ -1100,6 +1125,14 @@ export function buildInitialRestockItem(
     storeQuotes: quotes.length > 0 ? quotes : undefined,
     priceCheckedAt: draft.priceCheckedAt || '',
     priceStatus,
+    forMemberId:
+      typeof draft.forMemberId === 'string' && draft.forMemberId.trim()
+        ? draft.forMemberId.trim().slice(0, 128)
+        : undefined,
+    forMemberName:
+      typeof draft.forMemberName === 'string' && draft.forMemberName.trim()
+        ? draft.forMemberName.trim().slice(0, 60)
+        : undefined,
     createdAt: draft.createdAt || now,
     updatedAt: draft.updatedAt || now,
   };
@@ -1423,6 +1456,19 @@ const EXTRA_FAMILY_COLOR_FALLBACKS: FamilyMemberColorOption[] = [
   },
 ];
 
+export function normalizeHexColorInput(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^#+/, '');
+  if (/^[0-9a-fA-F]{6}$/.test(cleaned)) {
+    return `#${cleaned.toUpperCase()}`;
+  }
+  if (/^[0-9a-fA-F]{3}$/.test(cleaned)) {
+    const [r, g, b] = cleaned.split('');
+    return `#${r}${r}${g}${g}${b}${b}`.toUpperCase();
+  }
+  return null;
+}
+
 export function isCustomHexFamilyColor(colorKey: string | undefined): boolean {
   return Boolean(colorKey && VIBRANT_HEX_REGEX.test(colorKey.trim()));
 }
@@ -1434,8 +1480,8 @@ export function getFamilyMemberColorStyle(colorKey: string | undefined): FamilyM
     EXTRA_FAMILY_COLOR_FALLBACKS.find((opt) => opt.key === trimmed);
   if (preset) return preset;
 
-  if (VIBRANT_HEX_REGEX.test(trimmed)) {
-    const normalizedHex = trimmed.toUpperCase();
+  const normalizedHex = normalizeHexColorInput(trimmed);
+  if (normalizedHex) {
     const { r, g, b } = hexToRgb(normalizedHex);
     const lum = getRelativeLuminance(r, g, b);
     return {
@@ -1525,3 +1571,30 @@ export function saveFrequentShopItems(items: FrequentShopItem[]): void {
   }
 }
 
+const REMEMBER_THINGS_FAMILY_PREFIX = 'cinnanone_rt_family_v1_';
+
+export function loadRememberThingsFamilyId(uid: string): string | null {
+  try {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) return null;
+    const raw = localStorage.getItem(`${REMEMBER_THINGS_FAMILY_PREFIX}${cleanUid}`);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveRememberThingsFamilyId(uid: string, familyId: string | null): void {
+  try {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) return;
+    const key = `${REMEMBER_THINGS_FAMILY_PREFIX}${cleanUid}`;
+    if (!familyId || !familyId.trim()) {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, familyId.trim());
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}

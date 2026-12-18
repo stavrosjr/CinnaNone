@@ -6,6 +6,30 @@ export interface ChangelogEntry {
 
 export const APP_CHANGELOG: ChangelogEntry[] = [
   {
+    version: '1.2.0',
+    title: 'Tablet Recipe Reader Redesign',
+    changes: [
+      'Redesigned the tablet Recipe Reader with a pinned slim action bar and a Hide/Show info toggle so Ingredients and Method glide smoothly over the dish photo and metadata.',
+      'Folded quiet Safe dietary status into the collapsible hero while keeping allergen Alerts pinned right under the action bar.',
+    ],
+  },
+  {
+    version: '1.1.1',
+    title: 'Household Sync Permission Fix',
+    changes: [
+      'Fixed a Firestore list-query permissions error when detecting linked RememberThings households on sign-in.',
+    ],
+  },
+  {
+    version: '1.1.0',
+    title: 'Custom Member Colours, Recipe List Import & School Ingredient Tags',
+    changes: [
+      'Added full custom hex colour pickers and editable #RRGGBB codes alongside quick presets for household members, rendered across Profile Manager, Recipes, Shopping List, and In Shop mode.',
+      'Added an Add Ingredients to List checklist picker on saved recipes to send selected ingredients to the shared Family Shopping List under a chosen person’s name and optionally schedule a household food event.',
+      'Added person filtering tabs, Group by person sections, and compact School badges for food lesson items imported from RememberThings in both Family Shopping List and In Shop mode.',
+    ],
+  },
+  {
     version: '1.0.24',
     title: 'Google Recipe Photo Search, Auto Source Linking & Bulk Approval Queue',
     changes: [

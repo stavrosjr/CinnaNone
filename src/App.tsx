@@ -44,23 +44,33 @@ import { auth, signInWithGoogle, signOutUser } from './lib/firebase';
 import {
   createFamilyInviteInCloud,
   createFamilyListInCloud,
+  createRememberThingsFoodEventInCloud,
+  createRememberThingsHousehold,
   deleteFamilyInviteFromCloud,
   deleteFamilyListFromCloud,
   deleteFamilyListItemFromCloud,
+  deleteRememberThingsFamilyListItemFromCloud,
   fetchFamilyInviteFromCloud,
   fetchFamilyListItemsFromCloud,
   fetchSharedRecipeFromCloud,
+  findRememberThingsHouseholdForUser,
   importRecipeChecklistToFamilyList,
   joinFamilyListWithInviteInCloud,
+  joinRememberThingsHouseholdByCode,
   leaveFamilyListInCloud,
+  leaveRememberThingsHousehold,
   removeFamilyMemberFromCloud,
   subscribeToFamilyInvites,
   subscribeToFamilyListItems,
   subscribeToFamilyMembers,
   subscribeToJoinedFamilyLists,
+  subscribeToRememberThingsFamilyListItems,
+  subscribeToRememberThingsHousehold,
   updateFamilyListTitleInCloud,
   updateFamilyMemberProfileInCloud,
+  updateRememberThingsMemberColorInCloud,
   upsertFamilyListItemToCloud,
+  upsertRememberThingsFamilyListItemInCloud,
 } from './lib/firestoreStore';
 import {
   encodePantryPayload,
@@ -153,6 +163,7 @@ import type {
   RecipeBookStatus,
   RecipeCategory,
   RecipeChecklistItem,
+  RememberThingsHousehold,
   RestockItem,
   SavedRecipe,
   ScanHistoryItem,
@@ -577,6 +588,12 @@ export default function App() {
   const [familyMembers, setFamilyMembers] = useState<FamilyMember[]>([]);
   const [familyInvites, setFamilyInvites] = useState<FamilyInvite[]>([]);
 
+  // RememberThings Household state (shared Firestore `families/{familyId}`)
+  const [household, setHousehold] = useState<RememberThingsHousehold | null>(null);
+  const [householdLoading, setHouseholdLoading] = useState(false);
+  const [householdError, setHouseholdError] = useState<string | null>(null);
+  const [householdFamilyItems, setHouseholdFamilyItems] = useState<FamilyListItem[]>([]);
+
   const [pendingFamilyInvite, setPendingFamilyInvite] = useState<PendingFamilyInvite | null>(() =>
     loadPendingFamilyInvite()
   );
@@ -640,6 +657,9 @@ export default function App() {
 
   const familyItemsRef = useRef(familyItems);
   familyItemsRef.current = familyItems;
+
+  const householdFamilyItemsRef = useRef(householdFamilyItems);
+  householdFamilyItemsRef.current = householdFamilyItems;
 
   const localActiveProfileIdRef = useRef(activeProfileId);
   localActiveProfileIdRef.current = activeProfileId;
@@ -1233,6 +1253,25 @@ export default function App() {
 
       unsubscribeCloudRecords = nextUnsubCloud;
       unsubscribeJoinedFamilyLists = nextUnsubFamilyLists;
+
+      // Auto-detect existing RememberThings household (`families`) for signed-in user
+      setHouseholdLoading(true);
+      setHouseholdError(null);
+      try {
+        const detected = await findRememberThingsHouseholdForUser(user.uid);
+        if (!isStaleSession()) {
+          setHousehold(detected);
+        }
+      } catch (err) {
+        if (!isStaleSession()) {
+          console.error('RememberThings household lookup failed:', err);
+          setHouseholdError('Could not check your RememberThings household right now.');
+        }
+      } finally {
+        if (!isStaleSession()) {
+          setHouseholdLoading(false);
+        }
+      }
     };
 
     const unsubscribeAuth = onAuthStateChanged(auth, async (user) => {
@@ -1249,6 +1288,9 @@ export default function App() {
         setFamilyItems([]);
         setFamilyMembers([]);
         setFamilyInvites([]);
+        setHousehold(null);
+        setHouseholdLoading(false);
+        setHouseholdError(null);
         return;
       }
 
@@ -1272,24 +1314,48 @@ export default function App() {
     };
   }, [syncRetrySeq, clearDirtySyncIds]);
 
+  const effectiveJoinedFamilyLists = useMemo<JoinedFamilyListRef[]>(() => {
+    if (joinedFamilyLists.length > 0) return joinedFamilyLists;
+    if (!authUser || !household) return [];
+    const myMember = household.members.find((m) => m.uid === authUser.uid || m.memberId === authUser.uid);
+    return [
+      {
+        userId: authUser.uid,
+        listId: '__household__',
+        ownerUid: household.ownerUid || authUser.uid,
+        title: household.name || 'Family Shopping List',
+        inviteCode: household.inviteCode || '',
+        displayName:
+          myMember?.name ||
+          authUser.displayName?.split(' ')[0] ||
+          activeProfile.name ||
+          'Me',
+        colorKey: myMember?.colour || myMember?.colorKey || 'forest',
+        role: 'owner',
+        joinedAt: '',
+        updatedAt: household.updatedAt || '',
+      },
+    ];
+  }, [joinedFamilyLists, authUser, household, activeProfile.name]);
+
   const resolvedActiveFamilyListId = useMemo(() => {
-    if (!authUser || joinedFamilyLists.length === 0) return null;
+    if (!authUser || effectiveJoinedFamilyLists.length === 0) return null;
     if (activeFamilyListSelection === '__personal__') return null;
     if (
       activeFamilyListSelection &&
-      joinedFamilyLists.some((l) => l.listId === activeFamilyListSelection)
+      effectiveJoinedFamilyLists.some((l) => l.listId === activeFamilyListSelection)
     ) {
       return activeFamilyListSelection;
     }
-    return joinedFamilyLists[0].listId;
-  }, [authUser, joinedFamilyLists, activeFamilyListSelection]);
+    return effectiveJoinedFamilyLists[0].listId;
+  }, [authUser, effectiveJoinedFamilyLists, activeFamilyListSelection]);
 
   const activeFamilyListRef = useMemo(
     () =>
       resolvedActiveFamilyListId
-        ? joinedFamilyLists.find((l) => l.listId === resolvedActiveFamilyListId) || null
+        ? effectiveJoinedFamilyLists.find((l) => l.listId === resolvedActiveFamilyListId) || null
         : null,
-    [joinedFamilyLists, resolvedActiveFamilyListId]
+    [effectiveJoinedFamilyLists, resolvedActiveFamilyListId]
   );
 
   const handleSelectFamilyListId = useCallback((listId: string | null) => {
@@ -1304,7 +1370,7 @@ export default function App() {
 
   // Subscribe to active Family List's items (and members/invites if central list owner)
   useEffect(() => {
-    if (!authUser || !activeFamilyListRef) {
+    if (!authUser || !activeFamilyListRef || activeFamilyListRef.listId === '__household__') {
       setFamilyItems([]);
       setFamilyMembers([]);
       setFamilyInvites([]);
@@ -1347,6 +1413,57 @@ export default function App() {
       if (unsubInvites) unsubInvites();
     };
   }, [authUser, activeFamilyListRef]);
+
+  // Subscribe to live RememberThings household document, member profiles & shared familyLists when linked
+  const linkedHouseholdId = household?.familyId || null;
+  useEffect(() => {
+    if (!authUser || !linkedHouseholdId) {
+      setHouseholdFamilyItems([]);
+      return;
+    }
+
+    const unsubscribeHousehold = subscribeToRememberThingsHousehold(
+      linkedHouseholdId,
+      (updated) => {
+        setHousehold(updated);
+        setHouseholdError(null);
+      },
+      (err) => {
+        console.error('RememberThings household listener error:', err);
+      }
+    );
+
+    const unsubscribeHouseholdLists = subscribeToRememberThingsFamilyListItems(
+      linkedHouseholdId,
+      (items) => {
+        setHouseholdFamilyItems(items);
+      },
+      (err) => {
+        console.error('RememberThings familyLists listener error:', err);
+      }
+    );
+
+    return () => {
+      unsubscribeHousehold();
+      unsubscribeHouseholdLists();
+    };
+  }, [authUser, linkedHouseholdId]);
+
+  const effectiveFamilyItems = useMemo(() => {
+    if (!activeFamilyListRef) return [];
+    if (activeFamilyListRef.listId === '__household__') {
+      return householdFamilyItems;
+    }
+    if (householdFamilyItems.length === 0) return familyItems;
+    const seen = new Set(familyItems.map((i) => i.itemId));
+    return [
+      ...familyItems,
+      ...householdFamilyItems.filter((i) => !seen.has(i.itemId)),
+    ].sort((a, b) => {
+      if (a.checked !== b.checked) return a.checked ? 1 : -1;
+      return b.createdAt.localeCompare(a.createdAt);
+    });
+  }, [activeFamilyListRef, familyItems, householdFamilyItems]);
 
   const handleSignIn = async () => {
     setProfileMenuOpen(false);
@@ -2798,16 +2915,31 @@ export default function App() {
 
   const handleUpsertFamilyItem = useCallback(
     async (listId: string, item: FamilyListItem) => {
+      const targetFamilyId = item.householdFamilyId || (listId === '__household__' ? household?.familyId : undefined);
+      if (targetFamilyId && authUser) {
+        await upsertRememberThingsFamilyListItemInCloud(targetFamilyId, authUser.uid, item);
+        return;
+      }
       await upsertFamilyListItemToCloud(listId, item);
     },
-    []
+    [authUser, household?.familyId]
   );
 
   const handleDeleteFamilyItem = useCallback(
     async (listId: string, itemId: string) => {
+      const matchingHouseholdItem = householdFamilyItemsRef.current.find(
+        (item) => item.itemId === itemId
+      );
+      const targetFamilyId =
+        matchingHouseholdItem?.householdFamilyId ||
+        (listId === '__household__' ? household?.familyId : undefined);
+      if (targetFamilyId) {
+        await deleteRememberThingsFamilyListItemFromCloud(targetFamilyId, itemId);
+        return;
+      }
       await deleteFamilyListItemFromCloud(listId, itemId);
     },
-    []
+    [household?.familyId]
   );
 
   const handleImportPersonalToFamily = useCallback(
@@ -2832,23 +2964,101 @@ export default function App() {
         ? localRecipeChecklistRef.current.filter((c) => checklistIdSet.has(c.id))
         : localRecipeChecklistRef.current;
 
-      const existingItems =
-        selection?.existingItemsOverride ??
-        (activeFamilyListRef?.listId === listRef.listId
-          ? familyItemsRef.current
-          : await fetchFamilyListItemsFromCloud(
-              listRef.listId,
-              authUser.uid,
-              listRef.role === 'owner'
-            ));
+      let count = 0;
+      if (listRef.listId === '__household__' && household) {
+        const existingKeys = new Set(
+          (selection?.existingItemsOverride ?? householdFamilyItemsRef.current)
+            .map((i) => i.name.trim().toLowerCase().replace(/\s+/g, ' '))
+        );
+        const uidPrefix = authUser.uid.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 8);
+        const stamp = Date.now().toString(36);
+        for (const r of restockToImport) {
+          const norm = r.name.trim().toLowerCase().replace(/\s+/g, ' ');
+          if (!norm || existingKeys.has(norm)) continue;
+          existingKeys.add(norm);
+          const itemId = `hh_rst_${uidPrefix}_${stamp}_${count}`;
+          await upsertRememberThingsFamilyListItemInCloud(household.familyId, authUser.uid, {
+            listId: '__household__',
+            itemId,
+            ownerUid: household.ownerUid || authUser.uid,
+            addedByUid: authUser.uid,
+            addedByName: listRef.displayName,
+            addedByColor: listRef.colorKey,
+            name: r.name,
+            amount: r.packSize || '',
+            quantityCount: Math.min(99, Math.max(1, Math.round(r.quantityCount || 1))),
+            note: r.note || '',
+            recipeTitle: r.brand ? `${r.brand} · Shopping List` : 'Shopping List',
+            checked: Boolean(r.bought),
+            checkedByName: r.bought ? listRef.displayName : '',
+            priceQuotes: r.storeQuotes,
+            priceCheckedAt: r.priceCheckedAt || '',
+            matchedProductTitle: r.matchedProductTitle || '',
+            matchedPackSize: r.packSize || '',
+            forMemberId: r.forMemberId,
+            forMemberName: r.forMemberName,
+            assignedMemberId: r.forMemberId,
+            assignedMemberName: r.forMemberName,
+            memberColour: r.memberColour,
+            householdFamilyId: household.familyId,
+            createdAt: r.createdAt || new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          });
+          count += 1;
+        }
+        for (const c of checklistToImport) {
+          const norm = c.name.trim().toLowerCase().replace(/\s+/g, ' ');
+          if (!norm || existingKeys.has(norm)) continue;
+          existingKeys.add(norm);
+          const itemId = `hh_chk_${uidPrefix}_${stamp}_${count}`;
+          await upsertRememberThingsFamilyListItemInCloud(household.familyId, authUser.uid, {
+            listId: '__household__',
+            itemId,
+            ownerUid: household.ownerUid || authUser.uid,
+            addedByUid: authUser.uid,
+            addedByName: listRef.displayName,
+            addedByColor: listRef.colorKey,
+            name: c.name,
+            amount: c.amount || '',
+            quantityCount: Math.min(99, Math.max(1, Math.round(c.quantityCount || 1))),
+            note: '',
+            recipeTitle: c.recipeTitle || 'Shopping List',
+            checked: Boolean(c.checked),
+            checkedByName: c.checked ? listRef.displayName : '',
+            priceQuotes: c.priceQuotes,
+            priceCheckedAt: c.priceCheckedAt || '',
+            matchedProductTitle: c.matchedProductTitle || '',
+            matchedPackSize: c.matchedPackSize || '',
+            forMemberId: c.forMemberId,
+            forMemberName: c.forMemberName,
+            assignedMemberId: c.forMemberId,
+            assignedMemberName: c.forMemberName,
+            memberColour: c.memberColour,
+            householdFamilyId: household.familyId,
+            createdAt: c.addedAt || new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          });
+          count += 1;
+        }
+      } else {
+        const existingItems =
+          selection?.existingItemsOverride ??
+          (activeFamilyListRef?.listId === listRef.listId
+            ? familyItemsRef.current
+            : await fetchFamilyListItemsFromCloud(
+                listRef.listId,
+                authUser.uid,
+                listRef.role === 'owner'
+              ));
 
-      const count = await importRecipeChecklistToFamilyList({
-        uid: authUser.uid,
-        listRef,
-        checklist: checklistToImport,
-        restockItems: restockToImport,
-        existingItems,
-      });
+        count = await importRecipeChecklistToFamilyList({
+          uid: authUser.uid,
+          listRef,
+          checklist: checklistToImport,
+          restockItems: restockToImport,
+          existingItems,
+        });
+      }
 
       if (mode === 'move') {
         if (selection) {
@@ -2866,7 +3076,7 @@ export default function App() {
       }
       return count;
     },
-    [authUser, activeFamilyListRef, handleClearAllRestock, handleRemoveRestockItems]
+    [authUser, household, activeFamilyListRef, handleClearAllRestock, handleRemoveRestockItems]
   );
 
   const handleExportFamilyToPersonal = useCallback(
@@ -2887,17 +3097,122 @@ export default function App() {
           priceStatus: fi.priceStatus,
           matchedProductTitle: fi.matchedProductTitle,
           bought: Boolean(fi.checked),
+          forMemberId: fi.assignedMemberId || fi.forMemberId,
+          forMemberName: fi.assignedMemberName || fi.forMemberName,
+          memberColour: fi.memberColour,
         });
         if (!fi.priceQuotes || fi.priceQuotes.length === 0) {
           fetchAndApplyRestockPriceInBackground(added);
         }
         if (mode === 'move') {
-          await deleteFamilyListItemFromCloud(listRef.listId, fi.itemId);
+          await handleDeleteFamilyItem(fi.listId || listRef.listId, fi.itemId);
         }
       }
       return items.length;
     },
-    [handleAddOrMergeRestockItem, fetchAndApplyRestockPriceInBackground]
+    [handleAddOrMergeRestockItem, fetchAndApplyRestockPriceInBackground, handleDeleteFamilyItem]
+  );
+
+  const handleJoinHouseholdByCode = useCallback(
+    async (inviteCode: string, displayName?: string) => {
+      if (!authUser) {
+        throw new Error('Sign in with Google first to join a family.');
+      }
+      setHouseholdError(null);
+      const fallbackName =
+        displayName?.trim() ||
+        authUser.displayName?.split(' ')[0] ||
+        activeProfile.name ||
+        'Family Member';
+      const joined = await joinRememberThingsHouseholdByCode({
+        uid: authUser.uid,
+        displayName: fallbackName,
+        inviteCode,
+      });
+      setHousehold(joined);
+      return joined;
+    },
+    [authUser, activeProfile.name]
+  );
+
+  const handleCreateHousehold = useCallback(
+    async (familyName: string, ownerName?: string) => {
+      if (!authUser) {
+        throw new Error('Sign in with Google first to create a family.');
+      }
+      setHouseholdError(null);
+      const fallbackOwner =
+        ownerName?.trim() ||
+        authUser.displayName?.split(' ')[0] ||
+        activeProfile.name ||
+        'Parent';
+      const created = await createRememberThingsHousehold({
+        uid: authUser.uid,
+        familyName,
+        ownerName: fallbackOwner,
+      });
+      setHousehold(created);
+      return created;
+    },
+    [authUser, activeProfile.name]
+  );
+
+  const handleLeaveHousehold = useCallback(async () => {
+    if (!authUser || !household) return;
+    await leaveRememberThingsHousehold(authUser.uid, household.familyId);
+    setHousehold(null);
+  }, [authUser, household]);
+
+  const handleUpdateHouseholdMemberColor = useCallback(
+    async (memberId: string, colour: FamilyMemberColorKey) => {
+      if (!authUser || !household) return;
+      const hex = await updateRememberThingsMemberColorInCloud({
+        familyId: household.familyId,
+        memberId,
+        colour,
+      });
+      setHousehold((prev) =>
+        prev
+          ? {
+              ...prev,
+              members: prev.members.map((m) =>
+                m.memberId === memberId ? { ...m, colorKey: hex, colour: hex } : m
+              ),
+            }
+          : prev
+      );
+    },
+    [authUser, household]
+  );
+
+  const handleCreateHouseholdFoodEvent = useCallback(
+    async (params: {
+      title: string;
+      date: string;
+      assignedMemberId?: string;
+      assignedMemberName?: string;
+      memberColour?: string;
+      recipeId?: string;
+      recipeTitle?: string;
+      notes?: string;
+    }) => {
+      if (!authUser || !household) {
+        throw new Error('Link a RememberThings household first.');
+      }
+      await createRememberThingsFoodEventInCloud({
+        familyId: household.familyId,
+        uid: authUser.uid,
+        title: params.title,
+        date: params.date,
+        assignedMemberId: params.assignedMemberId,
+        assignedMemberName: params.assignedMemberName,
+        memberColour: params.memberColour,
+        recipeId: params.recipeId,
+        recipeTitle: params.recipeTitle,
+        notes: params.notes,
+      });
+    },
+    [authUser, household]
   );
 
   const handleCloseFamilyInviteModal = useCallback(() => {
@@ -3083,7 +3398,7 @@ export default function App() {
 
   const shopNavBadgeCount = useMemo(() => {
     if (activeFamilyListRef) {
-      return familyItems.filter((item) => !item.checked).length;
+      return effectiveFamilyItems.filter((item) => !item.checked).length;
     }
     const activeRestockKeys = new Set(
       restockList
@@ -3096,7 +3411,7 @@ export default function App() {
         !activeRestockKeys.has(item.name.trim().toLowerCase().replace(/\s+/g, ' '))
     ).length;
     return activeRestockCount + uniqueChecklistUnchecked;
-  }, [activeFamilyListRef, familyItems, restockList, recipeChecklist, activeRestockCount]);
+  }, [activeFamilyListRef, effectiveFamilyItems, restockList, recipeChecklist, activeRestockCount]);
 
   const navItems: Array<{
     id: AppTab;
@@ -3720,10 +4035,10 @@ export default function App() {
               currentUid={authUser?.uid || null}
               defaultDisplayName={authUser?.displayName?.split(' ')[0] || activeProfile.name || 'Me'}
               onSignIn={handleSignIn}
-              joinedFamilyLists={joinedFamilyLists}
+              joinedFamilyLists={effectiveJoinedFamilyLists}
               activeFamilyListId={resolvedActiveFamilyListId}
               onSelectFamilyListId={handleSelectFamilyListId}
-              familyItems={familyItems}
+              familyItems={effectiveFamilyItems}
               familyMembers={familyMembers}
               familyInvites={familyInvites}
               onCreateFamilyList={handleCreateFamilyList}
@@ -3749,6 +4064,10 @@ export default function App() {
               requestedSection={pendingShopSection}
               pendingSharedText={pendingSharedShopText}
               onConsumePendingSharedText={handleConsumePendingSharedShopText}
+              household={household}
+              householdMembers={household?.members || []}
+              onJoinHousehold={handleJoinHouseholdByCode}
+              onCreateHousehold={handleCreateHousehold}
               onGoToHistory={() => setActiveTab('history')}
             />
           )}
@@ -3765,7 +4084,13 @@ export default function App() {
               onUpdateRestockItem={handleUpdateRestockItem}
               onRemoveRestockItem={handleRemoveRestockItem}
               activeFamilyList={activeFamilyListRef}
-              familyItems={familyItems}
+              familyItems={effectiveFamilyItems}
+              householdMembers={household?.members || []}
+              householdName={household?.name || null}
+              householdId={household?.familyId || null}
+              onCreateHouseholdFoodEvent={
+                household && authUser ? handleCreateHouseholdFoodEvent : undefined
+              }
               onUpsertFamilyItem={handleUpsertFamilyItem}
               onDeleteFamilyItem={handleDeleteFamilyItem}
               recipeBook={recipeBook}
@@ -3825,6 +4150,19 @@ export default function App() {
               onUpdateProfile={handleUpdateProfile}
               onCreateProfile={handleCreateProfile}
               onDeleteProfile={handleDeleteProfile}
+              isSignedIn={Boolean(authUser)}
+              authEmail={authUser?.email || null}
+              authDisplayName={authUser?.displayName || null}
+              onSignIn={handleSignIn}
+              household={household}
+              householdLoading={householdLoading}
+              householdError={householdError}
+              onJoinHousehold={handleJoinHouseholdByCode}
+              onCreateHousehold={handleCreateHousehold}
+              onLeaveHousehold={handleLeaveHousehold}
+              onUpdateHouseholdMemberColor={
+                household && authUser ? handleUpdateHouseholdMemberColor : undefined
+              }
             />
           )}
           </main>

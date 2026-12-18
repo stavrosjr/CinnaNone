@@ -4,14 +4,18 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Cloud,
+  Copy,
   ExternalLink,
   Globe,
+  KeyRound,
   Loader2,
   LogOut,
   Plus,
   Sparkles,
   Trash2,
   UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -26,10 +30,18 @@ import {
   subscribeOffCredentials,
   type OffCredentials,
 } from '../lib/offAuth';
+import {
+  FAMILY_MEMBER_COLOR_OPTIONS,
+  getFamilyMemberColorStyle,
+  normalizeHexColorInput,
+} from '../lib/storage';
 import { useBackHandler } from '../lib/useBackNavigation';
 import type {
   DietaryPreference,
+  FamilyMemberColorKey,
+  HouseholdMemberProfile,
   MeasurementUnitDefault,
+  RememberThingsHousehold,
   TriggerKind,
   UserProfile,
 } from '../types/allergen';
@@ -46,6 +58,20 @@ interface ProfileManagerProps {
   onUpdateProfile: (updated: UserProfile) => void;
   onCreateProfile: (newProfile: UserProfile) => void;
   onDeleteProfile: (profileId: string) => void;
+  isSignedIn?: boolean;
+  authEmail?: string | null;
+  authDisplayName?: string | null;
+  onSignIn?: () => void;
+  household?: RememberThingsHousehold | null;
+  householdLoading?: boolean;
+  householdError?: string | null;
+  onJoinHousehold?: (inviteCode: string, displayName?: string) => Promise<RememberThingsHousehold>;
+  onCreateHousehold?: (familyName: string, ownerName?: string) => Promise<RememberThingsHousehold>;
+  onLeaveHousehold?: () => Promise<void>;
+  onUpdateHouseholdMemberColor?: (
+    memberId: string,
+    colour: FamilyMemberColorKey
+  ) => Promise<void>;
 }
 
 export const ProfileManager: React.FC<ProfileManagerProps> = ({
@@ -60,6 +86,17 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   onUpdateProfile,
   onCreateProfile,
   onDeleteProfile,
+  isSignedIn = false,
+  authEmail = null,
+  authDisplayName = null,
+  onSignIn,
+  household = null,
+  householdLoading = false,
+  householdError = null,
+  onJoinHousehold,
+  onCreateHousehold,
+  onLeaveHousehold,
+  onUpdateHouseholdMemberColor,
 }) => {
   const [isAllergensExpanded, setIsAllergensExpanded] = useState<boolean>(
     () => Boolean(isFirstRunSetup)
@@ -68,6 +105,58 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   const [showNewProfileModal, setShowNewProfileModal] = useState(false);
   const [showAddCustomModal, setShowAddCustomModal] = useState(false);
   const [showOffAccountModal, setShowOffAccountModal] = useState(false);
+
+  // RememberThings Household linking state
+  const [householdMode, setHouseholdMode] = useState<'join' | 'create'>('join');
+  const [joinInviteCode, setJoinInviteCode] = useState('');
+  const [joinDisplayName, setJoinDisplayName] = useState('');
+  const [createFamilyName, setCreateFamilyName] = useState('');
+  const [createOwnerName, setCreateOwnerName] = useState('');
+  const [householdBusy, setHouseholdBusy] = useState(false);
+  const [householdActionError, setHouseholdActionError] = useState<string | null>(null);
+  const [householdActionNotice, setHouseholdActionNotice] = useState<string | null>(null);
+  const [copiedHouseholdCode, setCopiedHouseholdCode] = useState(false);
+  const [confirmLeaveHousehold, setConfirmLeaveHousehold] = useState(false);
+  const [memberHexDrafts, setMemberHexDrafts] = useState<Record<string, string>>({});
+  const [savingMemberColorId, setSavingMemberColorId] = useState<string | null>(null);
+  const [openPresetsMemberId, setOpenPresetsMemberId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!household?.members) {
+      setMemberHexDrafts({});
+      return;
+    }
+    const next: Record<string, string> = {};
+    for (const m of household.members) {
+      next[m.memberId] = getFamilyMemberColorStyle(m.colour || m.colorKey).swatchHex;
+    }
+    setMemberHexDrafts(next);
+  }, [household?.members]);
+
+  const commitHouseholdMemberColor = async (
+    member: HouseholdMemberProfile,
+    nextRawColor: FamilyMemberColorKey
+  ) => {
+    if (!onUpdateHouseholdMemberColor) return;
+    const targetHex = getFamilyMemberColorStyle(nextRawColor).swatchHex;
+    setMemberHexDrafts((prev) => ({ ...prev, [member.memberId]: targetHex }));
+    setSavingMemberColorId(member.memberId);
+    setHouseholdActionError(null);
+    try {
+      await onUpdateHouseholdMemberColor(member.memberId, targetHex);
+      setHouseholdActionNotice(`Updated ${member.name}'s colour to ${targetHex}.`);
+    } catch (err) {
+      setHouseholdActionError(
+        err instanceof Error ? err.message : `Could not update ${member.name}'s colour.`
+      );
+      setMemberHexDrafts((prev) => ({
+        ...prev,
+        [member.memberId]: getFamilyMemberColorStyle(member.colour || member.colorKey).swatchHex,
+      }));
+    } finally {
+      setSavingMemberColorId((prev) => (prev === member.memberId ? null : prev));
+    }
+  };
 
   useBackHandler(showNewProfileModal, () => setShowNewProfileModal(false), 30);
   useBackHandler(showAddCustomModal, () => setShowAddCustomModal(false), 30);
@@ -100,6 +189,16 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   useEffect(() => {
     return subscribeOffCredentials(setOffCreds);
   }, []);
+
+  useEffect(() => {
+    const defaultName = authDisplayName?.split(' ')[0] || activeProfile.name || '';
+    if (!joinDisplayName && defaultName) {
+      setJoinDisplayName(defaultName);
+    }
+    if (!createOwnerName && defaultName) {
+      setCreateOwnerName(defaultName);
+    }
+  }, [authDisplayName, activeProfile.name, joinDisplayName, createOwnerName]);
 
   useEffect(() => {
     if (isFirstRunSetup) {
@@ -397,6 +496,555 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
           </button>
         </section>
       )}
+
+      {/* RememberThings Household Link & Synced Members */}
+      <section
+        aria-label="RememberThings household connection"
+        className="bg-white rounded-3xl p-3.5 sm:p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-3"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-2xl bg-[#E7F2EC] text-[#146C43] flex items-center justify-center shrink-0 mt-0.5">
+              <Users className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-lg font-extrabold text-[#1E2421] tracking-tight font-display">
+                RememberThings Household
+              </h2>
+              <p className="text-xs text-[#646E68]">
+                {household
+                  ? 'Linked for shared member & child tagging across recipes and shopping lists.'
+                  : 'Connect your household so recipes and shopping items tag the exact same family members.'}
+              </p>
+            </div>
+          </div>
+
+          {household && household.inviteCode && (
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(household.inviteCode);
+                  setCopiedHouseholdCode(true);
+                  window.setTimeout(() => setCopiedHouseholdCode(false), 2000);
+                } catch {
+                  // Clipboard unavailable
+                }
+              }}
+              className="min-h-[36px] px-3 py-1 rounded-xl bg-[#FAF7F2] hover:bg-[#E7F2EC] border border-[#DDD6C9] text-xs font-extrabold text-[#146C43] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              {copiedHouseholdCode ? (
+                <>
+                  <Check className="w-3.5 h-3.5" />
+                  <span>Copied {household.inviteCode}</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Code: {household.inviteCode}</span>
+                </>
+              )}
+            </button>
+          )}
+        </div>
+
+        {(householdError || householdActionError) && (
+          <div
+            role="alert"
+            className="rounded-xl bg-[#FFF6F2] border border-[#C85A28]/30 px-3 py-2 text-xs font-semibold text-[#9E3E14]"
+          >
+            {householdActionError || householdError}
+          </div>
+        )}
+
+        {householdActionNotice && (
+          <div
+            role="status"
+            className="rounded-xl bg-[#E7F2EC] border border-[#146C43]/25 px-3 py-2 text-xs font-semibold text-[#146C43]"
+          >
+            {householdActionNotice}
+          </div>
+        )}
+
+        {!isSignedIn ? (
+          <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-3 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-bold text-[#1E2421]">
+                Sign in with Google to auto-link your family
+              </div>
+              <p className="text-[11px] text-[#646E68]">
+                If your account is already in RememberThings, your household and children load automatically.
+              </p>
+            </div>
+            {onSignIn && (
+              <button
+                type="button"
+                onClick={onSignIn}
+                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#146C43] hover:bg-[#198251] text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                <span>Sign in with Google</span>
+              </button>
+            )}
+          </div>
+        ) : householdLoading ? (
+          <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] px-3.5 py-3 flex items-center gap-2 text-xs font-semibold text-[#646E68]">
+            <Loader2 className="w-4 h-4 animate-spin text-[#146C43] shrink-0" />
+            <span>Checking for your RememberThings household…</span>
+          </div>
+        ) : household ? (
+          <div className="space-y-3">
+            <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-sm font-extrabold text-[#1E2421] truncate">
+                    {household.name}
+                  </div>
+                  <div className="text-[11px] text-[#646E68] truncate">
+                    {authEmail ? `Linked as ${authEmail}` : 'Synced via RememberThings'} ·{' '}
+                    {household.members.length}{' '}
+                    {household.members.length === 1 ? 'member' : 'members'}
+                  </div>
+                </div>
+                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#146C43] bg-[#E7F2EC] px-2.5 py-1 rounded-lg">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>Synced</span>
+                </span>
+              </div>
+
+              {household.members.length > 0 ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-[#646E68]">
+                      Synced Member Profiles
+                    </span>
+                    {onUpdateHouseholdMemberColor && (
+                      <span className="text-[10px] font-medium text-[#7A847D]">
+                        Tap swatch or enter #RRGGBB
+                      </span>
+                    )}
+                  </div>
+                  <div className="space-y-1.5">
+                    {household.members.map((member) => {
+                      const cStyle = getFamilyMemberColorStyle(member.colour || member.colorKey);
+                      const roleLabel =
+                        member.role === 'child'
+                          ? 'Child'
+                          : member.role === 'parent'
+                            ? 'Parent'
+                            : 'Member';
+                      const hexValue = memberHexDrafts[member.memberId] ?? cStyle.swatchHex;
+                      const isSaving = savingMemberColorId === member.memberId;
+                      const presetsOpen = openPresetsMemberId === member.memberId;
+                      const initial = member.name.trim().slice(0, 1).toUpperCase() || 'M';
+
+                      return (
+                        <div
+                          key={member.memberId}
+                          className="rounded-xl bg-white border border-[#EAE4D9] p-2 space-y-2"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                aria-hidden="true"
+                                className="w-7 h-7 rounded-full shrink-0 border border-black/10 flex items-center justify-center text-xs font-extrabold"
+                                style={{
+                                  backgroundColor: cStyle.swatchHex,
+                                  color: cStyle.badgeTextHex,
+                                }}
+                              >
+                                {member.avatarEmoji || initial}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="text-xs font-bold text-[#1E2421] truncate">
+                                  {member.name}
+                                </div>
+                                <div className="text-[10px] font-semibold text-[#646E68]">
+                                  {roleLabel}
+                                </div>
+                              </div>
+                            </div>
+
+                            {onUpdateHouseholdMemberColor && (
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <label
+                                  title={`Pick custom colour for ${member.name}`}
+                                  className="w-9 h-9 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#DDD6C9] flex items-center justify-center cursor-pointer relative overflow-hidden shrink-0"
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    className="w-5 h-5 rounded-full border border-black/15"
+                                    style={{ backgroundColor: cStyle.swatchHex }}
+                                  />
+                                  <input
+                                    type="color"
+                                    aria-label={`Choose colour for ${member.name}`}
+                                    disabled={isSaving}
+                                    value={cStyle.swatchHex}
+                                    onChange={(e) => {
+                                      const hex = normalizeHexColorInput(e.target.value);
+                                      if (hex) {
+                                        void commitHouseholdMemberColor(member, hex);
+                                      }
+                                    }}
+                                    className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                                  />
+                                </label>
+
+                                <input
+                                  type="text"
+                                  value={hexValue}
+                                  maxLength={7}
+                                  spellCheck={false}
+                                  disabled={isSaving}
+                                  aria-label={`Hex colour code for ${member.name}`}
+                                  onChange={(e) => {
+                                    const raw = e.target.value.toUpperCase();
+                                    const cleaned = raw.startsWith('#')
+                                      ? `#${raw.slice(1).replace(/[^0-9A-F]/g, '').slice(0, 6)}`
+                                      : `#${raw.replace(/[^0-9A-F]/g, '').slice(0, 6)}`;
+                                    setMemberHexDrafts((prev) => ({
+                                      ...prev,
+                                      [member.memberId]: cleaned,
+                                    }));
+                                    if (/^#[0-9A-F]{6}$/.test(cleaned)) {
+                                      void commitHouseholdMemberColor(member, cleaned);
+                                    }
+                                  }}
+                                  onBlur={() => {
+                                    const normalized = normalizeHexColorInput(hexValue);
+                                    if (normalized) {
+                                      if (normalized !== cStyle.swatchHex.toUpperCase()) {
+                                        void commitHouseholdMemberColor(member, normalized);
+                                      } else {
+                                        setMemberHexDrafts((prev) => ({
+                                          ...prev,
+                                          [member.memberId]: normalized,
+                                        }));
+                                      }
+                                    } else {
+                                      setMemberHexDrafts((prev) => ({
+                                        ...prev,
+                                        [member.memberId]: cStyle.swatchHex,
+                                      }));
+                                    }
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      const normalized = normalizeHexColorInput(hexValue);
+                                      if (normalized) {
+                                        void commitHouseholdMemberColor(member, normalized);
+                                      }
+                                    }
+                                  }}
+                                  className="w-[84px] min-h-[36px] px-2 py-1 rounded-xl bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] font-mono text-[11px] font-bold text-[#1E2421] tabular-nums outline-none uppercase"
+                                />
+
+                                <button
+                                  type="button"
+                                  disabled={isSaving}
+                                  aria-expanded={presetsOpen}
+                                  aria-label={`Preset colours for ${member.name}`}
+                                  onClick={() =>
+                                    setOpenPresetsMemberId((prev) =>
+                                      prev === member.memberId ? null : member.memberId
+                                    )
+                                  }
+                                  className="min-h-[36px] px-2 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#DDD6C9] text-[11px] font-bold text-[#4B544F] inline-flex items-center gap-1"
+                                >
+                                  {isSaving ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#146C43]" />
+                                  ) : (
+                                    <ChevronDown
+                                      className={`w-3.5 h-3.5 transition-transform ${
+                                        presetsOpen ? 'rotate-180' : ''
+                                      }`}
+                                    />
+                                  )}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          {onUpdateHouseholdMemberColor && presetsOpen && (
+                            <div className="pt-1.5 border-t border-[#F1ECE3] flex flex-wrap items-center gap-1.5">
+                              {FAMILY_MEMBER_COLOR_OPTIONS.map((opt) => {
+                                const selected =
+                                  cStyle.swatchHex.toUpperCase() === opt.swatchHex.toUpperCase();
+                                return (
+                                  <button
+                                    key={opt.key}
+                                    type="button"
+                                    title={opt.label}
+                                    aria-label={`Set ${member.name} colour to ${opt.label}`}
+                                    aria-pressed={selected}
+                                    onClick={() => {
+                                      setOpenPresetsMemberId(null);
+                                      void commitHouseholdMemberColor(member, opt.swatchHex);
+                                    }}
+                                    className={`w-7 h-7 rounded-lg flex items-center justify-center border transition-transform active:scale-95 ${
+                                      selected
+                                        ? 'border-[#1E2421] ring-2 ring-[#1E2421]/20'
+                                        : 'border-black/10 hover:scale-105'
+                                    }`}
+                                    style={{
+                                      backgroundColor: opt.swatchHex,
+                                      color: opt.badgeTextHex,
+                                    }}
+                                  >
+                                    {selected && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <p className="text-[11px] text-[#646E68]">
+                  Connected to household, with no member profiles saved yet.
+                </p>
+              )}
+            </div>
+
+            {onLeaveHousehold && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {!confirmLeaveHousehold ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmLeaveHousehold(true)}
+                    className="text-xs font-bold text-[#646E68] hover:text-[#9E3E14] transition-colors"
+                  >
+                    Switch or unlink household…
+                  </button>
+                ) : (
+                  <div className="w-full rounded-xl bg-[#FFF6F2] border border-[#C85A28]/30 p-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#9E3E14]">
+                      Unlink this device from &ldquo;{household.name}&rdquo;?
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={householdBusy}
+                        onClick={async () => {
+                          setHouseholdBusy(true);
+                          setHouseholdActionError(null);
+                          try {
+                            await onLeaveHousehold();
+                            setConfirmLeaveHousehold(false);
+                            setHouseholdActionNotice('Unlinked from household.');
+                          } catch (err) {
+                            setHouseholdActionError(
+                              err instanceof Error ? err.message : 'Could not unlink household.'
+                            );
+                          } finally {
+                            setHouseholdBusy(false);
+                          }
+                        }}
+                        className="min-h-[34px] px-3 py-1 rounded-lg bg-[#C85A28] text-white text-xs font-bold"
+                      >
+                        Unlink
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmLeaveHousehold(false)}
+                        className="min-h-[34px] px-3 py-1 rounded-lg bg-white border border-[#DDD6C9] text-xs font-bold text-[#1E2421]"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div
+              role="tablist"
+              aria-label="Household setup mode"
+              className="grid grid-cols-2 gap-1 p-1 rounded-2xl bg-[#EFEAE1] border border-[#E4DDD0]"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={householdMode === 'join'}
+                onClick={() => {
+                  setHouseholdMode('join');
+                  setHouseholdActionError(null);
+                  setHouseholdActionNotice(null);
+                }}
+                className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-colors ${
+                  householdMode === 'join'
+                    ? 'bg-white text-[#1E2421] shadow-2xs'
+                    : 'text-[#646E68] hover:text-[#1E2421]'
+                }`}
+              >
+                <KeyRound className="w-3.5 h-3.5 text-[#146C43]" />
+                <span>Join Existing Family</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={householdMode === 'create'}
+                onClick={() => {
+                  setHouseholdMode('create');
+                  setHouseholdActionError(null);
+                  setHouseholdActionNotice(null);
+                }}
+                className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-colors ${
+                  householdMode === 'create'
+                    ? 'bg-white text-[#1E2421] shadow-2xs'
+                    : 'text-[#646E68] hover:text-[#1E2421]'
+                }`}
+              >
+                <Plus className="w-3.5 h-3.5 text-[#146C43]" />
+                <span>Create New Family</span>
+              </button>
+            </div>
+
+            {householdMode === 'join' ? (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!onJoinHousehold || householdBusy) return;
+                  const code = joinInviteCode.trim();
+                  if (!code) {
+                    setHouseholdActionError('Enter your RememberThings household invite code.');
+                    return;
+                  }
+                  setHouseholdBusy(true);
+                  setHouseholdActionError(null);
+                  setHouseholdActionNotice(null);
+                  try {
+                    const joined = await onJoinHousehold(code, joinDisplayName.trim() || undefined);
+                    setJoinInviteCode('');
+                    setHouseholdActionNotice(`Joined "${joined.name}".`);
+                  } catch (err) {
+                    setHouseholdActionError(
+                      err instanceof Error
+                        ? err.message
+                        : 'Could not find a RememberThings household with that invite code.'
+                    );
+                  } finally {
+                    setHouseholdBusy(false);
+                  }
+                }}
+                className="space-y-2"
+              >
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={joinInviteCode}
+                    onChange={(e) => setJoinInviteCode(e.target.value)}
+                    maxLength={64}
+                    placeholder="RememberThings invite code"
+                    aria-label="Household invite code"
+                    className="min-h-[42px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] rounded-xl px-3 py-2 text-xs font-semibold text-[#1E2421] outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={joinDisplayName}
+                    onChange={(e) => setJoinDisplayName(e.target.value)}
+                    maxLength={40}
+                    placeholder="Your name (optional)"
+                    aria-label="Your name in household"
+                    className="min-h-[42px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] rounded-xl px-3 py-2 text-xs text-[#1E2421] outline-none"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-[#646E68]">
+                    Paste the household invite code from RememberThings to link without creating a duplicate family.
+                  </span>
+                  <button
+                    type="submit"
+                    disabled={householdBusy || !joinInviteCode.trim()}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-[#146C43] hover:bg-[#198251] disabled:opacity-55 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    {householdBusy ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Joining…</span>
+                      </>
+                    ) : (
+                      <span>Join Existing Family</span>
+                    )}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!onCreateHousehold || householdBusy) return;
+                  const famName = createFamilyName.trim() || 'Our Family';
+                  setHouseholdBusy(true);
+                  setHouseholdActionError(null);
+                  setHouseholdActionNotice(null);
+                  try {
+                    const created = await onCreateHousehold(
+                      famName,
+                      createOwnerName.trim() || undefined
+                    );
+                    setCreateFamilyName('');
+                    setHouseholdActionNotice(
+                      `Created "${created.name}" · Code ${created.inviteCode}`
+                    );
+                  } catch (err) {
+                    setHouseholdActionError(
+                      err instanceof Error ? err.message : 'Could not create household.'
+                    );
+                  } finally {
+                    setHouseholdBusy(false);
+                  }
+                }}
+                className="space-y-2"
+              >
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={createFamilyName}
+                    onChange={(e) => setCreateFamilyName(e.target.value)}
+                    maxLength={80}
+                    placeholder="Family name (e.g. The Smiths)"
+                    aria-label="New family name"
+                    className="min-h-[42px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] rounded-xl px-3 py-2 text-xs text-[#1E2421] outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={createOwnerName}
+                    onChange={(e) => setCreateOwnerName(e.target.value)}
+                    maxLength={40}
+                    placeholder="Your name"
+                    aria-label="Your name"
+                    className="min-h-[42px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] rounded-xl px-3 py-2 text-xs text-[#1E2421] outline-none"
+                  />
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={householdBusy}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-[#146C43] hover:bg-[#198251] disabled:opacity-55 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                  >
+                    {householdBusy ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Creating…</span>
+                      </>
+                    ) : (
+                      <span>Create New Family</span>
+                    )}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        )}
+      </section>
 
       {/* Profile Switcher */}
       <section className="bg-white rounded-3xl p-3.5 sm:p-4 shadow-[0_4px_20px_rgba(30,36,33,0.05)] border border-[#EAE4D9] space-y-2.5">

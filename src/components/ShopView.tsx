@@ -44,6 +44,7 @@ import {
   buildRestockItemId,
   buildShoppingListItemId,
   type FrequentShopItem,
+  getFamilyMemberColorStyle,
   loadFrequentShopItems,
   loadShopSupermarkets,
   MAIN_UK_SUPERMARKETS,
@@ -56,11 +57,13 @@ import type {
   FamilyListItem,
   FamilyMember,
   FamilyMemberColorKey,
+  HouseholdMemberProfile,
   JoinedFamilyListRef,
   PantryMark,
   PriceSearchItem,
   ProductData,
   RecipeChecklistItem,
+  RememberThingsHousehold,
   RestockItem,
   ScanHistoryItem,
   ScanVerdict,
@@ -176,6 +179,10 @@ interface ShopViewProps {
   requestedSection?: { section: 'buy_again' | 'shopping_list' | 'watch'; nonce: number } | null;
   pendingSharedText?: { text: string; nonce: number } | null;
   onConsumePendingSharedText?: () => void;
+  household?: RememberThingsHousehold | null;
+  householdMembers?: HouseholdMemberProfile[];
+  onJoinHousehold?: (inviteCode: string, displayName?: string) => Promise<RememberThingsHousehold>;
+  onCreateHousehold?: (familyName: string, ownerName?: string) => Promise<RememberThingsHousehold>;
   onGoToHistory: () => void;
 }
 
@@ -240,6 +247,10 @@ export const ShopView: React.FC<ShopViewProps> = ({
   requestedSection,
   pendingSharedText,
   onConsumePendingSharedText,
+  household = null,
+  householdMembers = [],
+  onJoinHousehold,
+  onCreateHousehold,
 }) => {
   const [activeSection, setActiveSection] = useState<'shopping_list' | 'watch'>(() =>
     resolveShopTab(requestedSection?.section)
@@ -248,6 +259,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
   const [addMode, setAddMode] = useState<'search' | 'quick_list'>('quick_list');
   const [quickListText, setQuickListText] = useState('');
   const [quickListFocusTrigger, setQuickListFocusTrigger] = useState(0);
+  const [selectedForMemberId, setSelectedForMemberId] = useState<string>('');
   const [isMessageImportOpen, setIsMessageImportOpen] = useState(false);
   const [messageImportMode, setMessageImportMode] = useState<ShopImportMode>('text');
   const [messageImportSeed, setMessageImportSeed] = useState('');
@@ -475,6 +487,20 @@ export const ShopView: React.FC<ShopViewProps> = ({
     [isSignedIn, activeFamilyListId, joinedFamilyLists]
   );
   const isFamilyMode = Boolean(activeFamilyList && isSignedIn && currentUid);
+
+  const selectedForMember = useMemo(
+    () =>
+      selectedForMemberId
+        ? householdMembers.find((m) => m.memberId === selectedForMemberId) || null
+        : null,
+    [householdMembers, selectedForMemberId]
+  );
+
+  useEffect(() => {
+    if (selectedForMemberId && !householdMembers.some((m) => m.memberId === selectedForMemberId)) {
+      setSelectedForMemberId('');
+    }
+  }, [householdMembers, selectedForMemberId]);
 
   useLayoutEffect(() => {
     if (isInitialSectionRef.current) {
@@ -1109,6 +1135,8 @@ export const ShopView: React.FC<ShopViewProps> = ({
       note?: string;
       sourceLabel?: string;
       quantityCount?: number;
+      forMemberId?: string;
+      forMemberName?: string;
     }): Promise<
       | { kind: 'family'; listId: string; itemId: string; item: FamilyListItem }
       | { kind: 'personal'; itemId: string }
@@ -1118,6 +1146,8 @@ export const ShopView: React.FC<ShopViewProps> = ({
       if (!cleanName) return null;
       const cleanNote = (draft.note ?? newItemNote).trim();
       const qty = Math.min(99, Math.max(1, Math.round(draft.quantityCount ?? addQuantity ?? 1)));
+      const effectiveMemberId = draft.forMemberId ?? selectedForMember?.memberId;
+      const effectiveMemberName = draft.forMemberName ?? selectedForMember?.name;
 
       if (isFamilyMode && activeFamilyList && currentUid) {
         const nowIso = new Date().toISOString();
@@ -1129,6 +1159,8 @@ export const ShopView: React.FC<ShopViewProps> = ({
           addedByUid: currentUid,
           addedByName: activeFamilyList.displayName,
           addedByColor: activeFamilyList.colorKey,
+          forMemberId: effectiveMemberId,
+          forMemberName: effectiveMemberName,
           name: cleanName.slice(0, 200),
           amount: (draft.packSize || '').slice(0, 60),
           quantityCount: qty,
@@ -1165,6 +1197,8 @@ export const ShopView: React.FC<ShopViewProps> = ({
         note: cleanNote,
         bought: false,
         quantityCount: qty,
+        forMemberId: effectiveMemberId,
+        forMemberName: effectiveMemberName,
       });
       void fetchPriceForRestockItem(created);
       return { kind: 'personal', itemId: created.id };
@@ -1178,6 +1212,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
       newItemNote,
       onAddOrMergeRestockItem,
       onUpsertFamilyItem,
+      selectedForMember,
     ]
   );
 
@@ -2339,6 +2374,54 @@ export const ShopView: React.FC<ShopViewProps> = ({
             </div>
           )}
 
+          {activeSection === 'shopping_list' && householdMembers.length > 0 && (
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+              <span className="text-[11px] font-bold text-[#646E68] whitespace-nowrap shrink-0">
+                For:
+              </span>
+              <button
+                type="button"
+                aria-pressed={selectedForMemberId === ''}
+                onClick={() => setSelectedForMemberId('')}
+                className={`min-h-[28px] px-2.5 py-0.5 rounded-lg border text-[11px] font-bold whitespace-nowrap shrink-0 transition-colors ${
+                  selectedForMemberId === ''
+                    ? 'bg-[#1E2421] border-[#1E2421] text-white'
+                    : 'bg-[#FAF7F2] border-[#E4DDD0] text-[#4B544F] hover:text-[#1E2421]'
+                }`}
+              >
+                Everyone
+              </button>
+              {householdMembers.map((member) => {
+                const isSelected = selectedForMemberId === member.memberId;
+                const cStyle = getFamilyMemberColorStyle(member.colorKey);
+                return (
+                  <button
+                    key={member.memberId}
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() =>
+                      setSelectedForMemberId((prev) =>
+                        prev === member.memberId ? '' : member.memberId
+                      )
+                    }
+                    className={`min-h-[28px] px-2.5 py-0.5 rounded-lg border text-[11px] font-bold whitespace-nowrap shrink-0 inline-flex items-center gap-1 transition-colors ${
+                      isSelected
+                        ? 'bg-[#146C43] border-[#146C43] text-white'
+                        : 'bg-[#FAF7F2] border-[#E4DDD0] text-[#4B544F] hover:text-[#1E2421]'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="w-2 h-2 rounded-full shrink-0 border border-black/10"
+                      style={{ backgroundColor: cStyle.swatchHex }}
+                    />
+                    <span>{member.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {activeSection === 'shopping_list' && addMode === 'quick_list' ? (
             <QuickListComposer
               value={quickListText}
@@ -3496,6 +3579,10 @@ export const ShopView: React.FC<ShopViewProps> = ({
               onDeleteFamilyItem={onDeleteFamilyItem}
               onImportPersonalToFamily={onImportPersonalToFamily}
               onExportFamilyToPersonal={onExportFamilyToPersonal}
+              household={household}
+              householdMembers={householdMembers}
+              onJoinHousehold={onJoinHousehold}
+              onCreateHousehold={onCreateHousehold}
               onOpenQuickList={() => {
                 setSelectedProduct(null);
                 setAddMode('quick_list');

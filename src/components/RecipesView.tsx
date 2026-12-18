@@ -6,6 +6,7 @@ import {
   BellOff,
   Bookmark,
   BookOpen,
+  Calendar,
   Camera,
   Check,
   CheckCircle2,
@@ -91,6 +92,7 @@ import {
 } from '../lib/recipeUtils';
 import {
   buildAiDietaryCheckCacheKey,
+  getFamilyMemberColorStyle,
   loadAiDietaryCheckCache,
   loadRecipeSortOrder,
   loadRecipeViewMode,
@@ -119,6 +121,8 @@ import {
   type DietaryPreference,
   type DietarySuitability,
   type FamilyListItem,
+  type HouseholdMemberProfile,
+  type HouseholdMemberTag,
   type JoinedFamilyListRef,
   type MeasurementUnitDefault,
   type PantryMark,
@@ -160,6 +164,19 @@ interface RecipesViewProps {
   familyItems?: FamilyListItem[];
   onUpsertFamilyItem?: (listId: string, item: FamilyListItem) => Promise<void>;
   onDeleteFamilyItem?: (listId: string, itemId: string) => Promise<void>;
+  householdMembers?: HouseholdMemberProfile[];
+  householdName?: string | null;
+  householdId?: string | null;
+  onCreateHouseholdFoodEvent?: (params: {
+    title: string;
+    date: string;
+    assignedMemberId?: string;
+    assignedMemberName?: string;
+    memberColour?: string;
+    recipeId?: string;
+    recipeTitle?: string;
+    notes?: string;
+  }) => Promise<void>;
   recipeBook: SavedRecipe[];
   defaultMeasurementUnit: MeasurementUnitDefault;
   onChangeDefaultMeasurementUnit: (unit: MeasurementUnitDefault) => void;
@@ -269,6 +286,7 @@ interface CustomRecipeDraft {
   servings: string;
   bookStatus: RecipeBookStatus;
   rating?: number;
+  taggedMembers?: HouseholdMemberTag[];
   source: SavedRecipe['source'];
   sourceUrl?: string;
   photoUrl?: string;
@@ -310,6 +328,7 @@ function createEmptyCustomDraft(): CustomRecipeDraft {
     servings: '2',
     bookStatus: 'saved',
     rating: undefined,
+    taggedMembers: [],
     source: 'custom',
     notes: '',
     ingredients: [createEmptyIngredientDraft(), createEmptyIngredientDraft()],
@@ -676,6 +695,7 @@ interface ExpandedRecipeBodyProps {
   onChangeVariation: (recipeId: string, variation: RecipeVariationOption) => void;
   onChangeSwapMode: (recipeId: string, mode: RecipeDietarySwapMode) => void;
   onAddNeeded: (recipe: RecipeSuggestion, coverBasket: string[]) => void;
+  onOpenAddIngredientsPicker: (recipe: RecipeSuggestion, coverBasket: string[]) => void;
   onOpenRecipeShopList: (recipe: RecipeSuggestion, coverBasket: string[]) => void;
   onOpenChecklist: () => void;
   onAddSingleToChecklist: (
@@ -719,6 +739,7 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
   onChangeVariation,
   onChangeSwapMode,
   onAddNeeded,
+  onOpenAddIngredientsPicker,
   onOpenRecipeShopList,
   onOpenChecklist,
   onAddSingleToChecklist,
@@ -847,11 +868,11 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
   }, [variant, coveredBasket.length, ingredientRows]);
 
   return (
-    <div className="md:flex-1 md:min-h-0 md:flex md:flex-col">
-      <div className="md:flex-1 md:min-h-0 md:grid md:grid-cols-12 md:gap-3.5 space-y-3 md:space-y-0">
+    <div className="relative z-10 bg-[#FAF7F2] md:rounded-t-2xl md:pt-1.5 md:pb-6 md:shadow-[0_-12px_24px_-16px_rgba(30,36,33,0.2)]">
+      <div className="md:grid md:grid-cols-12 md:gap-3.5 md:items-stretch space-y-3 md:space-y-0">
         {/* Unified Ingredients Card (Shopping Bar + Scaling/Swaps Controls + Tight Rows) */}
-        <div className="md:col-span-6 lg:col-span-5 md:h-full md:min-h-0 md:flex md:flex-col space-y-1.5">
-          <div className="flex items-center justify-between gap-2 px-0.5 md:shrink-0">
+        <div className="md:col-span-6 lg:col-span-5 flex flex-col space-y-1.5">
+          <div className="flex items-center justify-between gap-2 px-0.5 md:sticky md:top-[var(--reader-sticky-top,54px)] md:z-10 md:bg-[#FAF7F2]/95 md:backdrop-blur-xs md:py-1">
             <h4 className="text-xs font-extrabold tracking-tight text-[#1E2421]">
               {variant === 'find'
                 ? activeVariation === 'all'
@@ -868,10 +889,10 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
             )}
           </div>
 
-          <div className="bg-white rounded-2xl border border-[#EAE4D9] overflow-hidden md:flex-1 md:min-h-0 md:flex md:flex-col">
-            {/* Pinned Compact Add All Ingredients & Recipe List Strip */}
+          <div className="bg-white rounded-2xl border border-[#EAE4D9] overflow-hidden">
+            {/* Compact Add All Ingredients & Recipe List Strip */}
             {ingredientRows.length > 0 && (
-              <div className="bg-[#FAF7F2]/65 border-b border-[#F1ECE3] px-2.5 sm:px-3 py-2 space-y-1.5 md:shrink-0">
+              <div className="bg-[#FAF7F2]/65 border-b border-[#F1ECE3] px-2.5 sm:px-3 py-2 space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                   <span className="font-medium text-[#646E68] truncate">
                     Shopping list:{' '}
@@ -891,11 +912,17 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => onAddNeeded(recipe, EMPTY_BASKET)}
+                    onClick={() =>
+                      variant === 'book'
+                        ? onOpenAddIngredientsPicker(recipe, EMPTY_BASKET)
+                        : onAddNeeded(recipe, EMPTY_BASKET)
+                    }
                     className="flex-1 min-h-[38px] sm:min-h-[40px] py-1.5 px-3 rounded-xl bg-[#146C43] hover:bg-[#198251] active:scale-[0.99] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
                   >
                     <ListChecks className="w-3.5 h-3.5 shrink-0" />
-                    <span>Add All Ingredients</span>
+                    <span>
+                      {variant === 'book' ? 'Add Ingredients to List' : 'Add All Ingredients'}
+                    </span>
                   </button>
 
                   <button
@@ -928,8 +955,8 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
               </div>
             )}
 
-            {/* Independently Scrollable Controls & Hairline Ingredient Rows on Tablet/Desktop */}
-            <div className="divide-y divide-[#F1ECE3] md:flex-1 md:min-h-0 md:overflow-y-auto md:overscroll-contain">
+            {/* Controls & Hairline Ingredient Rows */}
+            <div className="divide-y divide-[#F1ECE3]">
               {variant === 'book' && hasUkConversion && (
                 <div className="bg-[#FFF7ED]/70 px-3 py-1.5 space-y-1">
                   <div className="flex items-center justify-between gap-2">
@@ -1250,11 +1277,11 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
           </div>
         </div>
 
-        {/* Frozen / Independently Scrollable Method Column on Tablet/Desktop */}
-        <div className="md:col-span-6 lg:col-span-7 md:h-full md:min-h-0 md:flex md:flex-col space-y-1.5">
+        {/* Method Column scrolling smoothly alongside Ingredients */}
+        <div className="md:col-span-6 lg:col-span-7 flex flex-col space-y-1.5">
           {visibleStepEntries.length > 0 ? (
             <>
-              <div className="flex items-center justify-between gap-2 px-0.5 md:shrink-0">
+              <div className="flex items-center justify-between gap-2 px-0.5 md:sticky md:top-[var(--reader-sticky-top,54px)] md:z-10 md:bg-[#FAF7F2]/95 md:backdrop-blur-xs md:py-1">
                 <h4 className="text-xs font-extrabold tracking-tight text-[#1E2421]">
                   {showOriginal ? 'Original Method' : 'Method'}
                 </h4>
@@ -1262,7 +1289,7 @@ const ExpandedRecipeBody = React.memo(function ExpandedRecipeBody({
                   {visibleStepEntries.length} {visibleStepEntries.length === 1 ? 'step' : 'steps'}
                 </span>
               </div>
-              <div className="md:flex-1 md:min-h-0 md:overflow-y-auto md:overscroll-contain md:pr-0.5 space-y-2.5">
+              <div className="space-y-2.5">
                 <ol className="bg-white rounded-2xl border border-[#EAE4D9] divide-y divide-[#F1ECE3] overflow-hidden">
                 {visibleStepEntries.map((entry, idx) => {
                   const detectedDurations = extractStepDurations(entry.stepText);
@@ -1442,6 +1469,10 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
   familyItems = [],
   onUpsertFamilyItem,
   onDeleteFamilyItem,
+  householdMembers = [],
+  householdName = null,
+  householdId = null,
+  onCreateHouseholdFoodEvent,
   recipeBook,
   defaultMeasurementUnit,
   onChangeDefaultMeasurementUnit,
@@ -1488,6 +1519,16 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     recipe: RecipeSuggestion;
     coverBasket: string[];
   } | null>(null);
+  const [ingredientPickerState, setIngredientPickerState] = useState<{
+    recipe: RecipeSuggestion;
+    targetServings: number;
+    dietaryMode: RecipeDietarySwapMode;
+    items: Array<{ id: string; name: string; amount: string; checked: boolean }>;
+    selectedMemberId: string;
+    eventDate: string;
+    isSubmitting: boolean;
+    error: string | null;
+  } | null>(null);
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1519,6 +1560,8 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     'ocr' | 'append_ocr' | 'reader_photo' | 'editor_photo'
   >('ocr');
   const [readerPhotoPickerOpen, setReaderPhotoPickerOpen] = useState(false);
+  const [readerDetailsCollapsed, setReaderDetailsCollapsed] = useState(false);
+  const [readerStickyTopPx, setReaderStickyTopPx] = useState(54);
   const [isMassPhotoOpen, setIsMassPhotoOpen] = useState(false);
   const [massPhotoInitialRecipeId, setMassPhotoInitialRecipeId] = useState<string | null>(null);
   const [dietaryAccordionOpen, setDietaryAccordionOpen] = useState(false);
@@ -1592,6 +1635,8 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
   const bookListTopRef = useRef<HTMLDivElement | null>(null);
   const pendingBookPageScrollRef = useRef(false);
   const readerScrollRef = useRef<HTMLDivElement | null>(null);
+  const readerMainScrollRef = useRef<HTMLDivElement | null>(null);
+  const readerStickyBarRef = useRef<HTMLDivElement | null>(null);
   const savedBackgroundScrollYRef = useRef<number | null>(null);
   const skipScrollRestoreOnCloseRef = useRef(false);
   const wasFocusedReaderOpenRef = useRef(false);
@@ -1677,6 +1722,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
   const hasAnyOverlayModalOpen = Boolean(
     focusedRecipeTarget ||
       recipeListModalTarget ||
+      ingredientPickerState ||
       isRecipeEditorOpen ||
       shareModalContext ||
       recipeCameraOpen ||
@@ -1714,25 +1760,66 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
   useEffect(() => {
     if (!focusedRecipeTarget) return;
     readerScrollRef.current?.scrollTo({ top: 0, left: 0 });
+    readerMainScrollRef.current?.scrollTo({ top: 0, left: 0 });
+    setReaderDetailsCollapsed(false);
   }, [focusedRecipeTarget?.id, focusedRecipeTarget?.source]);
 
   useEffect(() => {
-    if (!recipeListModalTarget) return;
+    if (!focusedRecipeTarget) return;
+    const el = readerStickyBarRef.current;
+    if (!el) return;
+    const updateHeight = () => {
+      const next = Math.max(48, Math.round(el.getBoundingClientRect().height));
+      setReaderStickyTopPx(next);
+    };
+    updateHeight();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(updateHeight);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [focusedRecipeTarget, dietaryAccordionOpen, readerAiDietaryResult]);
+
+  useEffect(() => {
+    if (!focusedRecipeTarget) return;
+    if (
+      readerPhotoPickerOpen ||
+      confirmRemoveBookId === focusedRecipeTarget.id ||
+      isAppendingRecipeId === focusedRecipeTarget.id ||
+      Boolean(appendError)
+    ) {
+      setReaderDetailsCollapsed(false);
+      readerMainScrollRef.current?.scrollTo({ top: 0, left: 0, behavior: 'smooth' });
+    }
+  }, [
+    focusedRecipeTarget,
+    readerPhotoPickerOpen,
+    confirmRemoveBookId,
+    isAppendingRecipeId,
+    appendError,
+  ]);
+
+  useEffect(() => {
+    if (!recipeListModalTarget && !ingredientPickerState) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setRecipeListModalTarget(null);
+        if (ingredientPickerState && !ingredientPickerState.isSubmitting) {
+          setIngredientPickerState(null);
+        } else if (recipeListModalTarget) {
+          setRecipeListModalTarget(null);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [recipeListModalTarget]);
+  }, [recipeListModalTarget, ingredientPickerState]);
 
   useEffect(() => {
     if (
       !focusedRecipeTarget ||
       recipeListModalTarget ||
+      ingredientPickerState ||
       isRecipeEditorOpen ||
       shareModalContext ||
       recipeCameraOpen
@@ -1833,6 +1920,11 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     35
   );
   useBackHandler(Boolean(recipeListModalTarget), () => setRecipeListModalTarget(null), 35);
+  useBackHandler(
+    Boolean(ingredientPickerState && !ingredientPickerState.isSubmitting),
+    () => setIngredientPickerState(null),
+    35
+  );
 
   useEffect(() => {
     try {
@@ -2316,6 +2408,26 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
           ? `Rated ${nextRating} of 5 star${nextRating === 1 ? '' : 's'}`
           : 'Rating cleared',
         tone: nextRating ? 'success' : 'neutral',
+      });
+    },
+    [onSaveRecipeToBook]
+  );
+
+  const handleToggleRecipeMemberTag = useCallback(
+    (recipe: SavedRecipe, member: HouseholdMemberProfile) => {
+      const existing = Array.isArray(recipe.taggedMembers) ? recipe.taggedMembers : [];
+      const isTagged = existing.some((t) => t.memberId === member.memberId);
+      const nextTagged: HouseholdMemberTag[] = isTagged
+        ? existing.filter((t) => t.memberId !== member.memberId)
+        : [...existing, { memberId: member.memberId, name: member.name }];
+      onSaveRecipeToBook({
+        ...recipe,
+        taggedMembers: nextTagged.length > 0 ? nextTagged : undefined,
+        updatedAt: new Date().toISOString(),
+      });
+      showActionToast({
+        message: isTagged ? `Removed ${member.name} tag` : `Tagged for ${member.name}`,
+        tone: isTagged ? 'neutral' : 'success',
       });
     },
     [onSaveRecipeToBook]
@@ -3474,6 +3586,9 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
         servings: String(recipeToEdit.servings),
         bookStatus: recipeToEdit.bookStatus,
         rating: recipeToEdit.rating,
+        taggedMembers: Array.isArray(recipeToEdit.taggedMembers)
+          ? recipeToEdit.taggedMembers
+          : [],
         source: recipeToEdit.source,
         sourceUrl: recipeToEdit.sourceUrl,
         photoUrl: sanitizeRecipePhotoUrl(recipeToEdit.photoUrl),
@@ -3600,6 +3715,10 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
         customDraft.rating >= 1 &&
         customDraft.rating <= 5
           ? Math.round(customDraft.rating)
+          : undefined,
+      taggedMembers:
+        customDraft.taggedMembers && customDraft.taggedMembers.length > 0
+          ? customDraft.taggedMembers
           : undefined,
       source: customDraft.source,
       sourceUrl: customDraft.sourceUrl,
@@ -3903,6 +4022,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     checklist,
     restockList,
     signedInUid,
+    savedRecipeById,
   });
   recipeUiStateRef.current = {
     recipeSwapMode,
@@ -3919,6 +4039,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     checklist,
     restockList,
     signedInUid,
+    savedRecipeById,
   };
 
   const addSingleToChecklist = useCallback(
@@ -3933,6 +4054,11 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
       if (!cleanName) return;
       const key = normalizeKey(cleanName);
       const snap = recipeUiStateRef.current;
+      const savedRecipeMatch = recipeId ? snap.savedRecipeById.get(recipeId) : undefined;
+      const singleTag =
+        savedRecipeMatch?.taggedMembers && savedRecipeMatch.taggedMembers.length === 1
+          ? savedRecipeMatch.taggedMembers[0]
+          : undefined;
 
       if (snap.isFamilyShopTarget && snap.activeFamilyList && snap.signedInUid) {
         const existingActive = snap.familyItems.find(
@@ -3970,6 +4096,8 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
           quantityCount: 1,
           note: '',
           recipeTitle,
+          forMemberId: singleTag?.memberId,
+          forMemberName: singleTag?.name,
           checked: false,
           checkedByName: '',
           createdAt: nowIso,
@@ -4008,6 +4136,8 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                   amount: amount || c.amount,
                   recipeTitle: recipeTitle || c.recipeTitle,
                   dietaryMode,
+                  forMemberId: singleTag?.memberId ?? c.forMemberId,
+                  forMemberName: singleTag?.name ?? c.forMemberName,
                 }
               : c
           );
@@ -4019,6 +4149,8 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
             amount: amount.trim(),
             recipeTitle,
             dietaryMode,
+            forMemberId: singleTag?.memberId,
+            forMemberName: singleTag?.name,
             checked: false,
             addedAt: new Date().toISOString(),
           },
@@ -4119,6 +4251,18 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
         return;
       }
 
+      const savedRecipeMatch = snap.savedRecipeById.get(recipe.id);
+      const taggedList =
+        savedRecipeMatch?.taggedMembers ?? (recipe as Partial<SavedRecipe>).taggedMembers;
+      const singleTag = taggedList && taggedList.length === 1 ? taggedList[0] : undefined;
+      const matchedMemberProfile = singleTag
+        ? householdMembers.find((m) => m.memberId === singleTag.memberId)
+        : undefined;
+      const singleTagColor = matchedMemberProfile
+        ? getFamilyMemberColorStyle(matchedMemberProfile.colour || matchedMemberProfile.colorKey)
+            .swatchHex
+        : undefined;
+
       if (snap.isFamilyShopTarget && snap.activeFamilyList && snap.signedInUid) {
         const existingActiveKeys = new Set(
           snap.familyItems.filter((fi) => !fi.checked).map((fi) => normalizeKey(fi.name))
@@ -4146,6 +4290,11 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
             quantityCount: 1,
             note: '',
             recipeTitle: recipe.title,
+            forMemberId: singleTag?.memberId,
+            forMemberName: singleTag?.name,
+            assignedMemberId: singleTag?.memberId,
+            assignedMemberName: singleTag?.name,
+            memberColour: singleTagColor,
             checked: false,
             checkedByName: '',
             createdAt: nowIso,
@@ -4195,6 +4344,9 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
           amount: item.amount,
           recipeTitle: recipe.title,
           dietaryMode: mode,
+          forMemberId: singleTag?.memberId,
+          forMemberName: singleTag?.name,
+          memberColour: singleTagColor,
           checked: false,
           addedAt: new Date().toISOString(),
         });
@@ -4221,8 +4373,244 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
               : `All needed items are already on ${snap.activeShopListLabel}.`,
       }));
     },
-    [onChangeChecklist, onUpsertFamilyItem]
+    [onChangeChecklist, onUpsertFamilyItem, householdMembers]
   );
+
+  const handleOpenAddIngredientsPicker = useCallback(
+    (recipe: RecipeSuggestion, _coverBasket?: string[]) => {
+      const snap = recipeUiStateRef.current;
+      const mode = snap.recipeSwapMode[recipe.id] || 'standard';
+      const activeVariation = snap.variationViewByRecipeId[recipe.id] || 'all';
+      const baseServings = Math.max(1, recipe.servings || 2);
+      const customServings = snap.scaledServingsById[recipe.id];
+      const targetServings =
+        typeof customServings === 'number' && customServings >= 1 ? customServings : baseServings;
+
+      const resolvedIngredients = filterIngredientsByVariation(
+        recipe.ingredients,
+        activeVariation
+      ).map((ing, idx) => {
+        const resolvedItemName = resolveIngredientTextForVariation(ing.item, activeVariation, ing);
+        const scaled = formatScaledIngredient(
+          ing.amount,
+          resolvedItemName,
+          baseServings,
+          targetServings
+        );
+        const resolved = resolveIngredientForMode(
+          { ...ing, item: scaled.item },
+          mode,
+          scaled.amount
+        );
+        return {
+          id: `ing_${idx}_${normalizeKey(resolved.name).slice(0, 24)}`,
+          name: resolved.name,
+          amount: resolved.amount,
+          checked: true,
+        };
+      });
+
+      const savedRecipeMatch = snap.savedRecipeById.get(recipe.id);
+      const taggedList =
+        savedRecipeMatch?.taggedMembers ?? (recipe as Partial<SavedRecipe>).taggedMembers;
+      const initialMemberId =
+        taggedList && taggedList.length === 1 && householdMembers.some((m) => m.memberId === taggedList[0].memberId)
+          ? taggedList[0].memberId
+          : '';
+
+      setIngredientPickerState({
+        recipe,
+        targetServings,
+        dietaryMode: mode,
+        items: resolvedIngredients,
+        selectedMemberId: initialMemberId,
+        eventDate: '',
+        isSubmitting: false,
+        error: null,
+      });
+    },
+    [householdMembers]
+  );
+
+  const handleConfirmIngredientPicker = async () => {
+    if (!ingredientPickerState || ingredientPickerState.isSubmitting) return;
+    const pickedItems = ingredientPickerState.items.filter(
+      (item) => item.checked && item.name.trim().length > 0
+    );
+    if (pickedItems.length === 0) {
+      setIngredientPickerState((prev) =>
+        prev ? { ...prev, error: 'Tick at least one ingredient to add.' } : null
+      );
+      return;
+    }
+
+    const { recipe, targetServings, dietaryMode, selectedMemberId, eventDate } =
+      ingredientPickerState;
+    const selectedMember =
+      householdMembers.find((m) => m.memberId === selectedMemberId) || null;
+    const resolvedMemberColour = selectedMember
+      ? getFamilyMemberColorStyle(selectedMember.colour || selectedMember.colorKey).swatchHex
+      : undefined;
+
+    setIngredientPickerState((prev) =>
+      prev ? { ...prev, isSubmitting: true, error: null } : null
+    );
+
+    const snap = recipeUiStateRef.current;
+
+    try {
+      let addedCount = 0;
+
+      if (snap.isFamilyShopTarget && snap.activeFamilyList && snap.signedInUid) {
+        const existingActiveKeys = new Set(
+          snap.familyItems
+            .filter((fi) => !fi.checked)
+            .map(
+              (fi) =>
+                `${normalizeKey(fi.name)}::${fi.assignedMemberId || fi.forMemberId || ''}`
+            )
+        );
+        const baseNow = Date.now();
+        const writes: Promise<void>[] = [];
+
+        for (const item of pickedItems) {
+          const itemKey = `${normalizeKey(item.name)}::${selectedMember?.memberId || ''}`;
+          if (!normalizeKey(item.name) || existingActiveKeys.has(itemKey)) continue;
+          existingActiveKeys.add(itemKey);
+          addedCount += 1;
+          const nowIso = new Date().toISOString();
+          const upsertPromise = onUpsertFamilyItem?.(snap.activeFamilyList.listId, {
+            listId: snap.activeFamilyList.listId,
+            itemId: `fam_${snap.signedInUid.slice(0, 8)}_chk_${baseNow}_${addedCount}_${Math.random()
+              .toString(36)
+              .slice(2, 6)}`,
+            ownerUid: snap.activeFamilyList.ownerUid,
+            addedByUid: snap.signedInUid,
+            addedByName: snap.activeFamilyList.displayName,
+            addedByColor: snap.activeFamilyList.colorKey,
+            name: item.name,
+            amount: item.amount,
+            quantityCount: 1,
+            note: '',
+            recipeTitle: recipe.title,
+            forMemberId: selectedMember?.memberId,
+            forMemberName: selectedMember?.name,
+            assignedMemberId: selectedMember?.memberId,
+            assignedMemberName: selectedMember?.name,
+            memberColour: resolvedMemberColour,
+            checked: false,
+            checkedByName: '',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+          if (upsertPromise) writes.push(upsertPromise);
+        }
+        await Promise.all(writes);
+      } else {
+        const activeRestockKeys = new Set(
+          snap.restockList
+            .filter((r) => !r.bought)
+            .map((r) => `${normalizeKey(r.name)}::${r.forMemberId || ''}`)
+        );
+        const existingActiveChecklistKeys = new Set(
+          snap.checklist
+            .filter((c) => !c.checked)
+            .map((c) => `${normalizeKey(c.name)}::${c.forMemberId || ''}`)
+        );
+        const additions: RecipeChecklistItem[] = [];
+        const seenNewKeys = new Set<string>();
+
+        for (const item of pickedItems) {
+          const nameKey = normalizeKey(item.name);
+          const scopedKey = `${nameKey}::${selectedMember?.memberId || ''}`;
+          if (
+            !nameKey ||
+            seenNewKeys.has(scopedKey) ||
+            existingActiveChecklistKeys.has(scopedKey) ||
+            activeRestockKeys.has(scopedKey)
+          ) {
+            continue;
+          }
+          seenNewKeys.add(scopedKey);
+          addedCount += 1;
+          additions.push({
+            id: `chk_${Date.now()}_${addedCount}_${Math.random().toString(36).slice(2, 6)}`,
+            name: item.name,
+            amount: item.amount,
+            recipeTitle: recipe.title,
+            dietaryMode,
+            forMemberId: selectedMember?.memberId,
+            forMemberName: selectedMember?.name,
+            memberColour: resolvedMemberColour,
+            checked: false,
+            addedAt: new Date().toISOString(),
+          });
+        }
+
+        if (additions.length > 0) {
+          onChangeChecklist((prev) => {
+            const withoutDuplicateChecked = prev.filter(
+              (c) =>
+                !seenNewKeys.has(`${normalizeKey(c.name)}::${c.forMemberId || ''}`)
+            );
+            return [...additions, ...withoutDuplicateChecked];
+          });
+        }
+      }
+
+      let createdEvent = false;
+      if (eventDate && householdId && snap.signedInUid && onCreateHouseholdFoodEvent) {
+        await onCreateHouseholdFoodEvent({
+          title: selectedMember ? `${recipe.title} (${selectedMember.name})` : recipe.title,
+          date: eventDate,
+          assignedMemberId: selectedMember?.memberId,
+          assignedMemberName: selectedMember?.name,
+          memberColour: resolvedMemberColour,
+          recipeId: recipe.id,
+          recipeTitle: recipe.title,
+          notes: `${pickedItems.length} ${
+            pickedItems.length === 1 ? 'ingredient' : 'ingredients'
+          } (${targetServings} ${targetServings === 1 ? 'serving' : 'servings'})`,
+        });
+        createdEvent = true;
+      }
+
+      if (!isMountedRef.current) return;
+
+      const forPersonSuffix = selectedMember ? ` for ${selectedMember.name}` : '';
+      const eventSuffix = createdEvent ? ` · Added meal event (${eventDate})` : '';
+      const noticeMsg =
+        addedCount > 0
+          ? `Added ${addedCount} ${addedCount === 1 ? 'ingredient' : 'ingredients'}${forPersonSuffix} to ${snap.activeShopListLabel}${eventSuffix}.`
+          : createdEvent
+            ? `Those ingredients were already on ${snap.activeShopListLabel} · Added meal event (${eventDate}).`
+            : `Selected ingredients are already on ${snap.activeShopListLabel}.`;
+
+      setAddedNoticeByRecipe((prev) => ({
+        ...prev,
+        [recipe.id]: noticeMsg,
+      }));
+      showActionToast({
+        message: noticeMsg,
+        tone: 'success',
+      });
+      setIngredientPickerState(null);
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      setIngredientPickerState((prev) =>
+        prev
+          ? {
+              ...prev,
+              isSubmitting: false,
+              error:
+                err instanceof Error
+                  ? err.message
+                  : 'Could not add ingredients to the shopping list.',
+            }
+          : null
+      );
+    }
+  };
 
   const bookCategoryById = useMemo(() => {
     const map = new Map<string, RecipeCategory>();
@@ -4348,6 +4736,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
             r.notes || '',
             cat,
             ...r.ingredients.map((i) => i.item),
+            ...(r.taggedMembers || []).map((t) => t.name),
           ]
             .join(' ')
             .toLowerCase();
@@ -5680,6 +6069,36 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                                       </span>
                                     )}
                                   </div>
+                                  {recipe.taggedMembers && recipe.taggedMembers.length > 0 && (
+                                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                                      {recipe.taggedMembers.map((tag) => {
+                                        const matchedMember = householdMembers.find(
+                                          (m) => m.memberId === tag.memberId
+                                        );
+                                        const cStyle = getFamilyMemberColorStyle(
+                                          matchedMember?.colour || matchedMember?.colorKey
+                                        );
+                                        return (
+                                          <span
+                                            key={tag.memberId}
+                                            style={{
+                                              backgroundColor: cStyle.softBadgeRgba,
+                                              color: cStyle.textHex,
+                                              borderColor: `${cStyle.swatchHex}55`,
+                                            }}
+                                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold border"
+                                          >
+                                            <span
+                                              aria-hidden="true"
+                                              className="w-1.5 h-1.5 rounded-full shrink-0"
+                                              style={{ backgroundColor: cStyle.swatchHex }}
+                                            />
+                                            For {tag.name}
+                                          </span>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
                                 </div>
                               </button>
                               <div className="flex items-center gap-0.5 pr-2 shrink-0">
@@ -5826,6 +6245,36 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                               <h3 className="text-xs font-bold text-[#1E2421] leading-snug line-clamp-2">
                                 {recipe.title}
                               </h3>
+                              {recipe.taggedMembers && recipe.taggedMembers.length > 0 && (
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {recipe.taggedMembers.map((tag) => {
+                                    const matchedMember = householdMembers.find(
+                                      (m) => m.memberId === tag.memberId
+                                    );
+                                    const cStyle = getFamilyMemberColorStyle(
+                                      matchedMember?.colour || matchedMember?.colorKey
+                                    );
+                                    return (
+                                      <span
+                                        key={tag.memberId}
+                                        style={{
+                                          backgroundColor: cStyle.softBadgeRgba,
+                                          color: cStyle.textHex,
+                                          borderColor: `${cStyle.swatchHex}55`,
+                                        }}
+                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold border"
+                                      >
+                                        <span
+                                          aria-hidden="true"
+                                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                                          style={{ backgroundColor: cStyle.swatchHex }}
+                                        />
+                                        For {tag.name}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              )}
                               <div className="flex items-center justify-between gap-1.5 text-[11px] font-medium text-[#646E68] tabular-nums pt-0.5">
                                 <span className="inline-flex items-center gap-1 min-w-0 truncate">
                                   <span>{totalTime}m</span>
@@ -5947,6 +6396,36 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                                   </span>
                                 )}
                               </div>
+                              {recipe.taggedMembers && recipe.taggedMembers.length > 0 && (
+                                <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                                  {recipe.taggedMembers.map((tag) => {
+                                    const matchedMember = householdMembers.find(
+                                      (m) => m.memberId === tag.memberId
+                                    );
+                                    const cStyle = getFamilyMemberColorStyle(
+                                      matchedMember?.colour || matchedMember?.colorKey
+                                    );
+                                    return (
+                                      <span
+                                        key={tag.memberId}
+                                        style={{
+                                          backgroundColor: cStyle.softBadgeRgba,
+                                          color: cStyle.textHex,
+                                          borderColor: `${cStyle.swatchHex}55`,
+                                        }}
+                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold border"
+                                      >
+                                        <span
+                                          aria-hidden="true"
+                                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                                          style={{ backgroundColor: cStyle.swatchHex }}
+                                        />
+                                        For {tag.name}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              )}
                             </div>
                           </button>
                           <div className="flex items-center gap-0.5 sm:gap-1 pr-2 shrink-0">
@@ -6223,12 +6702,12 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
             )}
           </div>
 
-          {/* Reader Body: single vertical scroll on mobile, frozen independent panes on tablet/desktop */}
+          {/* Reader Body: single vertical scroll on mobile; unified scroll-over hero with pinned Cooking Timers on tablet+ */}
           <div
             ref={readerScrollRef}
             className="flex-1 min-h-0 overflow-y-auto md:overflow-hidden overscroll-contain"
           >
-            <div className="max-w-7xl mx-auto w-full px-3 sm:px-6 py-2.5 sm:py-3 pb-10 md:pb-3 md:h-full md:flex md:flex-col md:min-h-0 space-y-2.5 md:space-y-0">
+            <div className="max-w-7xl mx-auto w-full px-3 sm:px-6 py-2 sm:py-2.5 pb-10 md:pb-0 md:h-full md:flex md:flex-col md:min-h-0 space-y-2.5 md:space-y-0">
               {cookTimersOpen && (
                 <div className="md:hidden">
                   <CookingTimersPanel
@@ -6249,11 +6728,15 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
               )}
 
               <div className="md:flex-1 md:min-h-0 md:grid md:grid-cols-12 md:gap-3.5 space-y-2.5 md:space-y-0">
-                <div className="md:col-span-8 lg:col-span-9 md:h-full md:min-h-0 md:flex md:flex-col space-y-2.5">
+                <div
+                  ref={readerMainScrollRef}
+                  style={{ ['--reader-sticky-top' as string]: `${readerStickyTopPx}px` }}
+                  className="md:col-span-8 lg:col-span-9 md:h-full md:min-h-0 md:overflow-y-auto md:overscroll-contain md:pr-0.5 flex flex-col gap-2"
+                >
                   {wakeLock.errorNotice && (
                     <div
                       role="status"
-                      className="rounded-2xl bg-[#FFF7ED] border border-[#C85A28]/30 px-3.5 py-2.5 text-xs font-semibold text-[#9E3E14] flex items-center justify-between gap-2 md:shrink-0"
+                      className="rounded-2xl bg-[#FFF7ED] border border-[#C85A28]/30 px-3.5 py-2.5 text-xs font-semibold text-[#9E3E14] flex items-center justify-between gap-2 shrink-0"
                     >
                       <span>{wakeLock.errorNotice}</span>
                       <button
@@ -6267,7 +6750,6 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                     </div>
                   )}
 
-                  {/* Compact Top Recipe Summary Card (Title kept once in sticky header) */}
                   {(() => {
                     const saved = focusedReaderMeta.savedRecipe;
                     const heroPhoto = saved
@@ -6279,483 +6761,6 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                       focusedReaderMeta.variant === 'find'
                         ? focusedReaderMeta.savedEntry?.bookStatus ?? null
                         : null;
-
-                    return (
-                      <section className="bg-white rounded-2xl border border-[#EAE4D9] overflow-visible md:shrink-0">
-                        {/* Top Control Strip: Favourite & Try Later + Hover-Tooltip Icon Actions */}
-                        <div className="px-2.5 sm:px-3 py-1.5 flex items-center justify-between gap-1.5 border-b border-[#F1ECE3]">
-                          {saved ? (
-                            <>
-                              <div
-                                className="inline-flex items-center gap-1 shrink-0"
-                                role="group"
-                                aria-label="Optional recipe flags"
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() => handleChangeBookStatus(saved, 'favourite')}
-                                  aria-pressed={saved.bookStatus === 'favourite'}
-                                  title={
-                                    saved.bookStatus === 'favourite'
-                                      ? 'Turn off Favourite flag'
-                                      : 'Flag as Favourite'
-                                  }
-                                  className={`min-h-[34px] px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
-                                    saved.bookStatus === 'favourite'
-                                      ? 'bg-[#C85A28]/12 border-[#C85A28]/35 text-[#B04819]'
-                                      : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#E4DDD0] text-[#4B544F]'
-                                  }`}
-                                >
-                                  <Heart
-                                    className={`w-3.5 h-3.5 shrink-0 ${
-                                      saved.bookStatus === 'favourite'
-                                        ? 'fill-[#C85A28] text-[#C85A28]'
-                                        : ''
-                                    }`}
-                                  />
-                                  <span className="hidden min-[400px]:inline">Favourite</span>
-                                  <span className="min-[400px]:hidden">Fav</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleChangeBookStatus(saved, 'try_later')}
-                                  aria-pressed={saved.bookStatus === 'try_later'}
-                                  title={
-                                    saved.bookStatus === 'try_later'
-                                      ? 'Turn off Try Later flag'
-                                      : 'Flag as Try Later'
-                                  }
-                                  className={`min-h-[34px] px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
-                                    saved.bookStatus === 'try_later'
-                                      ? 'bg-[#E7F2EC] border-[#146C43]/35 text-[#146C43]'
-                                      : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#E4DDD0] text-[#4B544F]'
-                                  }`}
-                                >
-                                  <Bookmark
-                                    className={`w-3.5 h-3.5 shrink-0 ${
-                                      saved.bookStatus === 'try_later' ? 'fill-[#146C43]' : ''
-                                    }`}
-                                  />
-                                  <span className="hidden min-[400px]:inline">Try Later</span>
-                                  <span className="min-[400px]:hidden">Later</span>
-                                </button>
-                              </div>
-
-                              <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
-                                {!heroPhoto && (
-                                  <ReaderIconAction
-                                    label="Add photo"
-                                    tone="accent"
-                                    disabled={isSavingDishPhoto}
-                                    onClick={() => setReaderPhotoPickerOpen((prev) => !prev)}
-                                  >
-                                    <Camera className="w-4 h-4" />
-                                  </ReaderIconAction>
-                                )}
-                                <ReaderIconAction
-                                  label="Share recipe"
-                                  ariaLabel={`Share ${saved.title}`}
-                                  tone="accent"
-                                  onClick={() => handleOpenShareStable(saved)}
-                                >
-                                  <Share2 className="w-4 h-4" />
-                                </ReaderIconAction>
-                                <ReaderIconAction
-                                  label={isAppending ? 'Merging page...' : 'Add photo or PDF page'}
-                                  ariaLabel={`Add photo or PDF page to ${saved.title}`}
-                                  tone="accent"
-                                  disabled={isAppending}
-                                  onClick={() => handleTriggerAppendStable(saved.id)}
-                                >
-                                  {isAppending ? (
-                                    <Loader2 className="w-4 h-4 animate-spin" />
-                                  ) : (
-                                    <ImagePlus className="w-4 h-4" />
-                                  )}
-                                </ReaderIconAction>
-                                {saved.sourceUrl && (
-                                  <ReaderIconAction
-                                    label="Open original webpage"
-                                    tone="accent"
-                                    href={saved.sourceUrl}
-                                  >
-                                    <ExternalLink className="w-4 h-4" />
-                                  </ReaderIconAction>
-                                )}
-                                <ReaderIconAction
-                                  label="Edit recipe"
-                                  ariaLabel={`Edit ${saved.title}`}
-                                  tooltipAlign="right"
-                                  onClick={() => handleEditRecipeStable(saved)}
-                                >
-                                  <Edit3 className="w-4 h-4" />
-                                </ReaderIconAction>
-                                <ReaderIconAction
-                                  label="Delete recipe"
-                                  ariaLabel={`Delete ${saved.title} from Recipe Book`}
-                                  tone="danger"
-                                  tooltipAlign="right"
-                                  onClick={() => handleToggleConfirmRemove(saved.id)}
-                                >
-                                  <Trash2 className="w-4 h-4" />
-                                </ReaderIconAction>
-                              </div>
-                            </>
-                          ) : (
-                            <>
-                              <div className="inline-flex items-center gap-1 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleSaveSuggestionToBook(focusedReaderMeta.recipe, 'saved')
-                                  }
-                                  aria-pressed={Boolean(findSavedStatus)}
-                                  title={
-                                    findSavedStatus
-                                      ? 'Remove from Recipe Book'
-                                      : 'Save to Recipe Book'
-                                  }
-                                  className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
-                                    findSavedStatus
-                                      ? 'bg-[#E7F2EC] border-[#146C43]/35 text-[#146C43]'
-                                      : 'bg-[#146C43] hover:bg-[#198251] border-[#146C43] text-white'
-                                  }`}
-                                >
-                                  {findSavedStatus ? (
-                                    <>
-                                      <Check className="w-3.5 h-3.5" />
-                                      <span>Saved</span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Plus className="w-3.5 h-3.5" />
-                                      <span>Save</span>
-                                    </>
-                                  )}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleSaveSuggestionToBook(focusedReaderMeta.recipe, 'favourite')
-                                  }
-                                  aria-pressed={findSavedStatus === 'favourite'}
-                                  title={
-                                    findSavedStatus === 'favourite'
-                                      ? 'Clear Favourite flag'
-                                      : 'Flag as Favourite'
-                                  }
-                                  className={`min-h-[34px] px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
-                                    findSavedStatus === 'favourite'
-                                      ? 'bg-[#C85A28]/12 border-[#C85A28]/35 text-[#B04819]'
-                                      : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#E4DDD0] text-[#4B544F]'
-                                  }`}
-                                >
-                                  <Heart
-                                    className={`w-3.5 h-3.5 ${
-                                      findSavedStatus === 'favourite'
-                                        ? 'fill-[#C85A28] text-[#C85A28]'
-                                        : ''
-                                    }`}
-                                  />
-                                  <span className="hidden min-[400px]:inline">Favourite</span>
-                                  <span className="min-[400px]:hidden">Fav</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleSaveSuggestionToBook(focusedReaderMeta.recipe, 'try_later')
-                                  }
-                                  aria-pressed={findSavedStatus === 'try_later'}
-                                  title={
-                                    findSavedStatus === 'try_later'
-                                      ? 'Clear Try Later flag'
-                                      : 'Flag as Try Later'
-                                  }
-                                  className={`min-h-[34px] px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
-                                    findSavedStatus === 'try_later'
-                                      ? 'bg-[#E7F2EC] border-[#146C43]/35 text-[#146C43]'
-                                      : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#E4DDD0] text-[#4B544F]'
-                                  }`}
-                                >
-                                  <Bookmark
-                                    className={`w-3.5 h-3.5 ${
-                                      findSavedStatus === 'try_later' ? 'fill-[#146C43]' : ''
-                                    }`}
-                                  />
-                                  <span className="hidden min-[400px]:inline">Try Later</span>
-                                  <span className="min-[400px]:hidden">Later</span>
-                                </button>
-                              </div>
-                              <ReaderIconAction
-                                label="Share recipe"
-                                ariaLabel={`Share ${focusedReaderMeta.recipe.title}`}
-                                tone="accent"
-                                tooltipAlign="right"
-                                onClick={() => handleOpenShareStable(focusedReaderMeta.recipe)}
-                              >
-                                <Share2 className="w-4 h-4" />
-                              </ReaderIconAction>
-                            </>
-                          )}
-                        </div>
-
-                        {/* Inline Delete Confirmation Banner */}
-                        {saved && confirmRemove && (
-                          <div
-                            role="alert"
-                            className="bg-[#C85A28]/10 border-b border-[#C85A28]/25 px-3 py-2 flex flex-wrap items-center justify-between gap-2"
-                          >
-                            <span className="text-xs font-semibold text-[#8A320C]">
-                              Remove &ldquo;{saved.title}&rdquo; from your Recipe Book?
-                            </span>
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => handleConfirmDeleteRecipe(saved.id)}
-                                className="min-h-[34px] px-3 py-1 rounded-lg bg-[#C85A28] text-white text-xs font-bold hover:brightness-110 whitespace-nowrap"
-                              >
-                                Remove
-                              </button>
-                              <button
-                                type="button"
-                                onClick={handleCancelRemove}
-                                className="min-h-[34px] px-3 py-1 rounded-lg bg-white border border-[#DDD6C9] text-[#1E2421] text-xs font-semibold hover:bg-[#FAF7F2] whitespace-nowrap"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Dish Photo Banner with Floating Controls Pill */}
-                        {saved && heroPhoto && (
-                          <div className="relative overflow-hidden bg-[#FAF7F2] border-b border-[#F1ECE3]">
-                            <img
-                              src={heroPhoto}
-                              alt={saved.title}
-                              decoding="async"
-                              referrerPolicy="no-referrer"
-                              onError={() => markPhotoBroken(saved.id, heroPhoto)}
-                              className="w-full h-36 sm:h-44 md:h-32 object-cover block"
-                            />
-                            <div className="absolute bottom-2 right-2 inline-flex items-center rounded-full bg-white/92 backdrop-blur-md border border-[#EAE4D9] shadow-sm divide-x divide-[#EAE4D9] overflow-hidden text-[11px] font-bold">
-                              <button
-                                type="button"
-                                disabled={isSavingDishPhoto}
-                                onClick={() => setReaderPhotoPickerOpen((prev) => !prev)}
-                                className="min-h-[30px] px-2.5 py-1 text-[#1E2421] hover:bg-[#FAF7F2] inline-flex items-center gap-1 transition-colors whitespace-nowrap disabled:opacity-50"
-                              >
-                                <Camera className="w-3 h-3 text-[#146C43] shrink-0" />
-                                <span>Change photo</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isSavingDishPhoto}
-                                onClick={() => handleAssignReaderPhoto(saved, undefined)}
-                                aria-label="Remove dish photo"
-                                title="Remove dish photo"
-                                className="min-h-[30px] px-2.5 py-1 text-[#9E3E14] hover:bg-[#FFF4EE] inline-flex items-center gap-1 transition-colors whitespace-nowrap disabled:opacity-50"
-                              >
-                                <Trash2 className="w-3 h-3 shrink-0" />
-                                <span>Remove</span>
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Inline Photo Source Picker Strip */}
-                        {saved && readerPhotoPickerOpen && (
-                          <div className="px-3 py-2 bg-[#FAF7F2] border-b border-[#F1ECE3] flex flex-wrap items-center gap-2">
-                            <button
-                              type="button"
-                              disabled={isSavingDishPhoto}
-                              onClick={() => openDishCamera('reader_photo')}
-                              className="min-h-[34px] px-3 rounded-lg bg-[#146C43] hover:bg-[#198251] disabled:opacity-55 text-white text-[11px] font-bold inline-flex items-center gap-1.5"
-                            >
-                              <Camera className="w-3.5 h-3.5" />
-                              <span>Take Photo</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isSavingDishPhoto}
-                              onClick={() => triggerDishPhotoPicker('reader')}
-                              className="min-h-[34px] px-3 rounded-lg bg-white hover:bg-[#EFEAE1] disabled:opacity-55 border border-[#DDD6C9] text-[#1E2421] text-[11px] font-bold inline-flex items-center gap-1.5"
-                            >
-                              {isSavingDishPhoto ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#146C43]" />
-                              ) : (
-                                <ImagePlus className="w-3.5 h-3.5 text-[#146C43]" />
-                              )}
-                              <span>{isSavingDishPhoto ? 'Saving...' : 'Choose Photo'}</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isSavingDishPhoto}
-                              onClick={() => {
-                                setReaderPhotoPickerOpen(false);
-                                setMassPhotoInitialRecipeId(saved.id);
-                                setIsMassPhotoOpen(true);
-                              }}
-                              className="min-h-[34px] px-3 rounded-lg bg-white hover:bg-[#EFEAE1] disabled:opacity-55 border border-[#DDD6C9] text-[#1E2421] text-[11px] font-bold inline-flex items-center gap-1.5"
-                            >
-                              <Globe className="w-3.5 h-3.5 text-[#146C43]" />
-                              <span>Web Photo</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setReaderPhotoPickerOpen(false)}
-                              className="ml-auto min-h-[34px] px-2 text-[11px] font-bold text-[#646E68] hover:text-[#1E2421]"
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        )}
-
-                        {saved && (isAppendingRecipeId === saved.id || appendError) && (
-                          <div className="px-3 py-2 bg-[#FAF7F2] border-b border-[#F1ECE3] space-y-1.5">
-                            {isAppendingRecipeId === saved.id && (
-                              <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[#146C43]">
-                                <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                                  <span className="truncate">
-                                    {appendProgressText || 'Merging new page...'}
-                                  </span>
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => importAbortRef.current?.abort()}
-                                  className="font-extrabold text-[#9E3E14] hover:underline shrink-0"
-                                >
-                                  Cancel
-                                </button>
-                              </div>
-                            )}
-                            {appendError && (
-                              <div
-                                role="alert"
-                                className="rounded-xl bg-[#FFF6F2] border border-[#C85A28]/30 px-2.5 py-1.5 text-[11px] font-semibold text-[#9E3E14] flex items-center justify-between gap-2"
-                              >
-                                <span>{appendError}</span>
-                                <button
-                                  type="button"
-                                  onClick={() => setAppendError(null)}
-                                  aria-label="Dismiss append error"
-                                  className="shrink-0"
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                        {/* Compact Metadata & 1-5 Star Rating Footer */}
-                        <div className="px-3 py-2 space-y-1">
-                          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                            <div className="text-[11px] font-medium text-[#646E68] tabular-nums truncate min-w-0">
-                              {saved ? (
-                                <>
-                                  {focusedReaderMeta.categoryLabel && (
-                                    <>
-                                      <span>{focusedReaderMeta.categoryLabel}</span>
-                                      <span aria-hidden="true"> · </span>
-                                    </>
-                                  )}
-                                  <span>
-                                    Prep {focusedReaderMeta.recipe.prepTimeMinutes}m · Cook{' '}
-                                    {focusedReaderMeta.recipe.cookTimeMinutes}m
-                                  </span>
-                                  <span aria-hidden="true"> · </span>
-                                  <span>{focusedReaderMeta.sourceLabel}</span>
-                                  {focusedReaderMeta.hasUkConversion && (
-                                    <>
-                                      <span aria-hidden="true"> · </span>
-                                      <span className="font-semibold text-[#B04819]">
-                                        {focusedReaderMeta.showOriginal
-                                          ? 'Original units'
-                                          : 'UK units'}
-                                      </span>
-                                    </>
-                                  )}
-                                </>
-                              ) : (
-                                <>
-                                  <span className="font-semibold text-[#146C43]">Find Recipes</span>
-                                  <span aria-hidden="true"> · </span>
-                                  <span>
-                                    Prep {focusedReaderMeta.recipe.prepTimeMinutes}m · Cook{' '}
-                                    {focusedReaderMeta.recipe.cookTimeMinutes}m
-                                  </span>
-                                  {focusedReaderMeta.recipe.matchedUserIngredients.length > 0 && (
-                                    <>
-                                      <span aria-hidden="true"> · </span>
-                                      <span>
-                                        Uses {focusedReaderMeta.recipe.matchedUserIngredients.length}{' '}
-                                        of your items
-                                      </span>
-                                    </>
-                                  )}
-                                </>
-                              )}
-                            </div>
-
-                            {saved && (
-                              <div
-                                role="group"
-                                aria-label="Rate this recipe"
-                                className="inline-flex items-center gap-0.5 shrink-0"
-                              >
-                                {[1, 2, 3, 4, 5].map((star) => {
-                                  const currentRating = saved.rating || 0;
-                                  const filled = star <= currentRating;
-                                  const isActive = currentRating === star;
-                                  return (
-                                    <button
-                                      key={star}
-                                      type="button"
-                                      onClick={() => handleRateRecipe(saved, star)}
-                                      aria-pressed={isActive}
-                                      aria-label={
-                                        isActive
-                                          ? `Clear ${star}-star rating`
-                                          : `Rate ${star} out of 5 stars`
-                                      }
-                                      title={
-                                        isActive
-                                          ? 'Tap again to clear rating'
-                                          : `Rate ${star} of 5`
-                                      }
-                                      className="w-6 h-6 rounded-md hover:bg-[#FAF7F2] active:scale-95 flex items-center justify-center transition-transform"
-                                    >
-                                      <Star
-                                        className={`w-3.5 h-3.5 transition-colors ${
-                                          filled
-                                            ? 'fill-[#D97706] text-[#D97706]'
-                                            : 'text-[#C8C0B2] hover:text-[#D97706]'
-                                        }`}
-                                      />
-                                    </button>
-                                  );
-                                })}
-                                <span className="text-[11px] font-semibold text-[#646E68] pl-1 tabular-nums">
-                                  {saved.rating ? `${saved.rating}/5` : 'Rate'}
-                                </span>
-                              </div>
-                            )}
-                          </div>
-
-                          {focusedReaderMeta.recipe.summary && (
-                            <p className="text-xs text-[#646E68] leading-snug line-clamp-2">
-                              {focusedReaderMeta.recipe.summary}
-                            </p>
-                          )}
-                        </div>
-                      </section>
-                    );
-                  })()}
-
-                  {/* Single-Line Collapsible Dietary Profile Accordion */}
-                  {focusedReaderMeta.safety && (() => {
                     const safety = focusedReaderMeta.safety;
                     const aiAllergenTriggers = (readerAiDietaryResult?.allergenFindings || [])
                       .flatMap((af) => af.matchedTriggers)
@@ -6764,24 +6769,26 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                       readerAiDietaryResult?.allergenStatus === 'contains_trigger' ||
                       readerAiDietaryResult?.allergenStatus === 'possible_trigger' ||
                       aiAllergenTriggers.length > 0;
-                    const isSafe =
-                      safety.mainVerdictSafe &&
-                      safety.swapMatchedNames.length === 0 &&
-                      !hasAiAllergenAlert;
-                    const alertSummary = !isSafe
-                      ? [
-                          ...new Set([
-                            ...safety.mainMatchedNames,
-                            ...safety.swapMatchedNames,
-                            ...aiAllergenTriggers.map((t) => `${t} (AI)`),
-                            ...(safety.dietaryMismatchReason
-                              ? [safety.dietaryMismatchReason]
-                              : []),
-                          ]),
-                        ].join(', ')
-                      : '';
+                    const isSafe = safety
+                      ? safety.mainVerdictSafe &&
+                        safety.swapMatchedNames.length === 0 &&
+                        !hasAiAllergenAlert
+                      : true;
+                    const alertSummary =
+                      safety && !isSafe
+                        ? [
+                            ...new Set([
+                              ...safety.mainMatchedNames,
+                              ...safety.swapMatchedNames,
+                              ...aiAllergenTriggers.map((t) => `${t} (AI)`),
+                              ...(safety.dietaryMismatchReason
+                                ? [safety.dietaryMismatchReason]
+                                : []),
+                            ]),
+                          ].join(', ')
+                        : '';
                     const dietShortLabel =
-                      recipeDietaryFlag !== 'none'
+                      safety && recipeDietaryFlag !== 'none'
                         ? safety.dietarySuitability.veganStatus === 'vegan'
                           ? 'Vegan'
                           : safety.dietarySuitability.vegetarianStatus === 'vegetarian'
@@ -6790,77 +6797,790 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                               ? 'Check veg'
                               : 'Not vegetarian'
                         : null;
+                    const heroShouldStick =
+                      !readerDetailsCollapsed &&
+                      !dietaryAccordionOpen &&
+                      !readerPhotoPickerOpen &&
+                      !confirmRemove &&
+                      !isAppending &&
+                      !appendError;
+
+                    const handleToggleDetails = () => {
+                      if (readerDetailsCollapsed) {
+                        setReaderDetailsCollapsed(false);
+                        readerMainScrollRef.current?.scrollTo({
+                          top: 0,
+                          left: 0,
+                          behavior: 'smooth',
+                        });
+                        readerScrollRef.current?.scrollTo({
+                          top: 0,
+                          left: 0,
+                          behavior: 'smooth',
+                        });
+                      } else {
+                        setReaderDetailsCollapsed(true);
+                      }
+                    };
 
                     return (
-                      <div
-                        className={`rounded-2xl border overflow-hidden md:shrink-0 transition-colors ${
-                          isSafe
-                            ? 'bg-white border-[#EAE4D9]'
-                            : 'bg-[#FFF6F2] border-[#C85A28]/35'
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setDietaryAccordionOpen((prev) => !prev)}
-                          aria-expanded={dietaryAccordionOpen}
-                          className={`w-full min-h-[44px] px-3 py-2 text-left flex items-center justify-between gap-2 transition-colors ${
-                            isSafe ? 'hover:bg-[#FAF7F2]/80' : 'hover:bg-[#FFEDE5]/70'
-                          }`}
+                      <>
+                        {/* Slim Pinned Action Bar (+ Pinned Allergen Alert ONLY when unsafe) */}
+                        <div
+                          ref={readerStickyBarRef}
+                          className="sticky top-0 z-30 bg-[#FAF7F2]/95 backdrop-blur-md -mx-0.5 px-0.5 pt-0.5 pb-1 space-y-1.5"
                         >
-                          <div className="flex items-center gap-2 min-w-0 flex-1">
-                            {isSafe ? (
-                              <CheckCircle2 className="w-4 h-4 text-[#146C43] shrink-0" />
+                          <div className="bg-white rounded-2xl border border-[#EAE4D9] px-2 sm:px-2.5 py-1 flex items-center justify-between gap-1.5 overflow-visible">
+                            {saved ? (
+                              <>
+                                <div
+                                  className="inline-flex items-center gap-1 shrink-0"
+                                  role="group"
+                                  aria-label="Optional recipe flags"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => handleChangeBookStatus(saved, 'favourite')}
+                                    aria-pressed={saved.bookStatus === 'favourite'}
+                                    title={
+                                      saved.bookStatus === 'favourite'
+                                        ? 'Turn off Favourite flag'
+                                        : 'Flag as Favourite'
+                                    }
+                                    className={`min-h-[36px] px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                                      saved.bookStatus === 'favourite'
+                                        ? 'bg-[#C85A28]/12 border-[#C85A28]/35 text-[#B04819]'
+                                        : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#E4DDD0] text-[#4B544F]'
+                                    }`}
+                                  >
+                                    <Heart
+                                      className={`w-3.5 h-3.5 shrink-0 ${
+                                        saved.bookStatus === 'favourite'
+                                          ? 'fill-[#C85A28] text-[#C85A28]'
+                                          : ''
+                                      }`}
+                                    />
+                                    <span className="hidden min-[400px]:inline">Favourite</span>
+                                    <span className="min-[400px]:hidden">Fav</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleChangeBookStatus(saved, 'try_later')}
+                                    aria-pressed={saved.bookStatus === 'try_later'}
+                                    title={
+                                      saved.bookStatus === 'try_later'
+                                        ? 'Turn off Try Later flag'
+                                        : 'Flag as Try Later'
+                                    }
+                                    className={`min-h-[36px] px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                                      saved.bookStatus === 'try_later'
+                                        ? 'bg-[#E7F2EC] border-[#146C43]/35 text-[#146C43]'
+                                        : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#E4DDD0] text-[#4B544F]'
+                                    }`}
+                                  >
+                                    <Bookmark
+                                      className={`w-3.5 h-3.5 shrink-0 ${
+                                        saved.bookStatus === 'try_later' ? 'fill-[#146C43]' : ''
+                                      }`}
+                                    />
+                                    <span className="hidden min-[400px]:inline">Try Later</span>
+                                    <span className="min-[400px]:hidden">Later</span>
+                                  </button>
+                                </div>
+
+                                <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+                                  {!heroPhoto && (
+                                    <ReaderIconAction
+                                      label="Add photo"
+                                      tone="accent"
+                                      disabled={isSavingDishPhoto}
+                                      onClick={() => {
+                                        setReaderDetailsCollapsed(false);
+                                        setReaderPhotoPickerOpen((prev) => !prev);
+                                      }}
+                                    >
+                                      <Camera className="w-4 h-4" />
+                                    </ReaderIconAction>
+                                  )}
+                                  <ReaderIconAction
+                                    label="Share recipe"
+                                    ariaLabel={`Share ${saved.title}`}
+                                    tone="accent"
+                                    onClick={() => handleOpenShareStable(saved)}
+                                  >
+                                    <Share2 className="w-4 h-4" />
+                                  </ReaderIconAction>
+                                  <ReaderIconAction
+                                    label={
+                                      isAppending ? 'Merging page...' : 'Add photo or PDF page'
+                                    }
+                                    ariaLabel={`Add photo or PDF page to ${saved.title}`}
+                                    tone="accent"
+                                    disabled={isAppending}
+                                    onClick={() => handleTriggerAppendStable(saved.id)}
+                                  >
+                                    {isAppending ? (
+                                      <Loader2 className="w-4 h-4 animate-spin" />
+                                    ) : (
+                                      <ImagePlus className="w-4 h-4" />
+                                    )}
+                                  </ReaderIconAction>
+                                  {saved.sourceUrl && (
+                                    <ReaderIconAction
+                                      label="Open original webpage"
+                                      tone="accent"
+                                      href={saved.sourceUrl}
+                                    >
+                                      <ExternalLink className="w-4 h-4" />
+                                    </ReaderIconAction>
+                                  )}
+                                  <ReaderIconAction
+                                    label="Edit recipe"
+                                    ariaLabel={`Edit ${saved.title}`}
+                                    tooltipAlign="right"
+                                    onClick={() => handleEditRecipeStable(saved)}
+                                  >
+                                    <Edit3 className="w-4 h-4" />
+                                  </ReaderIconAction>
+                                  <ReaderIconAction
+                                    label="Delete recipe"
+                                    ariaLabel={`Delete ${saved.title} from Recipe Book`}
+                                    tone="danger"
+                                    tooltipAlign="right"
+                                    onClick={() => handleToggleConfirmRemove(saved.id)}
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </ReaderIconAction>
+                                  <span
+                                    aria-hidden="true"
+                                    className="w-px h-5 bg-[#EAE4D9] mx-0.5 shrink-0"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={handleToggleDetails}
+                                    aria-expanded={!readerDetailsCollapsed}
+                                    aria-label={
+                                      readerDetailsCollapsed
+                                        ? 'Show recipe photo and details'
+                                        : 'Hide recipe photo and details'
+                                    }
+                                    title={
+                                      readerDetailsCollapsed
+                                        ? 'Show photo & details'
+                                        : 'Hide photo & details'
+                                    }
+                                    className={`min-h-[36px] px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
+                                      readerDetailsCollapsed
+                                        ? 'bg-[#E7F2EC] border-[#146C43]/35 text-[#146C43]'
+                                        : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#E4DDD0] text-[#4B544F]'
+                                    }`}
+                                  >
+                                    <span className="hidden sm:inline">
+                                      {readerDetailsCollapsed ? 'Show info' : 'Hide info'}
+                                    </span>
+                                    {readerDetailsCollapsed ? (
+                                      <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                                    ) : (
+                                      <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                                    )}
+                                  </button>
+                                </div>
+                              </>
                             ) : (
-                              <AlertTriangle className="w-4 h-4 text-[#C85A28] shrink-0" />
+                              <>
+                                <div className="inline-flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleSaveSuggestionToBook(focusedReaderMeta.recipe, 'saved')
+                                    }
+                                    aria-pressed={Boolean(findSavedStatus)}
+                                    title={
+                                      findSavedStatus
+                                        ? 'Remove from Recipe Book'
+                                        : 'Save to Recipe Book'
+                                    }
+                                    className={`min-h-[36px] px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                                      findSavedStatus
+                                        ? 'bg-[#E7F2EC] border-[#146C43]/35 text-[#146C43]'
+                                        : 'bg-[#146C43] hover:bg-[#198251] border-[#146C43] text-white'
+                                    }`}
+                                  >
+                                    {findSavedStatus ? (
+                                      <>
+                                        <Check className="w-3.5 h-3.5" />
+                                        <span>Saved</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Plus className="w-3.5 h-3.5" />
+                                        <span>Save</span>
+                                      </>
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleSaveSuggestionToBook(
+                                        focusedReaderMeta.recipe,
+                                        'favourite'
+                                      )
+                                    }
+                                    aria-pressed={findSavedStatus === 'favourite'}
+                                    title={
+                                      findSavedStatus === 'favourite'
+                                        ? 'Clear Favourite flag'
+                                        : 'Flag as Favourite'
+                                    }
+                                    className={`min-h-[36px] px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                                      findSavedStatus === 'favourite'
+                                        ? 'bg-[#C85A28]/12 border-[#C85A28]/35 text-[#B04819]'
+                                        : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#E4DDD0] text-[#4B544F]'
+                                    }`}
+                                  >
+                                    <Heart
+                                      className={`w-3.5 h-3.5 ${
+                                        findSavedStatus === 'favourite'
+                                          ? 'fill-[#C85A28] text-[#C85A28]'
+                                          : ''
+                                      }`}
+                                    />
+                                    <span className="hidden min-[400px]:inline">Favourite</span>
+                                    <span className="min-[400px]:hidden">Fav</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleSaveSuggestionToBook(
+                                        focusedReaderMeta.recipe,
+                                        'try_later'
+                                      )
+                                    }
+                                    aria-pressed={findSavedStatus === 'try_later'}
+                                    title={
+                                      findSavedStatus === 'try_later'
+                                        ? 'Clear Try Later flag'
+                                        : 'Flag as Try Later'
+                                    }
+                                    className={`min-h-[36px] px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                                      findSavedStatus === 'try_later'
+                                        ? 'bg-[#E7F2EC] border-[#146C43]/35 text-[#146C43]'
+                                        : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#E4DDD0] text-[#4B544F]'
+                                    }`}
+                                  >
+                                    <Bookmark
+                                      className={`w-3.5 h-3.5 ${
+                                        findSavedStatus === 'try_later' ? 'fill-[#146C43]' : ''
+                                      }`}
+                                    />
+                                    <span className="hidden min-[400px]:inline">Try Later</span>
+                                    <span className="min-[400px]:hidden">Later</span>
+                                  </button>
+                                </div>
+                                <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+                                  <ReaderIconAction
+                                    label="Share recipe"
+                                    ariaLabel={`Share ${focusedReaderMeta.recipe.title}`}
+                                    tone="accent"
+                                    tooltipAlign="right"
+                                    onClick={() =>
+                                      handleOpenShareStable(focusedReaderMeta.recipe)
+                                    }
+                                  >
+                                    <Share2 className="w-4 h-4" />
+                                  </ReaderIconAction>
+                                  <span
+                                    aria-hidden="true"
+                                    className="w-px h-5 bg-[#EAE4D9] mx-0.5 shrink-0"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={handleToggleDetails}
+                                    aria-expanded={!readerDetailsCollapsed}
+                                    aria-label={
+                                      readerDetailsCollapsed
+                                        ? 'Show recipe details'
+                                        : 'Hide recipe details'
+                                    }
+                                    title={
+                                      readerDetailsCollapsed ? 'Show details' : 'Hide details'
+                                    }
+                                    className={`min-h-[36px] px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
+                                      readerDetailsCollapsed
+                                        ? 'bg-[#E7F2EC] border-[#146C43]/35 text-[#146C43]'
+                                        : 'bg-[#FAF7F2] hover:bg-[#EFEAE1] border-[#E4DDD0] text-[#4B544F]'
+                                    }`}
+                                  >
+                                    <span className="hidden sm:inline">
+                                      {readerDetailsCollapsed ? 'Show info' : 'Hide info'}
+                                    </span>
+                                    {readerDetailsCollapsed ? (
+                                      <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                                    ) : (
+                                      <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                                    )}
+                                  </button>
+                                </div>
+                              </>
                             )}
-                            <div className="min-w-0 flex-1">
-                              <div
-                                className={`text-xs font-bold truncate leading-tight ${
-                                  isSafe ? 'text-[#1E2421]' : 'text-[#9E3E14]'
-                                }`}
+                          </div>
+
+                          {/* Allergen / Dietary Alert stays pinned whenever flagged */}
+                          {safety && !isSafe && (
+                            <div className="rounded-2xl border overflow-hidden bg-[#FFF6F2] border-[#C85A28]/35">
+                              <button
+                                type="button"
+                                onClick={() => setDietaryAccordionOpen((prev) => !prev)}
+                                aria-expanded={dietaryAccordionOpen}
+                                className="w-full min-h-[40px] px-3 py-1.5 text-left flex items-center justify-between gap-2 hover:bg-[#FFEDE5]/70 transition-colors"
                               >
-                                {isSafe
-                                  ? `Dietary Profile: Safe${
-                                      dietShortLabel ? ` (${dietShortLabel})` : ` for ${activeProfile.name}`
-                                    }`
-                                  : `Alert (${activeProfile.name}): ${alertSummary}`}
-                              </div>
-                              {safety.dietarySuitability.summary && (
-                                <div className="text-[11px] text-[#646E68] truncate leading-tight mt-0.5">
-                                  {safety.dietarySuitability.summary}
+                                <div className="flex items-center gap-2 min-w-0 flex-1">
+                                  <AlertTriangle className="w-4 h-4 text-[#C85A28] shrink-0" />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="text-xs font-bold truncate leading-tight text-[#9E3E14]">
+                                      Alert ({activeProfile.name}): {alertSummary}
+                                    </div>
+                                    {safety.dietarySuitability.summary && (
+                                      <div className="text-[11px] text-[#646E68] truncate leading-tight mt-0.5">
+                                        {safety.dietarySuitability.summary}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                                <ChevronDown
+                                  className={`w-4 h-4 text-[#646E68] shrink-0 transition-transform duration-150 ${
+                                    dietaryAccordionOpen ? 'rotate-180' : ''
+                                  }`}
+                                />
+                              </button>
+
+                              {dietaryAccordionOpen && (
+                                <div className="border-t border-[#F1ECE3] bg-[#FAF7F2]/85 px-3 py-2.5 space-y-2 max-h-[50vh] overflow-y-auto overscroll-contain">
+                                  <div className="text-xs font-semibold text-[#9E3E14] leading-snug">
+                                    Flagged for {activeProfile.name}: {alertSummary}
+                                  </div>
+                                  {recipeDietaryFlag !== 'none' && (
+                                    <DietaryTicks suitability={safety.dietarySuitability} compact />
+                                  )}
+                                  <DietaryCheckPanel
+                                    title={focusedReaderMeta.recipe.title}
+                                    ingredients={focusedReaderMeta.dietaryIngredientsList}
+                                    profile={activeProfile}
+                                    suitability={safety.dietarySuitability}
+                                    compact
+                                    embedded
+                                    onResultChange={setReaderAiDietaryResult}
+                                  />
                                 </div>
                               )}
                             </div>
-                          </div>
-                          <ChevronDown
-                            className={`w-4 h-4 text-[#646E68] shrink-0 transition-transform duration-150 ${
-                              dietaryAccordionOpen ? 'rotate-180' : ''
-                            }`}
-                          />
-                        </button>
+                          )}
+                        </div>
 
-                        {dietaryAccordionOpen && (
-                          <div className="border-t border-[#F1ECE3] bg-[#FAF7F2]/65 px-3 py-2.5 space-y-2">
-                            {!isSafe && (
-                              <div className="text-xs font-semibold text-[#9E3E14] leading-snug">
-                                Flagged for {activeProfile.name}: {alertSummary}
+                        {/* Collapsible & Scroll-Over Recipe Photo + Metadata Hero */}
+                        <div
+                          aria-hidden={readerDetailsCollapsed}
+                          className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+                            readerDetailsCollapsed
+                              ? 'grid-rows-[0fr] opacity-0 pointer-events-none invisible -mt-2'
+                              : 'grid-rows-[1fr] opacity-100'
+                          } ${
+                            heroShouldStick
+                              ? 'md:sticky md:top-[var(--reader-sticky-top,54px)] md:z-0'
+                              : 'relative z-10'
+                          }`}
+                        >
+                          <div className="overflow-hidden min-h-0">
+                            <section className="bg-white rounded-2xl border border-[#EAE4D9] overflow-hidden">
+                              {/* Inline Delete Confirmation Banner */}
+                              {saved && confirmRemove && (
+                                <div
+                                  role="alert"
+                                  className="bg-[#C85A28]/10 border-b border-[#C85A28]/25 px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                                >
+                                  <span className="text-xs font-semibold text-[#8A320C]">
+                                    Remove &ldquo;{saved.title}&rdquo; from your Recipe Book?
+                                  </span>
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleConfirmDeleteRecipe(saved.id)}
+                                      className="min-h-[34px] px-3 py-1 rounded-lg bg-[#C85A28] text-white text-xs font-bold hover:brightness-110 whitespace-nowrap"
+                                    >
+                                      Remove
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={handleCancelRemove}
+                                      className="min-h-[34px] px-3 py-1 rounded-lg bg-white border border-[#DDD6C9] text-[#1E2421] text-xs font-semibold hover:bg-[#FAF7F2] whitespace-nowrap"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Dish Photo Banner with Floating Controls Pill */}
+                              {saved && heroPhoto && (
+                                <div className="relative overflow-hidden bg-[#FAF7F2] border-b border-[#F1ECE3]">
+                                  <img
+                                    src={heroPhoto}
+                                    alt={saved.title}
+                                    decoding="async"
+                                    referrerPolicy="no-referrer"
+                                    onError={() => markPhotoBroken(saved.id, heroPhoto)}
+                                    className="w-full h-40 sm:h-48 md:h-40 lg:h-44 object-cover block"
+                                  />
+                                  <div className="absolute bottom-2 right-2 inline-flex items-center rounded-full bg-white/92 backdrop-blur-md border border-[#EAE4D9] shadow-sm divide-x divide-[#EAE4D9] overflow-hidden text-[11px] font-bold">
+                                    <button
+                                      type="button"
+                                      disabled={isSavingDishPhoto}
+                                      onClick={() => setReaderPhotoPickerOpen((prev) => !prev)}
+                                      className="min-h-[32px] px-2.5 py-1 text-[#1E2421] hover:bg-[#FAF7F2] inline-flex items-center gap-1 transition-colors whitespace-nowrap disabled:opacity-50"
+                                    >
+                                      <Camera className="w-3 h-3 text-[#146C43] shrink-0" />
+                                      <span>Change photo</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isSavingDishPhoto}
+                                      onClick={() => handleAssignReaderPhoto(saved, undefined)}
+                                      aria-label="Remove dish photo"
+                                      title="Remove dish photo"
+                                      className="min-h-[32px] px-2.5 py-1 text-[#9E3E14] hover:bg-[#FFF4EE] inline-flex items-center gap-1 transition-colors whitespace-nowrap disabled:opacity-50"
+                                    >
+                                      <Trash2 className="w-3 h-3 shrink-0" />
+                                      <span>Remove</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Inline Photo Source Picker Strip */}
+                              {saved && readerPhotoPickerOpen && (
+                                <div className="px-3 py-2 bg-[#FAF7F2] border-b border-[#F1ECE3] flex flex-wrap items-center gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={isSavingDishPhoto}
+                                    onClick={() => openDishCamera('reader_photo')}
+                                    className="min-h-[34px] px-3 rounded-lg bg-[#146C43] hover:bg-[#198251] disabled:opacity-55 text-white text-[11px] font-bold inline-flex items-center gap-1.5"
+                                  >
+                                    <Camera className="w-3.5 h-3.5" />
+                                    <span>Take Photo</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isSavingDishPhoto}
+                                    onClick={() => triggerDishPhotoPicker('reader')}
+                                    className="min-h-[34px] px-3 rounded-lg bg-white hover:bg-[#EFEAE1] disabled:opacity-55 border border-[#DDD6C9] text-[#1E2421] text-[11px] font-bold inline-flex items-center gap-1.5"
+                                  >
+                                    {isSavingDishPhoto ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#146C43]" />
+                                    ) : (
+                                      <ImagePlus className="w-3.5 h-3.5 text-[#146C43]" />
+                                    )}
+                                    <span>{isSavingDishPhoto ? 'Saving...' : 'Choose Photo'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isSavingDishPhoto}
+                                    onClick={() => {
+                                      setReaderPhotoPickerOpen(false);
+                                      setMassPhotoInitialRecipeId(saved.id);
+                                      setIsMassPhotoOpen(true);
+                                    }}
+                                    className="min-h-[34px] px-3 rounded-lg bg-white hover:bg-[#EFEAE1] disabled:opacity-55 border border-[#DDD6C9] text-[#1E2421] text-[11px] font-bold inline-flex items-center gap-1.5"
+                                  >
+                                    <Globe className="w-3.5 h-3.5 text-[#146C43]" />
+                                    <span>Web Photo</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setReaderPhotoPickerOpen(false)}
+                                    className="ml-auto min-h-[34px] px-2 text-[11px] font-bold text-[#646E68] hover:text-[#1E2421]"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              )}
+
+                              {saved && (isAppendingRecipeId === saved.id || appendError) && (
+                                <div className="px-3 py-2 bg-[#FAF7F2] border-b border-[#F1ECE3] space-y-1.5">
+                                  {isAppendingRecipeId === saved.id && (
+                                    <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[#146C43]">
+                                      <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                        <span className="truncate">
+                                          {appendProgressText || 'Merging new page...'}
+                                        </span>
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => importAbortRef.current?.abort()}
+                                        className="font-extrabold text-[#9E3E14] hover:underline shrink-0"
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                  )}
+                                  {appendError && (
+                                    <div
+                                      role="alert"
+                                      className="rounded-xl bg-[#FFF6F2] border border-[#C85A28]/30 px-2.5 py-1.5 text-[11px] font-semibold text-[#9E3E14] flex items-center justify-between gap-2"
+                                    >
+                                      <span>{appendError}</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => setAppendError(null)}
+                                        aria-label="Dismiss append error"
+                                        className="shrink-0"
+                                      >
+                                        <X className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+
+                              {/* Compact Metadata & 1-5 Star Rating Footer */}
+                              <div className="px-3 py-2 space-y-1">
+                                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                                  <div className="text-[11px] font-medium text-[#646E68] tabular-nums truncate min-w-0">
+                                    {saved ? (
+                                      <>
+                                        {focusedReaderMeta.categoryLabel && (
+                                          <>
+                                            <span>{focusedReaderMeta.categoryLabel}</span>
+                                            <span aria-hidden="true"> · </span>
+                                          </>
+                                        )}
+                                        <span>
+                                          Prep {focusedReaderMeta.recipe.prepTimeMinutes}m · Cook{' '}
+                                          {focusedReaderMeta.recipe.cookTimeMinutes}m
+                                        </span>
+                                        <span aria-hidden="true"> · </span>
+                                        <span>{focusedReaderMeta.sourceLabel}</span>
+                                        {focusedReaderMeta.hasUkConversion && (
+                                          <>
+                                            <span aria-hidden="true"> · </span>
+                                            <span className="font-semibold text-[#B04819]">
+                                              {focusedReaderMeta.showOriginal
+                                                ? 'Original units'
+                                                : 'UK units'}
+                                            </span>
+                                          </>
+                                        )}
+                                      </>
+                                    ) : (
+                                      <>
+                                        <span className="font-semibold text-[#146C43]">
+                                          Find Recipes
+                                        </span>
+                                        <span aria-hidden="true"> · </span>
+                                        <span>
+                                          Prep {focusedReaderMeta.recipe.prepTimeMinutes}m · Cook{' '}
+                                          {focusedReaderMeta.recipe.cookTimeMinutes}m
+                                        </span>
+                                        {focusedReaderMeta.recipe.matchedUserIngredients.length >
+                                          0 && (
+                                          <>
+                                            <span aria-hidden="true"> · </span>
+                                            <span>
+                                              Uses{' '}
+                                              {
+                                                focusedReaderMeta.recipe.matchedUserIngredients
+                                                  .length
+                                              }{' '}
+                                              of your items
+                                            </span>
+                                          </>
+                                        )}
+                                      </>
+                                    )}
+                                  </div>
+
+                                  {saved && (
+                                    <div
+                                      role="group"
+                                      aria-label="Rate this recipe"
+                                      className="inline-flex items-center gap-0.5 shrink-0"
+                                    >
+                                      {[1, 2, 3, 4, 5].map((star) => {
+                                        const currentRating = saved.rating || 0;
+                                        const filled = star <= currentRating;
+                                        const isActive = currentRating === star;
+                                        return (
+                                          <button
+                                            key={star}
+                                            type="button"
+                                            onClick={() => handleRateRecipe(saved, star)}
+                                            aria-pressed={isActive}
+                                            aria-label={
+                                              isActive
+                                                ? `Clear ${star}-star rating`
+                                                : `Rate ${star} out of 5 stars`
+                                            }
+                                            title={
+                                              isActive
+                                                ? 'Tap again to clear rating'
+                                                : `Rate ${star} of 5`
+                                            }
+                                            className="w-6 h-6 rounded-md hover:bg-[#FAF7F2] active:scale-95 flex items-center justify-center transition-transform"
+                                          >
+                                            <Star
+                                              className={`w-3.5 h-3.5 transition-colors ${
+                                                filled
+                                                  ? 'fill-[#D97706] text-[#D97706]'
+                                                  : 'text-[#C8C0B2] hover:text-[#D97706]'
+                                              }`}
+                                            />
+                                          </button>
+                                        );
+                                      })}
+                                      <span className="text-[11px] font-semibold text-[#646E68] pl-1 tabular-nums">
+                                        {saved.rating ? `${saved.rating}/5` : 'Rate'}
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+
+                                {focusedReaderMeta.recipe.summary && (
+                                  <p className="text-xs text-[#646E68] leading-snug line-clamp-2">
+                                    {focusedReaderMeta.recipe.summary}
+                                  </p>
+                                )}
+
+                                {saved &&
+                                  (householdMembers.length > 0 ||
+                                    (saved.taggedMembers && saved.taggedMembers.length > 0)) && (
+                                    <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[#F1ECE2]">
+                                      <span className="text-[11px] font-bold text-[#646E68] pr-0.5">
+                                        For:
+                                      </span>
+                                      {householdMembers.map((member) => {
+                                        const isTagged = Boolean(
+                                          saved.taggedMembers?.some(
+                                            (t) => t.memberId === member.memberId
+                                          )
+                                        );
+                                        const cStyle = getFamilyMemberColorStyle(
+                                          member.colour || member.colorKey
+                                        );
+                                        return (
+                                          <button
+                                            key={member.memberId}
+                                            type="button"
+                                            onClick={() =>
+                                              handleToggleRecipeMemberTag(saved, member)
+                                            }
+                                            aria-pressed={isTagged}
+                                            style={
+                                              isTagged
+                                                ? {
+                                                    backgroundColor: cStyle.softBadgeRgba,
+                                                    color: cStyle.textHex,
+                                                    borderColor: cStyle.swatchHex,
+                                                  }
+                                                : undefined
+                                            }
+                                            className={`min-h-[28px] px-2.5 py-0.5 rounded-full text-[11px] font-bold border inline-flex items-center gap-1.5 transition-colors ${
+                                              isTagged
+                                                ? ''
+                                                : 'bg-[#FAF7F2] border-[#E6DFD3] text-[#4B544F] hover:border-[#C8BFB0]'
+                                            }`}
+                                          >
+                                            <span
+                                              aria-hidden="true"
+                                              className="w-2 h-2 rounded-full shrink-0 border border-black/10"
+                                              style={{ backgroundColor: cStyle.swatchHex }}
+                                            />
+                                            <span>{member.name}</span>
+                                            {member.role === 'child' && (
+                                              <span className="text-[9px] font-semibold opacity-75">
+                                                Child
+                                              </span>
+                                            )}
+                                          </button>
+                                        );
+                                      })}
+                                      {(saved.taggedMembers || [])
+                                        .filter(
+                                          (t) =>
+                                            !householdMembers.some((m) => m.memberId === t.memberId)
+                                        )
+                                        .map((orphanTag) => (
+                                          <span
+                                            key={orphanTag.memberId}
+                                            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold border bg-[#FAF7F2] border-[#E6DFD3] text-[#4B544F]"
+                                          >
+                                            For {orphanTag.name}
+                                          </span>
+                                        ))}
+                                      {householdName && (
+                                        <span className="text-[10px] font-medium text-[#7A847D] ml-auto">
+                                          {householdName}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
                               </div>
-                            )}
-                            {recipeDietaryFlag !== 'none' && (
-                              <DietaryTicks suitability={safety.dietarySuitability} compact />
-                            )}
-                            <DietaryCheckPanel
-                              title={focusedReaderMeta.recipe.title}
-                              ingredients={focusedReaderMeta.dietaryIngredientsList}
-                              profile={activeProfile}
-                              suitability={safety.dietarySuitability}
-                              compact
-                              embedded
-                              onResultChange={setReaderAiDietaryResult}
-                            />
+
+                              {/* Quiet Dietary Profile Safe Accordion tucked inside collapsible hero */}
+                              {safety && isSafe && (
+                                <div className="border-t border-[#F1ECE3]">
+                                  <button
+                                    type="button"
+                                    onClick={() => setDietaryAccordionOpen((prev) => !prev)}
+                                    aria-expanded={dietaryAccordionOpen}
+                                    className="w-full min-h-[38px] px-3 py-1.5 text-left flex items-center justify-between gap-2 hover:bg-[#FAF7F2]/80 transition-colors"
+                                  >
+                                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-[#146C43] shrink-0" />
+                                      <div className="text-[11px] font-bold truncate text-[#1E2421]">
+                                        Dietary Profile: Safe
+                                        {dietShortLabel
+                                          ? ` (${dietShortLabel})`
+                                          : ` for ${activeProfile.name}`}
+                                        {safety.dietarySuitability.summary && (
+                                          <span className="font-normal text-[#646E68]">
+                                            {' '}
+                                            · {safety.dietarySuitability.summary}
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <ChevronDown
+                                      className={`w-3.5 h-3.5 text-[#646E68] shrink-0 transition-transform duration-150 ${
+                                        dietaryAccordionOpen ? 'rotate-180' : ''
+                                      }`}
+                                    />
+                                  </button>
+
+                                  {dietaryAccordionOpen && (
+                                    <div className="border-t border-[#F1ECE3] bg-[#FAF7F2]/65 px-3 py-2.5 space-y-2">
+                                      {recipeDietaryFlag !== 'none' && (
+                                        <DietaryTicks
+                                          suitability={safety.dietarySuitability}
+                                          compact
+                                        />
+                                      )}
+                                      <DietaryCheckPanel
+                                        title={focusedReaderMeta.recipe.title}
+                                        ingredients={focusedReaderMeta.dietaryIngredientsList}
+                                        profile={activeProfile}
+                                        suitability={safety.dietarySuitability}
+                                        compact
+                                        embedded
+                                        onResultChange={setReaderAiDietaryResult}
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </section>
                           </div>
-                        )}
-                      </div>
+                        </div>
+                      </>
                     );
                   })()}
 
@@ -6890,6 +7610,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                     onChangeVariation={handleChangeVariation}
                     onChangeSwapMode={handleChangeSwapMode}
                     onAddNeeded={handleAddNeededForRecipe}
+                    onOpenAddIngredientsPicker={handleOpenAddIngredientsPicker}
                     onOpenRecipeShopList={handleOpenRecipeShopList}
                     onOpenChecklist={handleOpenChecklistTab}
                     onAddSingleToChecklist={addSingleToChecklist}
@@ -7306,6 +8027,71 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                   ) : null}
                 </div>
               </div>
+
+              {householdMembers.length > 0 && (
+                <div className="bg-[#FAF7F2] border border-[#EAE4D9] rounded-xl px-3 py-2 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-[#4B544F]">
+                      Tag household member
+                    </span>
+                    {householdName && (
+                      <span className="text-[10px] font-semibold text-[#646E68]">
+                        {householdName}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {householdMembers.map((member) => {
+                      const activeTags = customDraft.taggedMembers || [];
+                      const isTagged = activeTags.some((t) => t.memberId === member.memberId);
+                      const cStyle = getFamilyMemberColorStyle(member.colour || member.colorKey);
+                      return (
+                        <button
+                          key={member.memberId}
+                          type="button"
+                          aria-pressed={isTagged}
+                          onClick={() =>
+                            setCustomDraft((prev) => {
+                              const current = prev.taggedMembers || [];
+                              const exists = current.some((t) => t.memberId === member.memberId);
+                              return {
+                                ...prev,
+                                taggedMembers: exists
+                                  ? current.filter((t) => t.memberId !== member.memberId)
+                                  : [...current, { memberId: member.memberId, name: member.name }],
+                              };
+                            })
+                          }
+                          style={
+                            isTagged
+                              ? {
+                                  backgroundColor: cStyle.softBadgeRgba,
+                                  color: cStyle.textHex,
+                                  borderColor: cStyle.swatchHex,
+                                }
+                              : undefined
+                          }
+                          className={`min-h-[30px] px-2.5 py-1 rounded-full text-[11px] font-bold border inline-flex items-center gap-1.5 transition-colors ${
+                            isTagged
+                              ? ''
+                              : 'bg-white border-[#E2DACD] text-[#4B544F] hover:border-[#C8BFB0]'
+                          }`}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="w-2 h-2 rounded-full shrink-0 border border-black/10"
+                            style={{ backgroundColor: cStyle.swatchHex }}
+                          />
+                          <span>{member.name}</span>
+                          {member.role === 'child' && (
+                            <span className="text-[9px] font-semibold opacity-75">Child</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Dynamic Ingredients */}
               <div className="space-y-2">
@@ -8748,6 +9534,301 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* ADD INGREDIENTS TO LIST PICKER MODAL (MEMBER + INGREDIENT CHECKLIST + OPTIONAL FOOD EVENT DATE) */}
+      {ingredientPickerState && (() => {
+        const tickedCount = ingredientPickerState.items.filter((i) => i.checked).length;
+        const allTicked =
+          ingredientPickerState.items.length > 0 &&
+          tickedCount === ingredientPickerState.items.length;
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="add-ingredients-picker-title"
+            className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-[#1E2421]/60 backdrop-blur-xs p-0 sm:p-4"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !ingredientPickerState.isSubmitting) {
+                setIngredientPickerState(null);
+              }
+            }}
+          >
+            <div className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl max-h-[90dvh] flex flex-col overflow-hidden">
+              <div className="px-4 py-3 border-b border-[#EAE4D9] flex items-center justify-between gap-2 bg-[#FAF7F2]">
+                <div className="min-w-0">
+                  <h2
+                    id="add-ingredients-picker-title"
+                    className="text-sm font-extrabold text-[#1E2421] truncate"
+                  >
+                    Add Ingredients to List
+                  </h2>
+                  <p className="text-[11px] text-[#646E68] truncate">
+                    {ingredientPickerState.recipe.title} → {activeShopListLabel}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={ingredientPickerState.isSubmitting}
+                  onClick={() => setIngredientPickerState(null)}
+                  aria-label="Close ingredient picker"
+                  className="min-w-[44px] min-h-[44px] rounded-xl text-[#646E68] hover:text-[#1E2421] hover:bg-[#EFEAE1] flex items-center justify-center shrink-0"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-4 overflow-y-auto flex-1 space-y-4">
+                {ingredientPickerState.error && (
+                  <div
+                    role="alert"
+                    className="rounded-xl bg-[#FFF6F2] border border-[#C85A28]/35 px-3 py-2 text-xs font-semibold text-[#9E3E14]"
+                  >
+                    {ingredientPickerState.error}
+                  </div>
+                )}
+
+                {/* Household Member Selector */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold text-[#1E2421]">
+                      Tag under person&apos;s name
+                    </span>
+                    {householdName && (
+                      <span className="text-[10px] font-semibold text-[#646E68]">
+                        {householdName}
+                      </span>
+                    )}
+                  </div>
+                  {householdMembers.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        aria-pressed={ingredientPickerState.selectedMemberId === ''}
+                        onClick={() =>
+                          setIngredientPickerState((prev) =>
+                            prev ? { ...prev, selectedMemberId: '' } : null
+                          )
+                        }
+                        className={`min-h-[34px] px-3 py-1 rounded-full text-xs font-bold border transition-colors ${
+                          ingredientPickerState.selectedMemberId === ''
+                            ? 'bg-[#E7F2EC] border-[#146C43] text-[#146C43]'
+                            : 'bg-[#FAF7F2] border-[#E4DDD0] text-[#4B544F] hover:border-[#C8BFB0]'
+                        }`}
+                      >
+                        Everyone / Shared
+                      </button>
+                      {householdMembers.map((member) => {
+                        const isSelected =
+                          ingredientPickerState.selectedMemberId === member.memberId;
+                        const cStyle = getFamilyMemberColorStyle(
+                          member.colour || member.colorKey
+                        );
+                        return (
+                          <button
+                            key={member.memberId}
+                            type="button"
+                            aria-pressed={isSelected}
+                            onClick={() =>
+                              setIngredientPickerState((prev) =>
+                                prev ? { ...prev, selectedMemberId: member.memberId } : null
+                              )
+                            }
+                            style={
+                              isSelected
+                                ? {
+                                    backgroundColor: cStyle.softBadgeRgba,
+                                    color: cStyle.textHex,
+                                    borderColor: cStyle.swatchHex,
+                                  }
+                                : undefined
+                            }
+                            className={`min-h-[34px] px-3 py-1 rounded-full text-xs font-bold border inline-flex items-center gap-1.5 transition-colors ${
+                              isSelected
+                                ? ''
+                                : 'bg-white border-[#E4DDD0] text-[#1E2421] hover:border-[#C8BFB0]'
+                            }`}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className="w-2.5 h-2.5 rounded-full shrink-0 border border-black/10"
+                              style={{ backgroundColor: cStyle.swatchHex }}
+                            />
+                            {member.avatarEmoji && (
+                              <span aria-hidden="true">{member.avatarEmoji}</span>
+                            )}
+                            <span>{member.name}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-[#646E68]">
+                      No household members linked yet — items will be added to {activeShopListLabel}.
+                    </p>
+                  )}
+                </div>
+
+                {/* Ingredient Checklist (All Ticked by Default) */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold text-[#1E2421] tabular-nums">
+                      Ingredients ({tickedCount}/{ingredientPickerState.items.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setIngredientPickerState((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                error: null,
+                                items: prev.items.map((item) => ({
+                                  ...item,
+                                  checked: !allTicked,
+                                })),
+                              }
+                            : null
+                        )
+                      }
+                      className="text-[11px] font-bold text-[#146C43] hover:underline"
+                    >
+                      {allTicked ? 'Untick all' : 'Tick all'}
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-[#646E68]">
+                    Untick anything you already have at home.
+                  </p>
+
+                  <div className="rounded-2xl bg-white border border-[#EAE4D9] divide-y divide-[#F1ECE3] max-h-60 overflow-y-auto">
+                    {ingredientPickerState.items.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="checkbox"
+                        aria-checked={item.checked}
+                        onClick={() =>
+                          setIngredientPickerState((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  error: null,
+                                  items: prev.items.map((row) =>
+                                    row.id === item.id
+                                      ? { ...row, checked: !row.checked }
+                                      : row
+                                  ),
+                                }
+                              : null
+                          )
+                        }
+                        className={`w-full min-h-[42px] px-3 py-2 flex items-center gap-2.5 text-left transition-colors ${
+                          item.checked ? 'hover:bg-[#FAF7F2]' : 'bg-[#FAF7F2]/60 opacity-65'
+                        }`}
+                      >
+                        <span
+                          className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                            item.checked
+                              ? 'bg-[#146C43] border-[#146C43] text-white'
+                              : 'bg-white border-[#C8C0B2]'
+                          }`}
+                        >
+                          {item.checked && <Check className="w-3.5 h-3.5 stroke-[2.5]" />}
+                        </span>
+                        <span
+                          className={`text-xs font-bold flex-1 min-w-0 break-words ${
+                            item.checked ? 'text-[#1E2421]' : 'line-through text-[#646E68]'
+                          }`}
+                        >
+                          {item.amount ? (
+                            <span className="text-[#146C43] tabular-nums mr-1.5">
+                              {item.amount}
+                            </span>
+                          ) : null}
+                          <span>{item.name}</span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Optional Meal / Prep Food Event Date */}
+                {householdId && signedInUid && onCreateHouseholdFoodEvent && (
+                  <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE4D9] p-3 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="ingredient-picker-event-date"
+                        className="text-xs font-extrabold text-[#1E2421] inline-flex items-center gap-1.5"
+                      >
+                        <Calendar className="w-3.5 h-3.5 text-[#146C43]" />
+                        <span>Meal / prep date (optional)</span>
+                      </label>
+                      {ingredientPickerState.eventDate && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setIngredientPickerState((prev) =>
+                              prev ? { ...prev, eventDate: '' } : null
+                            )
+                          }
+                          className="text-[11px] font-bold text-[#9E3E14] hover:underline"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      id="ingredient-picker-event-date"
+                      type="date"
+                      value={ingredientPickerState.eventDate}
+                      onChange={(e) =>
+                        setIngredientPickerState((prev) =>
+                          prev ? { ...prev, eventDate: e.target.value } : null
+                        )
+                      }
+                      className="w-full min-h-[38px] rounded-xl bg-white border border-[#DDD6C9] focus:border-[#146C43] px-3 py-1.5 text-xs font-semibold text-[#1E2421] outline-none"
+                    />
+                    <p className="text-[10.5px] text-[#646E68]">
+                      If chosen, adds a food meal/prep event for that person to RememberThings.
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <div className="px-4 py-3 border-t border-[#EAE4D9] bg-[#FAF7F2] flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={ingredientPickerState.isSubmitting}
+                  onClick={() => setIngredientPickerState(null)}
+                  className="min-h-[42px] px-4 py-2 rounded-xl bg-white hover:bg-[#EFEAE1] border border-[#DDD6C9] text-xs font-bold text-[#1E2421]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={tickedCount === 0 || ingredientPickerState.isSubmitting}
+                  onClick={() => void handleConfirmIngredientPicker()}
+                  className="min-h-[42px] px-4 py-2 rounded-xl bg-[#146C43] hover:bg-[#198251] disabled:opacity-55 text-white text-xs font-extrabold inline-flex items-center gap-1.5"
+                >
+                  {ingredientPickerState.isSubmitting ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Adding…</span>
+                    </>
+                  ) : (
+                    <>
+                      <ListChecks className="w-3.5 h-3.5" />
+                      <span>
+                        Add {tickedCount} {tickedCount === 1 ? 'Ingredient' : 'Ingredients'}
+                      </span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Always-mounted hidden file inputs so Append Page & Dish Photo work inside any modal */}
       <input

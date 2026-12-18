@@ -902,6 +902,22 @@ export function decodeRecipePayload(json: string): SavedRecipe | null {
         ? raw.originalSteps.map(String)
         : undefined,
       notes: typeof raw.notes === 'string' ? raw.notes : undefined,
+      taggedMembers: Array.isArray(raw.taggedMembers)
+        ? (raw.taggedMembers as unknown[])
+            .filter(
+              (tm): tm is { memberId: string; name: string } =>
+                Boolean(tm) &&
+                typeof (tm as { memberId?: unknown }).memberId === 'string' &&
+                typeof (tm as { name?: unknown }).name === 'string' &&
+                String((tm as { memberId: string }).memberId).trim().length > 0 &&
+                String((tm as { name: string }).name).trim().length > 0
+            )
+            .slice(0, 20)
+            .map((tm) => ({
+              memberId: tm.memberId.trim().slice(0, 128),
+              name: tm.name.trim().slice(0, 60),
+            }))
+        : undefined,
       savedAt:
         typeof raw.savedAt === 'string' && raw.savedAt.trim()
           ? raw.savedAt
@@ -1440,6 +1456,14 @@ export async function fetchLegacyCloudSnapshot(
           : undefined,
         storeQuotes: storeQuotes.length > 0 ? storeQuotes : undefined,
         priceCheckedAt: String(data.priceCheckedAt || ''),
+        forMemberId:
+          typeof data.forMemberId === 'string' && data.forMemberId.trim()
+            ? data.forMemberId.trim().slice(0, 128)
+            : undefined,
+        forMemberName:
+          typeof data.forMemberName === 'string' && data.forMemberName.trim()
+            ? data.forMemberName.trim().slice(0, 60)
+            : undefined,
         createdAt: timestampToIsoSafe(data.createdAt),
         updatedAt: timestampToIsoSafe(data.updatedAt || data.createdAt),
       });
@@ -1544,6 +1568,20 @@ export async function fetchLegacyCloudSnapshot(
           ? String(data.originalTemperatureNote)
           : undefined,
         notes: data.notes ? String(data.notes) : undefined,
+        taggedMembers: Array.isArray(data.taggedMembers)
+          ? (data.taggedMembers as unknown[])
+              .filter(
+                (tm): tm is { memberId: string; name: string } =>
+                  Boolean(tm) &&
+                  typeof (tm as { memberId?: unknown }).memberId === 'string' &&
+                  typeof (tm as { name?: unknown }).name === 'string'
+              )
+              .slice(0, 20)
+              .map((tm) => ({
+                memberId: tm.memberId.trim().slice(0, 128),
+                name: tm.name.trim().slice(0, 60),
+              }))
+          : undefined,
         savedAt: timestampToIsoSafe(data.savedAt),
         updatedAt: timestampToIsoSafe(data.updatedAt || data.savedAt),
       };

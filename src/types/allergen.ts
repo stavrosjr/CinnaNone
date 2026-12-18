@@ -392,6 +392,7 @@ export interface SavedRecipe extends RecipeSuggestion {
   originalTemperatureNote?: string;
   originalSteps?: string[];
   notes?: string;
+  taggedMembers?: HouseholdMemberTag[];
   savedAt: string;
   updatedAt: string;
 }
@@ -422,6 +423,9 @@ export interface RecipeChecklistItem {
   priceStatus?: 'idle' | 'loading' | 'loaded' | 'unavailable';
   matchedProductTitle?: string;
   matchedPackSize?: string;
+  forMemberId?: string;
+  forMemberName?: string;
+  memberColour?: FamilyMemberColorKey;
 }
 
 export interface RestockItem {
@@ -444,6 +448,9 @@ export interface RestockItem {
   storeQuotes?: RecipeItemStorePrice[];
   priceCheckedAt: string;
   priceStatus?: 'idle' | 'loading' | 'loaded' | 'unavailable';
+  forMemberId?: string;
+  forMemberName?: string;
+  memberColour?: FamilyMemberColorKey;
   createdAt: string;
   updatedAt: string;
 }
@@ -513,6 +520,14 @@ export interface FamilyListItem {
   priceStatus?: 'idle' | 'loading' | 'loaded' | 'unavailable';
   matchedProductTitle?: string;
   matchedPackSize?: string;
+  forMemberId?: string;
+  forMemberName?: string;
+  assignedMemberId?: string;
+  assignedMemberName?: string;
+  memberColour?: FamilyMemberColorKey;
+  sourceApp?: string;
+  lessonTitle?: string;
+  householdFamilyId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -544,4 +559,46 @@ export interface CookingTimer {
   createdAtMs: number;
 }
 
+export type HouseholdMemberRole = 'parent' | 'child' | 'member';
 
+export interface HouseholdMemberTag {
+  memberId: string;
+  name: string;
+}
+
+export interface HouseholdMemberProfile {
+  memberId: string;
+  uid?: string;
+  name: string;
+  role: HouseholdMemberRole;
+  colorKey?: FamilyMemberColorKey;
+  colour?: string;
+  avatarEmoji?: string;
+}
+
+export interface RememberThingsHousehold {
+  familyId: string;
+  name: string;
+  inviteCode: string;
+  ownerUid: string;
+  memberUids: string[];
+  members: HouseholdMemberProfile[];
+  updatedAt: string;
+}
+
+export interface RememberThingsFoodEvent {
+  eventId: string;
+  familyId: string;
+  type: 'food';
+  title: string;
+  date: string; // YYYY-MM-DD
+  assignedMemberId?: string;
+  assignedMemberName?: string;
+  memberColour?: FamilyMemberColorKey;
+  recipeId?: string;
+  recipeTitle?: string;
+  notes?: string;
+  createdByUid: string;
+  createdAt: string;
+  updatedAt: string;
+}

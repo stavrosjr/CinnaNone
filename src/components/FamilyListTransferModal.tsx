@@ -36,6 +36,7 @@ interface SelectablePersonalEntry {
   quantityCount: number;
   amountOrPack: string;
   note: string;
+  forMemberName?: string;
   checked: boolean;
   alreadyOnTarget: boolean;
 }
@@ -202,6 +203,7 @@ export const FamilyListTransferModal: React.FC<FamilyListTransferModalProps> = (
         quantityCount: Math.max(1, r.quantityCount || 1),
         amountOrPack: r.packSize || '',
         note: r.note || '',
+        forMemberName: r.forMemberName,
         checked: Boolean(r.bought),
         alreadyOnTarget: existingFamilyKeys.has(norm),
       });
@@ -219,6 +221,7 @@ export const FamilyListTransferModal: React.FC<FamilyListTransferModalProps> = (
         quantityCount: Math.max(1, c.quantityCount || 1),
         amountOrPack: c.amount || '',
         note: c.recipeTitle || '',
+        forMemberName: c.forMemberName,
         checked: Boolean(c.checked),
         alreadyOnTarget: existingFamilyKeys.has(norm),
       });
@@ -563,6 +566,7 @@ export const FamilyListTransferModal: React.FC<FamilyListTransferModalProps> = (
                 const metaParts = [
                   entry.quantityCount > 1 ? `×${entry.quantityCount}` : '',
                   entry.amountOrPack,
+                  entry.forMemberName ? `For ${entry.forMemberName}` : '',
                   entry.note,
                   entry.checked ? 'Crossed off' : '',
                   entry.alreadyOnTarget ? 'Already in family list' : '',
@@ -614,6 +618,7 @@ export const FamilyListTransferModal: React.FC<FamilyListTransferModalProps> = (
                 const metaParts = [
                   qty > 1 ? `×${qty}` : '',
                   item.amount,
+                  item.forMemberName ? `For ${item.forMemberName}` : '',
                   item.addedByName || '',
                   item.checked ? 'Crossed off' : '',
                   alreadyOnTarget ? 'Already on Personal' : '',

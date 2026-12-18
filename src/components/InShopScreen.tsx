@@ -1,5 +1,5 @@
 import React, { useEffect } from 'react';
-import { ArrowLeft, Check, Eye, ShoppingBasket, Trash2 } from 'lucide-react';
+import { ArrowLeft, Check, Eye, GraduationCap, ShoppingBasket, Trash2 } from 'lucide-react';
 import { getFamilyMemberColorStyle } from '../lib/storage';
 import { useBackHandler } from '../lib/useBackNavigation';
 import { useWakeLock } from '../lib/useWakeLock';
@@ -13,6 +13,10 @@ export interface InShopItemEntry {
   checked: boolean;
   addedByName?: string;
   addedByColor?: FamilyMemberColorKey;
+  forMemberName?: string;
+  forMemberColor?: FamilyMemberColorKey;
+  sourceApp?: string;
+  lessonTitle?: string;
 }
 
 interface InShopScreenProps {
@@ -159,6 +163,12 @@ export const InShopScreen: React.FC<InShopScreenProps> = ({
                         isFamilyMode && item.addedByColor
                           ? getFamilyMemberColorStyle(item.addedByColor)
                           : null;
+                      const assignedMemberColor =
+                        item.forMemberName || item.forMemberColor
+                          ? getFamilyMemberColorStyle(item.forMemberColor)
+                          : null;
+                      const isSchoolItem =
+                        item.sourceApp === 'rememberthings' || Boolean(item.lessonTitle);
 
                       return (
                         <button
@@ -167,6 +177,8 @@ export const InShopScreen: React.FC<InShopScreenProps> = ({
                           role="checkbox"
                           aria-checked={false}
                           aria-label={`Check off ${item.name}${qtyLabel ? `, ${qtyLabel}` : ''}${
+                            item.forMemberName ? `, for ${item.forMemberName}` : ''
+                          }${isSchoolItem ? ', school cooking item' : ''}${
                             isFamilyMode && item.addedByName
                               ? `, added by ${item.addedByName}`
                               : ''
@@ -176,8 +188,37 @@ export const InShopScreen: React.FC<InShopScreenProps> = ({
                         >
                           <span className="w-6 h-6 rounded-lg border-2 border-[#C7BEB0] group-hover:border-[#146C43] bg-white flex items-center justify-center shrink-0 transition-colors" />
 
-                          <span className="flex-1 min-w-0 text-[15px] sm:text-base font-bold text-[#1E2421] leading-snug break-words">
-                            {item.name}
+                          <span className="flex-1 min-w-0 flex flex-wrap items-center gap-x-2 gap-y-1">
+                            <span className="text-[15px] sm:text-base font-bold text-[#1E2421] leading-snug break-words">
+                              {item.name}
+                            </span>
+                            {item.forMemberName && assignedMemberColor && (
+                              <span
+                                style={{
+                                  backgroundColor: assignedMemberColor.softBadgeRgba,
+                                  color: assignedMemberColor.textHex,
+                                }}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-extrabold whitespace-nowrap"
+                              >
+                                <span
+                                  aria-hidden="true"
+                                  className="w-2 h-2 rounded-full shrink-0 border border-black/10"
+                                  style={{ backgroundColor: assignedMemberColor.swatchHex }}
+                                />
+                                <span>For {item.forMemberName}</span>
+                              </span>
+                            )}
+                            {isSchoolItem && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#FFF3E0] border border-[#C85A28]/25 text-[10px] font-extrabold text-[#9E3E14] whitespace-nowrap">
+                                <GraduationCap className="w-2.5 h-2.5 shrink-0" />
+                                <span>School</span>
+                              </span>
+                            )}
+                            {isSchoolItem && item.lessonTitle && (
+                              <span className="text-[11px] font-semibold text-[#646E68] truncate max-w-full">
+                                {item.lessonTitle}
+                              </span>
+                            )}
                           </span>
 
                           {(qtyLabel || memberColor) && (
@@ -240,6 +281,12 @@ export const InShopScreen: React.FC<InShopScreenProps> = ({
                         isFamilyMode && item.addedByColor
                           ? getFamilyMemberColorStyle(item.addedByColor)
                           : null;
+                      const assignedMemberColor =
+                        item.forMemberName || item.forMemberColor
+                          ? getFamilyMemberColorStyle(item.forMemberColor)
+                          : null;
+                      const isSchoolItem =
+                        item.sourceApp === 'rememberthings' || Boolean(item.lessonTitle);
 
                       return (
                         <button
@@ -255,8 +302,32 @@ export const InShopScreen: React.FC<InShopScreenProps> = ({
                             <Check className="w-3.5 h-3.5 stroke-[2.5]" />
                           </span>
 
-                          <span className="flex-1 min-w-0 text-sm sm:text-[15px] font-semibold text-[#646E68] line-through leading-snug break-words">
-                            {item.name}
+                          <span className="flex-1 min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="text-sm sm:text-[15px] font-semibold text-[#646E68] line-through leading-snug break-words">
+                              {item.name}
+                            </span>
+                            {item.forMemberName && assignedMemberColor && (
+                              <span
+                                style={{
+                                  backgroundColor: assignedMemberColor.softBadgeRgba,
+                                  color: assignedMemberColor.textHex,
+                                }}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold whitespace-nowrap opacity-80"
+                              >
+                                <span
+                                  aria-hidden="true"
+                                  className="w-2 h-2 rounded-full shrink-0 border border-black/10"
+                                  style={{ backgroundColor: assignedMemberColor.swatchHex }}
+                                />
+                                <span>For {item.forMemberName}</span>
+                              </span>
+                            )}
+                            {isSchoolItem && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#FFF3E0] border border-[#C85A28]/25 text-[10px] font-bold text-[#9E3E14] whitespace-nowrap opacity-85">
+                                <GraduationCap className="w-2.5 h-2.5 shrink-0" />
+                                <span>School</span>
+                              </span>
+                            )}
                           </span>
 
                           {(qtyLabel || memberColor) && (

@@ -1,9 +1,12 @@
 import {
+  arrayRemove,
+  arrayUnion,
   collection,
   deleteDoc,
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -23,7 +26,13 @@ import { APP_VERSION } from './appVersion';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { sanitizeRecipePhotoUrl } from './imageUtils';
 import { classifyRecipeCategory, normalizeRecipeCategory } from './recipeUtils';
-import { sortHistoryNewestFirst } from './storage';
+import {
+  getFamilyMemberColorStyle,
+  loadRememberThingsFamilyId,
+  normalizeHexColorInput,
+  saveRememberThingsFamilyId,
+  sortHistoryNewestFirst,
+} from './storage';
 import type {
   AllergenTrigger,
   DietaryPreference,
@@ -32,6 +41,9 @@ import type {
   FamilyListItem,
   FamilyMember,
   FamilyMemberColorKey,
+  HouseholdMemberProfile,
+  HouseholdMemberRole,
+  HouseholdMemberTag,
   JoinedFamilyListRef,
   MeasurementUnitDefault,
   NutritionMetrics,
@@ -43,6 +55,8 @@ import type {
   RecipeChecklistItem,
   RecipeIngredientItem,
   RecipeItemStorePrice,
+  RememberThingsFoodEvent,
+  RememberThingsHousehold,
   RestockItem,
   SavedRecipe,
   SavedRecipeSource,
@@ -1140,6 +1154,22 @@ export async function upsertRecipeToCloud(
         .map((v) => (v === 'meat' || v === 'veg' ? v : 'all')),
       originalSteps: truncateList(recipe.originalSteps, 30, 500),
       notes: truncate(recipe.notes, 400),
+      taggedMembers: Array.isArray(recipe.taggedMembers)
+        ? recipe.taggedMembers
+            .filter(
+              (tm): tm is HouseholdMemberTag =>
+                Boolean(tm) &&
+                typeof tm.memberId === 'string' &&
+                typeof tm.name === 'string' &&
+                tm.memberId.trim().length > 0 &&
+                tm.name.trim().length > 0
+            )
+            .slice(0, 20)
+            .map((tm) => ({
+              memberId: truncate(tm.memberId, 128),
+              name: truncate(tm.name, 60),
+            }))
+        : [],
     };
 
     if (snap.exists()) {
@@ -1313,6 +1343,20 @@ export function subscribeToRecipeBook(
               ? String(data.originalTemperatureNote)
               : undefined,
             notes: data.notes ? String(data.notes) : undefined,
+            taggedMembers: Array.isArray(data.taggedMembers)
+              ? (data.taggedMembers as unknown[])
+                  .filter(
+                    (tm): tm is HouseholdMemberTag =>
+                      Boolean(tm) &&
+                      typeof (tm as { memberId?: unknown }).memberId === 'string' &&
+                      typeof (tm as { name?: unknown }).name === 'string'
+                  )
+                  .slice(0, 20)
+                  .map((tm) => ({
+                    memberId: truncate(tm.memberId, 128),
+                    name: truncate(tm.name, 60),
+                  }))
+              : undefined,
             savedAt: timestampToIso(data.savedAt),
             updatedAt: timestampToIso(data.updatedAt),
           };
@@ -1601,6 +1645,8 @@ export async function upsertRestockItemToCloud(
       matchedProductTitle: truncate(item.matchedProductTitle, 200),
       storeQuotes: safeQuotes,
       priceCheckedAt: truncate(item.priceCheckedAt, 40),
+      forMemberId: truncate(item.forMemberId, 128),
+      forMemberName: truncate(item.forMemberName, 60),
     };
 
     if (snap.exists()) {
@@ -1709,6 +1755,14 @@ export function subscribeToRestockList(
             storeQuotes: storeQuotes.length > 0 ? storeQuotes : undefined,
             priceCheckedAt: String(data.priceCheckedAt || ''),
             priceStatus,
+            forMemberId:
+              typeof data.forMemberId === 'string' && data.forMemberId.trim()
+                ? data.forMemberId.trim().slice(0, 128)
+                : undefined,
+            forMemberName:
+              typeof data.forMemberName === 'string' && data.forMemberName.trim()
+                ? data.forMemberName.trim().slice(0, 60)
+                : undefined,
             createdAt: timestampToIso(data.createdAt),
             updatedAt: timestampToIso(data.updatedAt),
           };
@@ -1754,8 +1808,19 @@ function normalizeFamilyColor(val: unknown): FamilyMemberColorKey {
   if (typeof val !== 'string') return 'forest';
   const trimmed = val.trim();
   if (VALID_FAMILY_COLORS.has(trimmed)) return trimmed as FamilyMemberColorKey;
-  if (VALID_HEX_COLOR_REGEX.test(trimmed)) return trimmed.toUpperCase() as FamilyMemberColorKey;
+  const hex = normalizeHexColorInput(trimmed);
+  if (hex) return hex as FamilyMemberColorKey;
   return 'forest';
+}
+
+function normalizeOptionalMemberColor(val: unknown): FamilyMemberColorKey | '' {
+  if (typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  if (!trimmed) return '';
+  if (VALID_FAMILY_COLORS.has(trimmed)) return trimmed as FamilyMemberColorKey;
+  const hex = normalizeHexColorInput(trimmed);
+  if (hex) return hex as FamilyMemberColorKey;
+  return '';
 }
 
 function sanitizePriceQuotesForFamily(raw: unknown) {
@@ -2219,6 +2284,11 @@ export async function upsertFamilyListItemToCloud(
     typeof item.quantityCount === 'number' && Number.isFinite(item.quantityCount)
       ? Math.min(99, Math.max(1, Math.round(item.quantityCount)))
       : 1;
+  const resolvedAssignedId = truncate(item.assignedMemberId || item.forMemberId, 128);
+  const resolvedAssignedName = truncate(item.assignedMemberName || item.forMemberName, 60);
+  const resolvedMemberColour = resolvedAssignedId
+    ? normalizeOptionalMemberColor(item.memberColour)
+    : '';
   const commonMutable = {
     name: truncate(item.name, 200) || 'Item',
     amount: truncate(item.amount, 60),
@@ -2232,6 +2302,13 @@ export async function upsertFamilyListItemToCloud(
     priceCheckedAt: truncate(item.priceCheckedAt, 40),
     matchedProductTitle: truncate(item.matchedProductTitle, 200),
     matchedPackSize: truncate(item.matchedPackSize, 60),
+    forMemberId: resolvedAssignedId,
+    forMemberName: resolvedAssignedName,
+    assignedMemberId: resolvedAssignedId,
+    assignedMemberName: resolvedAssignedName,
+    memberColour: resolvedMemberColour,
+    ...(item.sourceApp ? { sourceApp: truncate(item.sourceApp, 40) } : {}),
+    ...(item.lessonTitle ? { lessonTitle: truncate(item.lessonTitle, 120) } : {}),
     updatedAt: serverTimestamp(),
   };
 
@@ -2317,6 +2394,11 @@ export async function importRecipeChecklistToFamilyList(params: {
       priceCheckedAt: r.priceCheckedAt || '',
       matchedProductTitle: r.matchedProductTitle || '',
       matchedPackSize: r.packSize || '',
+      forMemberId: r.forMemberId,
+      forMemberName: r.forMemberName,
+      assignedMemberId: r.forMemberId,
+      assignedMemberName: r.forMemberName,
+      memberColour: r.memberColour,
       createdAt: r.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });
@@ -2350,6 +2432,11 @@ export async function importRecipeChecklistToFamilyList(params: {
       priceCheckedAt: c.priceCheckedAt || '',
       matchedProductTitle: c.matchedProductTitle || '',
       matchedPackSize: c.matchedPackSize || '',
+      forMemberId: c.forMemberId,
+      forMemberName: c.forMemberName,
+      assignedMemberId: c.forMemberId,
+      assignedMemberName: c.forMemberName,
+      memberColour: c.memberColour,
       createdAt: c.addedAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });
@@ -2504,6 +2591,32 @@ function mapFamilyListItemDoc(
       : legacyMultMatch
         ? Math.min(99, Math.max(1, parseInt(legacyMultMatch[1], 10)))
         : 1;
+  const rawForId =
+    typeof data.assignedMemberId === 'string' && data.assignedMemberId.trim()
+      ? data.assignedMemberId.trim().slice(0, 128)
+      : typeof data.forMemberId === 'string' && data.forMemberId.trim()
+        ? data.forMemberId.trim().slice(0, 128)
+        : undefined;
+  const rawForName =
+    typeof data.assignedMemberName === 'string' && data.assignedMemberName.trim()
+      ? data.assignedMemberName.trim().slice(0, 60)
+      : typeof data.forMemberName === 'string' && data.forMemberName.trim()
+        ? data.forMemberName.trim().slice(0, 60)
+        : undefined;
+  const rawMemberColour = normalizeOptionalMemberColor(
+    data.memberColour ?? data.memberColor ?? data.colorKey
+  );
+  const rawLessonTitle =
+    typeof data.lessonTitle === 'string' && data.lessonTitle.trim()
+      ? data.lessonTitle.trim().slice(0, 120)
+      : undefined;
+  const rawSourceApp =
+    typeof data.sourceApp === 'string' && data.sourceApp.trim()
+      ? data.sourceApp.trim().slice(0, 40)
+      : rawLessonTitle
+        ? 'rememberthings'
+        : undefined;
+
   return {
     listId: String(data.listId || cleanListId),
     itemId: String(data.itemId || docId),
@@ -2525,6 +2638,13 @@ function mapFamilyListItemDoc(
       ? String(data.matchedProductTitle)
       : undefined,
     matchedPackSize: data.matchedPackSize ? String(data.matchedPackSize) : undefined,
+    forMemberId: rawForId,
+    forMemberName: rawForName,
+    assignedMemberId: rawForId,
+    assignedMemberName: rawForName,
+    memberColour: rawMemberColour || undefined,
+    sourceApp: rawSourceApp,
+    lessonTitle: rawLessonTitle,
     createdAt: timestampToIso(data.createdAt),
     updatedAt: timestampToIso(data.updatedAt),
   };
@@ -2604,6 +2724,1067 @@ export async function fetchFamilyListMetaFromCloud(
     };
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+// --- RememberThings Shared Household (`families/{familyId}`) ---
+
+const HOUSEHOLD_MEMBER_PALETTE: FamilyMemberColorKey[] = [
+  'forest',
+  'ocean',
+  'terracotta',
+  'plum',
+  'amber',
+  'teal',
+  'rose',
+  'indigo',
+];
+
+function inferHouseholdMemberRole(raw: Record<string, unknown>, fallback: HouseholdMemberRole): HouseholdMemberRole {
+  const roleStr = String(
+    raw.role || raw.memberType || raw.type || raw.category || ''
+  )
+    .trim()
+    .toLowerCase();
+  if (
+    raw.isChild === true ||
+    roleStr === 'child' ||
+    roleStr === 'kid' ||
+    roleStr === 'kids' ||
+    roleStr === 'dependent' ||
+    roleStr === 'minor'
+  ) {
+    return 'child';
+  }
+  if (
+    raw.isParent === true ||
+    roleStr === 'parent' ||
+    roleStr === 'adult' ||
+    roleStr === 'owner' ||
+    roleStr === 'admin' ||
+    roleStr === 'guardian' ||
+    roleStr === 'caregiver'
+  ) {
+    return 'parent';
+  }
+  return fallback;
+}
+
+function parseSingleHouseholdMember(
+  rawVal: unknown,
+  fallbackId: string,
+  fallbackRole: HouseholdMemberRole,
+  colorIdx: number
+): HouseholdMemberProfile | null {
+  if (typeof rawVal === 'string') {
+    const cleanName = rawVal.trim().slice(0, 60);
+    if (!cleanName) return null;
+    const defaultKey = HOUSEHOLD_MEMBER_PALETTE[colorIdx % HOUSEHOLD_MEMBER_PALETTE.length];
+    return {
+      memberId: sanitizeId(fallbackId || cleanName),
+      name: cleanName,
+      role: fallbackRole,
+      colorKey: defaultKey,
+      colour: getFamilyMemberColorStyle(defaultKey).swatchHex,
+    };
+  }
+  if (!rawVal || typeof rawVal !== 'object') return null;
+  const obj = rawVal as Record<string, unknown>;
+  const rawUid =
+    typeof obj.uid === 'string' && obj.uid.trim()
+      ? obj.uid.trim()
+      : typeof obj.userId === 'string' && obj.userId.trim()
+        ? obj.userId.trim()
+        : typeof obj.authUid === 'string' && obj.authUid.trim()
+          ? obj.authUid.trim()
+          : undefined;
+  const rawMemberId =
+    typeof obj.memberId === 'string' && obj.memberId.trim()
+      ? obj.memberId.trim()
+      : typeof obj.id === 'string' && obj.id.trim()
+        ? obj.id.trim()
+        : rawUid || fallbackId;
+  const rawName = String(
+    obj.name || obj.displayName || obj.firstName || obj.label || obj.title || ''
+  ).trim();
+  if (!rawName && !rawMemberId) return null;
+  const colorRaw = obj.colour || obj.color || obj.colorKey;
+  const colorKey =
+    typeof colorRaw === 'string' && colorRaw.trim()
+      ? normalizeFamilyColor(colorRaw)
+      : HOUSEHOLD_MEMBER_PALETTE[colorIdx % HOUSEHOLD_MEMBER_PALETTE.length];
+  const resolvedHex = getFamilyMemberColorStyle(colorKey).swatchHex;
+
+  return {
+    memberId: String(rawMemberId || fallbackId).slice(0, 128),
+    uid: rawUid,
+    name: (rawName || 'Family Member').slice(0, 60),
+    role: inferHouseholdMemberRole(obj, fallbackRole),
+    colorKey,
+    colour: resolvedHex,
+    avatarEmoji:
+      typeof obj.avatarEmoji === 'string' && obj.avatarEmoji.trim()
+        ? obj.avatarEmoji.trim().slice(0, 8)
+        : typeof obj.emoji === 'string' && obj.emoji.trim()
+          ? obj.emoji.trim().slice(0, 8)
+          : undefined,
+  };
+}
+
+function collectHouseholdMembersFromDoc(
+  data: Record<string, unknown>,
+  subcollectionMembers: HouseholdMemberProfile[] = []
+): HouseholdMemberProfile[] {
+  const byId = new Map<string, HouseholdMemberProfile>();
+  let idx = 0;
+
+  const pushProfile = (profile: HouseholdMemberProfile | null) => {
+    if (!profile || !profile.memberId) return;
+    const existing = byId.get(profile.memberId);
+    if (!existing) {
+      byId.set(profile.memberId, profile);
+    } else {
+      byId.set(profile.memberId, {
+        ...existing,
+        uid: existing.uid || profile.uid,
+        name: existing.name || profile.name,
+        role:
+          existing.role === 'child' || profile.role === 'child'
+            ? 'child'
+            : existing.role === 'parent' || profile.role === 'parent'
+              ? 'parent'
+              : 'member',
+        colorKey: existing.colorKey || profile.colorKey,
+        colour: existing.colour || profile.colour,
+        avatarEmoji: existing.avatarEmoji || profile.avatarEmoji,
+      });
+    }
+  };
+
+  const ingestCollection = (source: unknown, fallbackRole: HouseholdMemberRole) => {
+    if (Array.isArray(source)) {
+      source.forEach((entry, i) => {
+        pushProfile(
+          parseSingleHouseholdMember(entry, `${fallbackRole}_${i}`, fallbackRole, idx++)
+        );
+      });
+    } else if (source && typeof source === 'object') {
+      Object.entries(source as Record<string, unknown>).forEach(([key, entry]) => {
+        pushProfile(parseSingleHouseholdMember(entry, key, fallbackRole, idx++));
+      });
+    }
+  };
+
+  ingestCollection(data.members, 'member');
+  ingestCollection(data.memberProfiles, 'member');
+  ingestCollection(data.parents, 'parent');
+  ingestCollection(data.adults, 'parent');
+  ingestCollection(data.children, 'child');
+  ingestCollection(data.kids, 'child');
+  for (const sub of subcollectionMembers) {
+    pushProfile(sub);
+  }
+
+  return Array.from(byId.values()).sort((a, b) => {
+    const rank = (r: HouseholdMemberRole) => (r === 'parent' ? 0 : r === 'member' ? 1 : 2);
+    const diff = rank(a.role) - rank(b.role);
+    if (diff !== 0) return diff;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+function mapRememberThingsHouseholdDoc(
+  familyId: string,
+  data: Record<string, unknown>,
+  subcollectionMembers: HouseholdMemberProfile[] = []
+): RememberThingsHousehold {
+  const memberUidsSet = new Set<string>();
+  if (Array.isArray(data.memberUids)) {
+    for (const u of data.memberUids) {
+      if (typeof u === 'string' && u.trim()) memberUidsSet.add(u.trim());
+    }
+  }
+  const ownerUid =
+    typeof data.ownerUid === 'string' && data.ownerUid.trim()
+      ? data.ownerUid.trim()
+      : typeof data.createdBy === 'string' && data.createdBy.trim()
+        ? data.createdBy.trim()
+        : Array.from(memberUidsSet)[0] || '';
+  if (ownerUid) memberUidsSet.add(ownerUid);
+
+  const members = collectHouseholdMembersFromDoc(data, subcollectionMembers);
+  for (const m of members) {
+    if (m.uid) memberUidsSet.add(m.uid);
+  }
+
+  const name =
+    String(
+      data.name || data.familyName || data.householdName || data.title || 'My Family'
+    )
+      .trim()
+      .slice(0, 80) || 'My Family';
+  const inviteCode = String(
+    data.inviteCode || data.joinCode || data.code || familyId
+  )
+    .trim()
+    .slice(0, 64);
+
+  return {
+    familyId: String(data.familyId || familyId),
+    name,
+    inviteCode,
+    ownerUid,
+    memberUids: Array.from(memberUidsSet),
+    members,
+    updatedAt: timestampToIso(data.updatedAt || data.createdAt),
+  };
+}
+
+function doesFamilyDocContainUid(
+  data: Record<string, unknown>,
+  uid: string
+): boolean {
+  if (!uid) return false;
+  if (data.ownerUid === uid || data.createdBy === uid) return true;
+  if (Array.isArray(data.memberUids) && data.memberUids.includes(uid)) return true;
+  if (Array.isArray(data.members)) {
+    return data.members.some(
+      (m) =>
+        m &&
+        typeof m === 'object' &&
+        ((m as Record<string, unknown>).uid === uid ||
+          (m as Record<string, unknown>).userId === uid ||
+          (m as Record<string, unknown>).memberId === uid ||
+          (m as Record<string, unknown>).id === uid)
+    );
+  }
+  if (data.members && typeof data.members === 'object') {
+    const map = data.members as Record<string, unknown>;
+    if (uid in map) return true;
+    return Object.values(map).some(
+      (m) =>
+        m &&
+        typeof m === 'object' &&
+        ((m as Record<string, unknown>).uid === uid ||
+          (m as Record<string, unknown>).userId === uid)
+    );
+  }
+  return false;
+}
+
+function generateHouseholdInviteCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(8);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let code = '';
+  for (let i = 0; i < bytes.length; i++) {
+    code += alphabet[bytes[i] % alphabet.length];
+  }
+  return code;
+}
+
+async function fetchSubcollectionHouseholdMembers(
+  familyId: string
+): Promise<HouseholdMemberProfile[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'families', familyId, 'members'), limit(40))
+    );
+    const out: HouseholdMemberProfile[] = [];
+    snap.docs.forEach((d, idx) => {
+      const parsed = parseSingleHouseholdMember(
+        { ...(d.data() as Record<string, unknown>), id: d.id },
+        d.id,
+        'member',
+        idx
+      );
+      if (parsed) out.push(parsed);
+    });
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export async function findRememberThingsHouseholdForUser(
+  uid: string
+): Promise<RememberThingsHousehold | null> {
+  const cleanUid = String(uid || '').trim();
+  if (!cleanUid) return null;
+
+  // 1. Check cached familyId or user doc pointer first
+  const candidateIds: string[] = [];
+  const cachedId = loadRememberThingsFamilyId(cleanUid);
+  if (cachedId) candidateIds.push(cachedId);
+
+  try {
+    const userSnap = await getDoc(doc(db, 'users', cleanUid));
+    if (userSnap.exists()) {
+      const uData = userSnap.data() as Record<string, unknown>;
+      const linked =
+        typeof uData.familyId === 'string'
+          ? uData.familyId.trim()
+          : typeof uData.householdId === 'string'
+            ? uData.householdId.trim()
+            : '';
+      if (linked && !candidateIds.includes(linked)) {
+        candidateIds.push(linked);
+      }
+    }
+  } catch {
+    // Ignore optional pointer read
+  }
+
+  for (const candId of candidateIds) {
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(candId)) continue;
+    try {
+      const snap = await getDoc(doc(db, 'families', candId));
+      if (snap.exists()) {
+        const data = snap.data() as Record<string, unknown>;
+        if (doesFamilyDocContainUid(data, cleanUid)) {
+          const subMembers = await fetchSubcollectionHouseholdMembers(snap.id);
+          const household = mapRememberThingsHouseholdDoc(snap.id, data, subMembers);
+          saveRememberThingsFamilyId(cleanUid, household.familyId);
+          return household;
+        }
+      }
+    } catch {
+      // Stale cached pointer or removed membership — fall through to discovery queries
+    }
+  }
+
+  // 2. Query families collection by memberUids array-contains uid
+  const tryQueries = [
+    query(collection(db, 'families'), where('memberUids', 'array-contains', cleanUid), limit(5)),
+    query(collection(db, 'families'), where('ownerUid', '==', cleanUid), limit(5)),
+    query(collection(db, 'families'), where('createdBy', '==', cleanUid), limit(5)),
+  ];
+
+  let firstPermErr: unknown = null;
+  let anySucceeded = false;
+
+  for (const qRef of tryQueries) {
+    try {
+      const snap = await getDocs(qRef);
+      anySucceeded = true;
+      if (!snap.empty) {
+        const docSnap = snap.docs[0];
+        const subMembers = await fetchSubcollectionHouseholdMembers(docSnap.id);
+        const household = mapRememberThingsHouseholdDoc(
+          docSnap.id,
+          docSnap.data() as Record<string, unknown>,
+          subMembers
+        );
+        saveRememberThingsFamilyId(cleanUid, household.familyId);
+        return household;
+      }
+    } catch (err) {
+      if (!firstPermErr && isPermissionDeniedError(err)) {
+        firstPermErr = err;
+      }
+    }
+  }
+
+  if (!anySucceeded && firstPermErr) {
+    handleFirestoreError(firstPermErr, OperationType.LIST, 'families');
+  }
+
+  saveRememberThingsFamilyId(cleanUid, null);
+  return null;
+}
+
+export function subscribeToRememberThingsHousehold(
+  familyId: string,
+  onHousehold: (household: RememberThingsHousehold | null) => void,
+  onError?: (error: unknown) => void
+): () => void {
+  const cleanFamilyId = sanitizeId(familyId);
+  const path = `families/${cleanFamilyId}`;
+  let latestDocData: Record<string, unknown> | null = null;
+  let latestSubMembers: HouseholdMemberProfile[] = [];
+  let docReady = false;
+
+  const emit = () => {
+    if (!docReady) return;
+    if (!latestDocData) {
+      onHousehold(null);
+      return;
+    }
+    onHousehold(mapRememberThingsHouseholdDoc(cleanFamilyId, latestDocData, latestSubMembers));
+  };
+
+  const unsubDoc = onSnapshot(
+    doc(db, 'families', cleanFamilyId),
+    (snap) => {
+      docReady = true;
+      latestDocData = snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+      emit();
+    },
+    (error) => {
+      console.error(`Firestore GET error at ${path}:`, error);
+      if (onError) onError(error);
+      else handleFirestoreError(error, OperationType.GET, path);
+    }
+  );
+
+  const unsubMembers = onSnapshot(
+    query(collection(db, 'families', cleanFamilyId, 'members'), limit(40)),
+    (snap) => {
+      const next: HouseholdMemberProfile[] = [];
+      snap.docs.forEach((d, idx) => {
+        const parsed = parseSingleHouseholdMember(
+          { ...(d.data() as Record<string, unknown>), id: d.id },
+          d.id,
+          'member',
+          idx
+        );
+        if (parsed) next.push(parsed);
+      });
+      latestSubMembers = next;
+      emit();
+    },
+    () => {
+      // Subcollection is optional; RememberThings may store members inline on families/{familyId}
+    }
+  );
+
+  return () => {
+    unsubDoc();
+    unsubMembers();
+  };
+}
+
+export async function joinRememberThingsHouseholdByCode(params: {
+  uid: string;
+  displayName: string;
+  colorKey?: FamilyMemberColorKey;
+  inviteCode: string;
+}): Promise<RememberThingsHousehold> {
+  const cleanUid = String(params.uid || '').trim();
+  const rawCode = String(params.inviteCode || '').trim();
+  if (!cleanUid || !rawCode) {
+    throw new Error('Enter a household invite code.');
+  }
+
+  const codeCandidates = Array.from(
+    new Set([rawCode, rawCode.toUpperCase(), rawCode.toLowerCase()].filter(Boolean))
+  );
+
+  let matchedRef: ReturnType<typeof doc> | null = null;
+  let matchedData: Record<string, unknown> | null = null;
+  let matchedId = '';
+
+  const lookupFields = ['inviteCode', 'joinCode', 'code'] as const;
+  outer: for (const fieldName of lookupFields) {
+    for (const codeVal of codeCandidates) {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'families'), where(fieldName, '==', codeVal), limit(3))
+        );
+        if (!snap.empty) {
+          const found = snap.docs[0];
+          matchedRef = found.ref;
+          matchedData = found.data() as Record<string, unknown>;
+          matchedId = found.id;
+          break outer;
+        }
+      } catch {
+        // Try next field / candidate
+      }
+    }
+  }
+
+  // Fallback: direct document ID match in case the user pasted the familyId itself
+  if (!matchedRef && /^[a-zA-Z0-9_-]{3,128}$/.test(rawCode)) {
+    for (const idCand of codeCandidates) {
+      if (!/^[a-zA-Z0-9_-]{3,128}$/.test(idCand)) continue;
+      try {
+        const snap = await getDoc(doc(db, 'families', idCand));
+        if (snap.exists()) {
+          matchedRef = snap.ref;
+          matchedData = snap.data() as Record<string, unknown>;
+          matchedId = snap.id;
+          break;
+        }
+      } catch {
+        // Ignore permission/missing read error
+      }
+    }
+  }
+
+  if (!matchedRef || !matchedData || !matchedId) {
+    throw new Error('No RememberThings household matched that invite code.');
+  }
+
+  const path = `families/${matchedId}`;
+  const cleanDisplayName = truncate(params.displayName, 40) || 'Family Member';
+  const cleanColor = normalizeFamilyColor(params.colorKey || 'forest');
+
+  const updates: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+
+  if (Array.isArray(matchedData.memberUids)) {
+    updates.memberUids = arrayUnion(cleanUid);
+  } else {
+    const nextUids = new Set<string>([cleanUid]);
+    if (typeof matchedData.ownerUid === 'string' && matchedData.ownerUid.trim()) {
+      nextUids.add(matchedData.ownerUid.trim());
+    }
+    updates.memberUids = Array.from(nextUids);
+  }
+
+  if (Array.isArray(matchedData.members)) {
+    const alreadyInMembers = matchedData.members.some(
+      (m) =>
+        m &&
+        typeof m === 'object' &&
+        ((m as Record<string, unknown>).uid === cleanUid ||
+          (m as Record<string, unknown>).userId === cleanUid ||
+          (m as Record<string, unknown>).memberId === cleanUid ||
+          (m as Record<string, unknown>).id === cleanUid)
+    );
+    if (!alreadyInMembers) {
+      updates.members = arrayUnion({
+        memberId: cleanUid,
+        uid: cleanUid,
+        name: cleanDisplayName,
+        role: 'parent',
+        colorKey: cleanColor,
+      });
+    }
+  } else if (matchedData.members && typeof matchedData.members === 'object') {
+    const existingMap = matchedData.members as Record<string, unknown>;
+    if (!(cleanUid in existingMap)) {
+      updates.members = {
+        ...existingMap,
+        [cleanUid]: {
+          memberId: cleanUid,
+          uid: cleanUid,
+          name: cleanDisplayName,
+          role: 'parent',
+          colorKey: cleanColor,
+        },
+      };
+    }
+  } else {
+    updates.members = [
+      {
+        memberId: cleanUid,
+        uid: cleanUid,
+        name: cleanDisplayName,
+        role: 'parent',
+        colorKey: cleanColor,
+      },
+    ];
+  }
+
+  try {
+    await updateDoc(matchedRef, updates);
+    const refreshedSnap = await getDoc(matchedRef);
+    const subMembers = await fetchSubcollectionHouseholdMembers(matchedId);
+    const household = mapRememberThingsHouseholdDoc(
+      matchedId,
+      (refreshedSnap.exists() ? refreshedSnap.data() : matchedData) as Record<string, unknown>,
+      subMembers
+    );
+    saveRememberThingsFamilyId(cleanUid, household.familyId);
+    return household;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function createRememberThingsHousehold(params: {
+  uid: string;
+  familyName: string;
+  ownerName: string;
+  colorKey?: FamilyMemberColorKey;
+}): Promise<RememberThingsHousehold> {
+  const cleanUid = sanitizeId(params.uid);
+  const familyId = `fam_${cleanUid.slice(0, 10)}_${Date.now().toString(36)}`;
+  const path = `families/${familyId}`;
+  const cleanFamilyName = truncate(params.familyName, 80) || 'Our Family';
+  const cleanOwnerName = truncate(params.ownerName, 40) || 'Parent';
+  const cleanColor = normalizeFamilyColor(params.colorKey || 'forest');
+  const inviteCode = generateHouseholdInviteCode();
+
+  try {
+    await setDoc(doc(db, 'families', familyId), {
+      familyId,
+      name: cleanFamilyName,
+      inviteCode,
+      ownerUid: params.uid,
+      memberUids: [params.uid],
+      members: [
+        {
+          memberId: params.uid,
+          uid: params.uid,
+          name: cleanOwnerName,
+          role: 'parent',
+          colorKey: cleanColor,
+        },
+      ],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    saveRememberThingsFamilyId(params.uid, familyId);
+    return {
+      familyId,
+      name: cleanFamilyName,
+      inviteCode,
+      ownerUid: params.uid,
+      memberUids: [params.uid],
+      members: [
+        {
+          memberId: params.uid,
+          uid: params.uid,
+          name: cleanOwnerName,
+          role: 'parent',
+          colorKey: cleanColor,
+        },
+      ],
+      updatedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function leaveRememberThingsHousehold(
+  uid: string,
+  familyId: string
+): Promise<void> {
+  const cleanFamilyId = sanitizeId(familyId);
+  const path = `families/${cleanFamilyId}`;
+  saveRememberThingsFamilyId(uid, null);
+  try {
+    const ref = doc(db, 'families', cleanFamilyId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const data = snap.data() as Record<string, unknown>;
+    if (data.ownerUid === uid) return;
+    if (Array.isArray(data.memberUids) && data.memberUids.includes(uid)) {
+      await updateDoc(ref, {
+        memberUids: arrayRemove(uid),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch {
+    // Unlinked locally even if remote doc changed or permissions already revoked
+  }
+}
+
+function matchesHouseholdMemberEntry(
+  entry: unknown,
+  targetMemberId: string,
+  entryKey?: string
+): boolean {
+  if (entryKey && entryKey === targetMemberId) return true;
+  if (!entry || typeof entry !== 'object') return false;
+  const obj = entry as Record<string, unknown>;
+  return (
+    obj.memberId === targetMemberId ||
+    obj.id === targetMemberId ||
+    obj.uid === targetMemberId ||
+    obj.userId === targetMemberId
+  );
+}
+
+export async function updateRememberThingsMemberColorInCloud(params: {
+  familyId: string;
+  memberId: string;
+  colour: FamilyMemberColorKey;
+}): Promise<string> {
+  const cleanFamilyId = sanitizeId(params.familyId);
+  const cleanMemberId = sanitizeId(params.memberId);
+  const hexColour = getFamilyMemberColorStyle(params.colour).swatchHex;
+  const familyPath = `families/${cleanFamilyId}`;
+
+  try {
+    const familyRef = doc(db, 'families', cleanFamilyId);
+    const snap = await getDoc(familyRef);
+    if (snap.exists()) {
+      const data = snap.data() as Record<string, unknown>;
+      const patch: Record<string, unknown> = {};
+      const collectionFields = [
+        'members',
+        'memberProfiles',
+        'parents',
+        'adults',
+        'children',
+        'kids',
+      ] as const;
+
+      for (const field of collectionFields) {
+        const current = data[field];
+        if (Array.isArray(current)) {
+          let changed = false;
+          const nextArr = current.map((entry, idx) => {
+            const fallbackId = `${field}_${idx}`;
+            if (matchesHouseholdMemberEntry(entry, cleanMemberId, fallbackId)) {
+              changed = true;
+              if (entry && typeof entry === 'object') {
+                return {
+                  ...(entry as Record<string, unknown>),
+                  colorKey: hexColour,
+                  color: hexColour,
+                  colour: hexColour,
+                };
+              }
+            }
+            return entry;
+          });
+          if (changed) {
+            patch[field] = nextArr;
+          }
+        } else if (current && typeof current === 'object') {
+          const mapObj = current as Record<string, unknown>;
+          let changed = false;
+          const nextMap: Record<string, unknown> = { ...mapObj };
+          for (const [k, entry] of Object.entries(mapObj)) {
+            if (matchesHouseholdMemberEntry(entry, cleanMemberId, k)) {
+              changed = true;
+              if (entry && typeof entry === 'object') {
+                nextMap[k] = {
+                  ...(entry as Record<string, unknown>),
+                  colorKey: hexColour,
+                  color: hexColour,
+                  colour: hexColour,
+                };
+              }
+            }
+          }
+          if (changed) {
+            patch[field] = nextMap;
+          }
+        }
+      }
+
+      if (Object.keys(patch).length > 0) {
+        await updateDoc(familyRef, {
+          ...patch,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    // Update subcollection member doc if it exists
+    try {
+      const memberSubRef = doc(db, 'families', cleanFamilyId, 'members', cleanMemberId);
+      const memberSubSnap = await getDoc(memberSubRef);
+      if (memberSubSnap.exists()) {
+        await updateDoc(memberSubRef, {
+          colorKey: hexColour,
+          color: hexColour,
+          colour: hexColour,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // Subcollection doc may not exist if household stores members inline
+    }
+
+    return hexColour;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, familyPath);
+  }
+}
+
+export async function createRememberThingsFoodEventInCloud(params: {
+  familyId: string;
+  uid: string;
+  title: string;
+  date: string;
+  assignedMemberId?: string;
+  assignedMemberName?: string;
+  memberColour?: FamilyMemberColorKey;
+  recipeId?: string;
+  recipeTitle?: string;
+  notes?: string;
+}): Promise<RememberThingsFoodEvent> {
+  const cleanFamilyId = sanitizeId(params.familyId);
+  const cleanUid = sanitizeId(params.uid);
+  const cleanDate = String(params.date || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+    throw new Error('Select a valid date (YYYY-MM-DD) for the meal event.');
+  }
+
+  const eventId = sanitizeId(
+    `evt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`
+  );
+  const cleanTitle = truncate(params.title, 120) || 'Meal Prep';
+  const cleanAssignedId = truncate(params.assignedMemberId, 128);
+  const cleanAssignedName = truncate(params.assignedMemberName, 60);
+  const cleanMemberColour = cleanAssignedId
+    ? normalizeOptionalMemberColor(params.memberColour)
+    : '';
+  const cleanRecipeId = truncate(params.recipeId, 128);
+  const cleanRecipeTitle = truncate(params.recipeTitle, 120);
+  const cleanNotes = truncate(params.notes, 300);
+  const path = `families/${cleanFamilyId}/events/${eventId}`;
+
+  try {
+    await setDoc(doc(db, 'families', cleanFamilyId, 'events', eventId), {
+      eventId,
+      familyId: cleanFamilyId,
+      type: 'food',
+      title: cleanTitle,
+      date: cleanDate,
+      assignedMemberId: cleanAssignedId,
+      assignedMemberName: cleanAssignedName,
+      memberColour: cleanMemberColour,
+      recipeId: cleanRecipeId,
+      recipeTitle: cleanRecipeTitle,
+      notes: cleanNotes,
+      createdByUid: cleanUid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    const nowIso = new Date().toISOString();
+    return {
+      eventId,
+      familyId: cleanFamilyId,
+      type: 'food',
+      title: cleanTitle,
+      date: cleanDate,
+      assignedMemberId: cleanAssignedId || undefined,
+      assignedMemberName: cleanAssignedName || undefined,
+      memberColour: cleanMemberColour || undefined,
+      recipeId: cleanRecipeId || undefined,
+      recipeTitle: cleanRecipeTitle || undefined,
+      notes: cleanNotes || undefined,
+      createdByUid: cleanUid,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+function mapRememberThingsFamilyListItemDoc(
+  cleanFamilyId: string,
+  docId: string,
+  data: Record<string, unknown>
+): FamilyListItem | null {
+  const rawName = String(
+    data.name || data.ingredient || data.item || data.title || ''
+  ).trim();
+  if (!rawName) return null;
+
+  const quotes = mapPriceQuotesFromDoc(data.priceQuotes);
+  const priceStatus: FamilyListItem['priceStatus'] =
+    quotes.length > 0
+      ? 'loaded'
+      : data.priceCheckedAt
+        ? 'unavailable'
+        : 'idle';
+  const rawAmountStr = String(data.amount ?? data.quantity ?? '');
+  const legacyMultMatch = rawAmountStr.match(/^×(\d{1,2})$/);
+  const qtyCount =
+    typeof data.quantityCount === 'number' && data.quantityCount >= 1
+      ? Math.min(99, Math.round(data.quantityCount))
+      : legacyMultMatch
+        ? Math.min(99, Math.max(1, parseInt(legacyMultMatch[1], 10)))
+        : 1;
+
+  const pickStr = (vals: unknown[], maxLen: number): string | undefined => {
+    for (const v of vals) {
+      if (typeof v === 'string' && v.trim()) {
+        return v.trim().slice(0, maxLen);
+      }
+    }
+    return undefined;
+  };
+
+  const rawForId = pickStr(
+    [data.assignedMemberId, data.forMemberId, data.childId, data.memberId],
+    128
+  );
+  const rawForName = pickStr(
+    [data.assignedMemberName, data.forMemberName, data.childName, data.memberName],
+    60
+  );
+  const rawMemberColour = normalizeOptionalMemberColor(
+    data.memberColour ?? data.memberColor ?? data.colorKey
+  );
+  const rawLessonTitle = pickStr([data.lessonTitle], 120);
+  const rawSourceApp =
+    pickStr([data.sourceApp], 40) || (rawLessonTitle ? 'rememberthings' : undefined);
+  const resolvedChecked = Boolean(data.checked ?? data.bought ?? data.completed);
+
+  return {
+    listId: '__household__',
+    itemId: String(data.itemId || data.id || docId),
+    ownerUid: String(data.ownerUid || data.createdByUid || data.createdBy || ''),
+    addedByUid: String(data.addedByUid || data.createdByUid || data.createdBy || ''),
+    addedByName: String(data.addedByName || rawForName || 'RememberThings'),
+    addedByColor: rawMemberColour
+      ? rawMemberColour
+      : normalizeFamilyColor(data.addedByColor),
+    name: rawName.slice(0, 200),
+    amount: legacyMultMatch ? String(data.matchedPackSize || '') : rawAmountStr.slice(0, 60),
+    quantityCount: qtyCount,
+    note: String(data.note ?? data.notes ?? '').slice(0, 200),
+    recipeTitle: String(data.recipeTitle || rawLessonTitle || '').slice(0, 120),
+    checked: resolvedChecked,
+    checkedByName: String(data.checkedByName || '').slice(0, 40),
+    priceQuotes: quotes.length > 0 ? quotes : undefined,
+    priceCheckedAt: String(data.priceCheckedAt || ''),
+    priceStatus,
+    matchedProductTitle: data.matchedProductTitle
+      ? String(data.matchedProductTitle)
+      : undefined,
+    matchedPackSize: data.matchedPackSize ? String(data.matchedPackSize) : undefined,
+    forMemberId: rawForId,
+    forMemberName: rawForName,
+    assignedMemberId: rawForId,
+    assignedMemberName: rawForName,
+    memberColour: rawMemberColour || undefined,
+    sourceApp: rawSourceApp,
+    lessonTitle: rawLessonTitle,
+    householdFamilyId: cleanFamilyId,
+    createdAt: timestampToIso(data.createdAt),
+    updatedAt: timestampToIso(data.updatedAt),
+  };
+}
+
+export function subscribeToRememberThingsFamilyListItems(
+  familyId: string,
+  onItems: (items: FamilyListItem[]) => void,
+  onError?: (error: unknown) => void
+): () => void {
+  const cleanFamilyId = sanitizeId(familyId);
+  const path = `families/${cleanFamilyId}/familyLists`;
+  const q = query(collection(db, 'families', cleanFamilyId, 'familyLists'), limit(150));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: FamilyListItem[] = [];
+      for (const d of snapshot.docs) {
+        const mapped = mapRememberThingsFamilyListItemDoc(
+          cleanFamilyId,
+          d.id,
+          d.data() as Record<string, unknown>
+        );
+        if (mapped) items.push(mapped);
+      }
+      items.sort((a, b) => {
+        if (a.checked !== b.checked) return a.checked ? 1 : -1;
+        return b.createdAt.localeCompare(a.createdAt);
+      });
+      onItems(items);
+    },
+    (error) => {
+      console.error(`Firestore LIST error at ${path}:`, error);
+      if (onError) onError(error);
+      else handleFirestoreError(error, OperationType.LIST, path);
+    }
+  );
+}
+
+export async function upsertRememberThingsFamilyListItemInCloud(
+  familyId: string,
+  uid: string,
+  item: FamilyListItem
+): Promise<void> {
+  const cleanFamilyId = sanitizeId(familyId);
+  const cleanItemId = sanitizeId(item.itemId);
+  const cleanUid = sanitizeId(uid);
+  const path = `families/${cleanFamilyId}/familyLists/${cleanItemId}`;
+
+  const safeQuotes = sanitizePriceQuotesForFamily(item.priceQuotes);
+  const safeQty =
+    typeof item.quantityCount === 'number' && Number.isFinite(item.quantityCount)
+      ? Math.min(99, Math.max(1, Math.round(item.quantityCount)))
+      : 1;
+  const resolvedAssignedId = truncate(item.assignedMemberId || item.forMemberId, 128);
+  const resolvedAssignedName = truncate(item.assignedMemberName || item.forMemberName, 60);
+  const resolvedMemberColour =
+    resolvedAssignedId || resolvedAssignedName
+      ? normalizeOptionalMemberColor(item.memberColour)
+      : '';
+
+  const mutablePatch: Record<string, unknown> = {
+    name: truncate(item.name, 200) || 'Item',
+    amount: truncate(item.amount, 60),
+    quantityCount: safeQty,
+    note: truncate(item.note, 200),
+    checked: Boolean(item.checked),
+    checkedByName: truncate(item.checkedByName, 40),
+    priceQuotes: safeQuotes,
+    priceCheckedAt: truncate(item.priceCheckedAt, 40),
+    matchedProductTitle: truncate(item.matchedProductTitle, 200),
+    matchedPackSize: truncate(item.matchedPackSize, 60),
+    forMemberId: resolvedAssignedId,
+    forMemberName: resolvedAssignedName,
+    assignedMemberId: resolvedAssignedId,
+    assignedMemberName: resolvedAssignedName,
+    memberColour: resolvedMemberColour,
+    updatedAt: serverTimestamp(),
+  };
+
+  const ref = doc(db, 'families', cleanFamilyId, 'familyLists', cleanItemId);
+  let exists = false;
+  let existingData: Record<string, unknown> | null = null;
+  try {
+    const snap = await getDoc(ref);
+    exists = snap.exists();
+    if (exists) {
+      existingData = snap.data() as Record<string, unknown>;
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+
+  try {
+    if (exists) {
+      if (existingData && 'bought' in existingData) {
+        mutablePatch.bought = Boolean(item.checked);
+      }
+      if (existingData && 'completed' in existingData) {
+        mutablePatch.completed = Boolean(item.checked);
+      }
+      await updateDoc(ref, mutablePatch);
+    } else {
+      await setDoc(ref, {
+        itemId: cleanItemId,
+        familyId: cleanFamilyId,
+        addedByUid: cleanUid,
+        createdByUid: cleanUid,
+        addedByName: truncate(item.addedByName, 40) || 'Family Member',
+        addedByColor: normalizeFamilyColor(item.addedByColor),
+        recipeTitle: truncate(item.recipeTitle, 120),
+        ...(item.sourceApp ? { sourceApp: truncate(item.sourceApp, 40) } : {}),
+        ...(item.lessonTitle ? { lessonTitle: truncate(item.lessonTitle, 120) } : {}),
+        ...mutablePatch,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, exists ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
+}
+
+export async function deleteRememberThingsFamilyListItemFromCloud(
+  familyId: string,
+  itemId: string
+): Promise<void> {
+  const cleanFamilyId = sanitizeId(familyId);
+  const cleanItemId = sanitizeId(itemId);
+  const path = `families/${cleanFamilyId}/familyLists/${cleanItemId}`;
+  try {
+    await deleteDoc(doc(db, 'families', cleanFamilyId, 'familyLists', cleanItemId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
   }
 }
 
