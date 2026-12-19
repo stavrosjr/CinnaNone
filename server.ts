@@ -6051,10 +6051,26 @@ ${triggerText}
     }
   }
 
+  function isGeminiCreditsOrBillingError(err: unknown): boolean {
+    const status =
+      err && typeof err === 'object' && 'status' in err
+        ? (err as { status?: unknown }).status
+        : undefined;
+    if (status === 402) return true;
+    const msg = err instanceof Error ? err.message : String(err || '');
+    return /"code"\s*:\s*402\b|prepayment credits|credits are depleted|credit balance|aistudio\.google\.com\/billing/i.test(
+      msg
+    );
+  }
+
   function classifyGeminiOcrError(
     err: unknown,
     context: 'recipe' | 'label'
   ): { status: number; error: string; detail: string } {
+    const status =
+      err && typeof err === 'object' && 'status' in err
+        ? (err as { status?: unknown }).status
+        : undefined;
     const detail = err instanceof Error ? err.message : String(err || 'OCR failed');
     const lower = detail.toLowerCase();
     if (lower.includes('timed out') || lower.includes('timeout') || lower.includes('deadline')) {
@@ -6067,8 +6083,17 @@ ${triggerText}
         detail,
       };
     }
+    if (isGeminiCreditsOrBillingError(err)) {
+      return {
+        status: 402,
+        error:
+          'AI scanning credits are depleted right now. Add funds or select a billing-enabled API key in Settings > Secrets, then try again.',
+        detail,
+      };
+    }
     if (
-      lower.includes('429') ||
+      status === 429 ||
+      /\b429\b/.test(lower) ||
       lower.includes('resource_exhausted') ||
       lower.includes('quota') ||
       lower.includes('rate limit')
@@ -6150,6 +6175,9 @@ ${triggerText}
     try {
       return await runModel('gemini-4-hydrogen', ThinkingLevel.LOW, primaryTimeoutMs);
     } catch (primaryErr) {
+      if (isGeminiCreditsOrBillingError(primaryErr)) {
+        throw primaryErr;
+      }
       const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
       console.warn('Recipe import primary model failed, trying fallback:', msg);
       if (/\b429\b|resource_exhausted|quota/i.test(msg)) {
@@ -6210,6 +6238,9 @@ NOTES:`;
     try {
       transcribeResponse = await runTranscribe('gemini-4-hydrogen', 26_000);
     } catch (transcribeErr) {
+      if (isGeminiCreditsOrBillingError(transcribeErr)) {
+        throw transcribeErr;
+      }
       console.warn(
         '[import-ocr] deep transcribe primary failed, trying lite fallback:',
         transcribeErr instanceof Error ? transcribeErr.message : transcribeErr
@@ -7143,7 +7174,9 @@ ${buildUkConversionInstruction(triggers)}`;
         const directIngCount = Array.isArray(parsed.ingredients) ? parsed.ingredients.length : 0;
         const directStepCount = Array.isArray(parsed.steps) ? parsed.steps.length : 0;
         const isQuotaErr =
-          directErr instanceof Error && /\b429\b|resource_exhausted|quota/i.test(directErr.message);
+          isGeminiCreditsOrBillingError(directErr) ||
+          (directErr instanceof Error &&
+            /\b429\b|resource_exhausted|quota/i.test(directErr.message));
         const shouldEscalateToDeep =
           !isQuotaErr &&
           Date.now() - ocrStartedAt < 26_000 &&
@@ -7955,6 +7988,9 @@ ${buildUkConversionInstruction(triggers)}`;
       try {
         response = await runOcr('gemini-3.1-flash-lite', ThinkingLevel.MINIMAL, 20_000);
       } catch (primaryErr) {
+        if (isGeminiCreditsOrBillingError(primaryErr)) {
+          throw primaryErr;
+        }
         console.warn(
           `OCR primary model failed after ${Date.now() - t0}ms:`,
           primaryErr instanceof Error ? primaryErr.message : primaryErr

@@ -6,6 +6,29 @@ export interface ChangelogEntry {
 
 export const APP_CHANGELOG: ChangelogEntry[] = [
   {
+    version: '1.4.0',
+    title: 'Recipe Bundle Import & Backup',
+    changes: [
+      'Replaced Paprika import with offline .cinnanone.json / .json recipe-bundle import (picker, drag-and-drop, or paste) with full preview and duplicate skipping.',
+      'Added one-tap Backup export inside Recipe Book (+ Add) to download all saved recipes as a .cinnanone.json file for safe keeping.',
+    ],
+  },
+  {
+    version: '1.3.0',
+    title: 'Offline Non-AI Recipe Import',
+    changes: [
+      'Added a Paste Text (No AI) tab inside Import Photo or File to parse copied text from Google Lens, notes, or websites offline.',
+      'Added an on-device browser OCR mode (powered by Tesseract.js) with zero AI credits required and a one-tap fallback button when AI scanning hits credit or busy errors.',
+    ],
+  },
+  {
+    version: '1.2.1',
+    title: 'Scanner Credit Error Fix',
+    changes: [
+      'Fixed recipe and label OCR showing "scanner is busy" when AI prepayment credits are depleted (HTTP 402) and stopped wasted fallback retries.',
+    ],
+  },
+  {
     version: '1.2.0',
     title: 'Tablet Recipe Reader Redesign',
     changes: [

@@ -17,6 +17,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Download,
   Edit3,
   ExternalLink,
   FileText,
@@ -70,6 +71,17 @@ import {
 import { CompactSortButton, type CompactSortOption } from './CompactSortButton';
 import { InAppCameraModal } from './InAppCameraModal';
 import { MassAddPhotosModal } from './MassAddPhotosModal';
+import { APP_VERSION } from '../lib/appVersion';
+import {
+  downloadCinnaNoneBackup,
+  isCinnaNoneJsonFile,
+  looksLikeJsonText,
+  parseCinnaNoneRecipeFile,
+} from '../lib/cinnanoneFileImport';
+import {
+  parseRecipeTextLocal,
+  recognizeFilesWithTesseract,
+} from '../lib/localRecipeOcr';
 import { formatScaledIngredient } from '../lib/recipeScale';
 import { scrollPageToTop, scrollToElementTop } from '../lib/scrollUtils';
 import { useBackHandler } from '../lib/useBackNavigation';
@@ -222,36 +234,12 @@ interface StagedImportFile {
   textContent?: string;
 }
 
-interface UnpackedPaprikaRecipe {
-  name: string;
-  description: string;
-  ingredients: string;
-  directions: string;
-  notes: string;
-  prepTime: string;
-  cookTime: string;
-  totalTime: string;
-  servings: string;
-  categories: string[];
-  source: string;
-  sourceUrl?: string;
-  imageUrl?: string;
-  photoDataBase64?: string;
-  photoMimeType?: string;
-  onFavorites: boolean;
-  rating: number;
-}
-
-interface QueuedPaprikaRecipe extends UnpackedPaprikaRecipe {
+interface QueuedJsonRecipe {
   queueId: string;
+  recipe: SavedRecipe;
   isDuplicate: boolean;
   duplicateReason?: 'book' | 'batch';
-  hasEmbeddedPhoto: boolean;
-}
-
-function isPaprikaExportFile(file: File): boolean {
-  const lower = (file.name || '').trim().toLowerCase();
-  return lower.endsWith('.paprikarecipe') || lower.endsWith('.paprikarecipes');
+  hasPhoto: boolean;
 }
 
 function normalizeRecipeTitleKey(title: string): string {
@@ -568,7 +556,7 @@ async function prepareRecipeUploadPayload(
 
   if (!isImageLike) {
     throw new Error(
-      `"${file.name}" isn't a supported recipe file. Please choose a photo, PDF, text/Word doc, or Paprika export (.paprikarecipe / .paprikarecipes).`
+      `"${file.name}" isn't a supported recipe file. Please choose a photo, PDF, text/Word doc, or CinnaNone JSON bundle (.cinnanone.json / .json).`
     );
   }
 
@@ -1570,22 +1558,19 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
   );
   const [isSavingDishPhoto, setIsSavingDishPhoto] = useState(false);
   const [brokenPhotoKeys, setBrokenPhotoKeys] = useState<Record<string, true>>({});
-  const [paprikaQueue, setPaprikaQueue] = useState<QueuedPaprikaRecipe[]>([]);
-  const [paprikaTruncated, setPaprikaTruncated] = useState(false);
-  const [paprikaMaxPerImport, setPaprikaMaxPerImport] = useState(50);
-  const [paprikaShelf, setPaprikaShelf] = useState<RecipeBookStatus>('saved');
-  const [isUnpackingPaprika, setIsUnpackingPaprika] = useState(false);
-  const [isImportingPaprika, setIsImportingPaprika] = useState(false);
-  const [paprikaProgress, setPaprikaProgress] = useState<{
-    current: number;
-    total: number;
-    title: string;
-  } | null>(null);
+  const [jsonQueue, setJsonQueue] = useState<QueuedJsonRecipe[]>([]);
+  const [jsonImportWarnings, setJsonImportWarnings] = useState<string[]>([]);
+  const [jsonShelf, setJsonShelf] = useState<RecipeBookStatus>('saved');
+  const [isParsingJsonFiles, setIsParsingJsonFiles] = useState(false);
+  const [isDragOverImport, setIsDragOverImport] = useState(false);
   const [isAppendingRecipeId, setIsAppendingRecipeId] = useState<string | null>(null);
   const [appendProgressText, setAppendProgressText] = useState<string | null>(null);
   const [appendError, setAppendError] = useState<string | null>(null);
   const [importingFileName, setImportingFileName] = useState<string | null>(null);
-  const [ocrScanMode, setOcrScanMode] = useState<'auto' | 'deep'>('auto');
+  const [ocrScanMode, setOcrScanMode] = useState<'auto' | 'deep' | 'local'>('auto');
+  const [ocrImportTab, setOcrImportTab] = useState<'files' | 'paste'>('files');
+  const [pastedRecipeText, setPastedRecipeText] = useState('');
+  const [pastedRecipeTitle, setPastedRecipeTitle] = useState('');
   const [ocrBatchMode, setOcrBatchMode] = useState<'combine' | 'separate'>('combine');
   const [ocrProgressText, setOcrProgressText] = useState<string | null>(null);
   const [ocrBatchProgress, setOcrBatchProgress] = useState<{
@@ -1593,7 +1578,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     total: number;
     pageRange: string;
   } | null>(null);
-  const [lastOcrAttemptMode, setLastOcrAttemptMode] = useState<'auto' | 'deep'>('auto');
+  const [lastOcrAttemptMode, setLastOcrAttemptMode] = useState<'auto' | 'deep' | 'local'>('auto');
   const [bookImportError, setBookImportError] = useState<string | null>(null);
   const [bookNotice, setBookNotice] = useState<string | null>(null);
   const [isRecipeEditorOpen, setIsRecipeEditorOpen] = useState(false);
@@ -1881,7 +1866,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
         setInventoryDrawerOpen(false);
         return;
       }
-      if (bookActionPanel !== 'none' && !isImportingPaprika) {
+      if (bookActionPanel !== 'none') {
         setBookActionPanel('none');
       }
     };
@@ -1889,7 +1874,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     return () => {
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [inventoryDrawerOpen, bookActionPanel, isImportingPaprika]);
+  }, [inventoryDrawerOpen, bookActionPanel]);
 
   useEffect(() => {
     setReaderPhotoPickerOpen(false);
@@ -2624,113 +2609,89 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     }
   };
 
-  const handleUnpackPaprikaFiles = async (files: File[]) => {
-    if (files.length === 0 || isUnpackingPaprika || isImportingPaprika) return;
+  const handleQueueJsonRecipes = (
+    recipes: SavedRecipe[],
+    warnings: string[]
+  ) => {
+    const existingTitleKeys = new Set(
+      recipeBook.map((r) => normalizeRecipeTitleKey(r.title)).filter(Boolean)
+    );
+    const seenBatchKeys = new Set(
+      jsonQueue.map((q) => normalizeRecipeTitleKey(q.recipe.title)).filter(Boolean)
+    );
+
+    const newItems: QueuedJsonRecipe[] = [];
+    for (const recipe of recipes) {
+      const key = normalizeRecipeTitleKey(recipe.title);
+      const dupInBook = key.length > 0 && existingTitleKeys.has(key);
+      const dupInBatch = !dupInBook && key.length > 0 && seenBatchKeys.has(key);
+      if (key) seenBatchKeys.add(key);
+
+      newItems.push({
+        queueId: `jsonq_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        recipe,
+        isDuplicate: dupInBook || dupInBatch,
+        duplicateReason: dupInBook ? 'book' : dupInBatch ? 'batch' : undefined,
+        hasPhoto: Boolean(sanitizeRecipePhotoUrl(recipe.photoUrl)),
+      });
+    }
+
+    setJsonQueue((prev) => [...prev, ...newItems]);
+    setJsonImportWarnings((prev) => [...prev, ...warnings].slice(0, 8));
+  };
+
+  const handleParseJsonFiles = async (files: File[]) => {
+    if (files.length === 0 || isParsingJsonFiles) return;
     setBookImportError(null);
     setBookNotice(null);
-    setIsUnpackingPaprika(true);
+    setIsParsingJsonFiles(true);
 
     try {
-      const existingTitleKeys = new Set(
-        recipeBook.map((r) => normalizeRecipeTitleKey(r.title)).filter(Boolean)
-      );
-      const seenBatchKeys = new Set(
-        paprikaQueue.map((q) => normalizeRecipeTitleKey(q.name)).filter(Boolean)
-      );
-
-      const newItems: QueuedPaprikaRecipe[] = [];
-      let anyTruncated = paprikaTruncated;
-      let maxAllowed = paprikaMaxPerImport;
+      const parsedRecipes: SavedRecipe[] = [];
+      const collectedWarnings: string[] = [];
+      const errors: string[] = [];
 
       for (const file of files) {
-        if (file.size > 19 * 1024 * 1024) {
-          throw new Error(
-            `"${file.name}" is over 19 MB. Try exporting a smaller category batch from Paprika.`
-          );
-        }
-
-        let base64Input = '';
-        try {
-          base64Input = await readFileAsDataUrl(file);
-        } catch {
-          const buf = await file.arrayBuffer();
-          if (buf.byteLength > 0) {
-            base64Input = arrayBufferToBase64(buf);
-          }
-        }
-        if (!base64Input) {
-          throw new Error(`Could not read "${file.name}". Make sure it is downloaded locally.`);
-        }
-
-        const { res, data } = await fetchApiJson<{
-          recipes?: UnpackedPaprikaRecipe[];
-          truncated?: boolean;
-          maxPerImport?: number;
-          error?: string;
-        }>('/api/recipes/paprika/unpack', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            fileBase64: base64Input,
-            fileName: file.name,
-          }),
-          fallbackError: `Could not unpack "${file.name}".`,
-        });
-
-        if (!res.ok || !Array.isArray(data.recipes)) {
-          throw new Error(data.error || `Could not unpack "${file.name}".`);
-        }
+        const result = await parseCinnaNoneRecipeFile(file);
         if (!isMountedRef.current) return;
-
-        if (data.truncated) anyTruncated = true;
-        if (typeof data.maxPerImport === 'number' && data.maxPerImport > 0) {
-          maxAllowed = data.maxPerImport;
-        }
-
-        for (const item of data.recipes) {
-          const key = normalizeRecipeTitleKey(item.name);
-          const dupInBook = key.length > 0 && existingTitleKeys.has(key);
-          const dupInBatch = !dupInBook && key.length > 0 && seenBatchKeys.has(key);
-          if (key) seenBatchKeys.add(key);
-
-          newItems.push({
-            ...item,
-            queueId: `pap_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-            isDuplicate: dupInBook || dupInBatch,
-            duplicateReason: dupInBook ? 'book' : dupInBatch ? 'batch' : undefined,
-            hasEmbeddedPhoto: Boolean(item.photoDataBase64 || sanitizeRecipePhotoUrl(item.imageUrl)),
-          });
+        if (!result.ok) {
+          errors.push(result.error || `Could not parse "${file.name}".`);
+        } else {
+          parsedRecipes.push(...result.recipes);
+          collectedWarnings.push(...result.warnings);
         }
       }
 
-      if (!isMountedRef.current) return;
-      setPaprikaQueue((prev) => [...prev, ...newItems]);
-      setPaprikaTruncated(anyTruncated);
-      setPaprikaMaxPerImport(maxAllowed);
+      if (parsedRecipes.length > 0) {
+        handleQueueJsonRecipes(parsedRecipes, collectedWarnings);
+      }
+      if (errors.length > 0) {
+        setBookImportError(errors.join(' '));
+      }
     } catch (err) {
       if (isMountedRef.current) {
         setBookImportError(
           err instanceof Error
             ? err.message
-            : 'Could not read that Paprika export file. Please try again.'
+            : 'Could not read that JSON recipe file. Please check the file and try again.'
         );
       }
     } finally {
       if (isMountedRef.current) {
-        setIsUnpackingPaprika(false);
+        setIsParsingJsonFiles(false);
       }
     }
   };
 
-  const handleImportPaprikaQueue = async () => {
-    if (paprikaQueue.length === 0 || isImportingPaprika || isUnpackingPaprika) return;
+  const handleImportJsonQueue = () => {
+    if (jsonQueue.length === 0) return;
 
-    const toImport = paprikaQueue.filter((item) => !item.isDuplicate);
-    const skippedCount = paprikaQueue.length - toImport.length;
+    const toImport = jsonQueue.filter((item) => !item.isDuplicate);
+    const skippedCount = jsonQueue.length - toImport.length;
 
     if (toImport.length === 0) {
-      setPaprikaQueue([]);
-      setPaprikaTruncated(false);
+      setJsonQueue([]);
+      setJsonImportWarnings([]);
       setBookActionPanel('none');
       const msg =
         skippedCount === 1
@@ -2741,181 +2702,35 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
       return;
     }
 
-    importAbortRef.current?.abort();
-    const controller = new AbortController();
-    importAbortRef.current = controller;
-
-    setBookImportError(null);
-    setBookNotice(null);
-    setIsImportingPaprika(true);
-
-    let importedCount = 0;
-    let fallbackCount = 0;
-    let failedCount = 0;
-    let cancelled = false;
     let lastSavedRecipe: SavedRecipe | null = null;
-    const savedQueueIds = new Set<string>();
-
-    try {
-      for (let idx = 0; idx < toImport.length; idx++) {
-        if (controller.signal.aborted || !isMountedRef.current) {
-          cancelled = true;
-          break;
-        }
-        const entry = toImport[idx];
-        setPaprikaProgress({
-          current: idx + 1,
-          total: toImport.length,
-          title: entry.name || 'Imported Recipe',
-        });
-
-        let perRecipeTimeoutId: number | null = null;
-        const perRecipeController = new AbortController();
-        const relayAbort = () => perRecipeController.abort();
-        controller.signal.addEventListener('abort', relayAbort, { once: true });
-
-        try {
-          perRecipeTimeoutId = window.setTimeout(() => perRecipeController.abort(), 70_000);
-
-          // Omit embedded photoDataBase64 from the conversion request — compress locally on-device
-          const {
-            photoDataBase64,
-            photoMimeType,
-            queueId: _qId,
-            isDuplicate: _isDup,
-            duplicateReason: _dupReason,
-            hasEmbeddedPhoto: _hasPhoto,
-            ...entryPayload
-          } = entry;
-
-          const { res, data } = await fetchApiJson<{
-            recipe?: SavedRecipe;
-            usedAi?: boolean;
-            error?: string;
-          }>('/api/recipes/paprika/convert', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              entry: entryPayload,
-              triggers: activeTriggers,
-              defaultBookStatus: entry.onFavorites ? 'favourite' : paprikaShelf,
-            }),
-            signal: perRecipeController.signal,
-            fallbackError: `Could not convert "${entry.name}".`,
-          });
-
-          if (!res.ok || !data.recipe) {
-            failedCount += 1;
-            continue;
-          }
-
-          if (data.usedAi === false) {
-            fallbackCount += 1;
-          }
-
-          let finalPhotoUrl = sanitizeRecipePhotoUrl(data.recipe.photoUrl);
-          if (photoDataBase64 && !controller.signal.aborted) {
-            try {
-              const compressed = await compressBase64DishPhoto(
-                photoDataBase64,
-                photoMimeType || 'image/jpeg',
-                controller.signal
-              );
-              if (compressed) {
-                finalPhotoUrl = compressed;
-              }
-            } catch {
-              // Keep remote imageUrl fallback if embedded base64 fails to decode
-            }
-          }
-
-          const entryRating =
-            typeof entry.rating === 'number' &&
-            Number.isFinite(entry.rating) &&
-            Math.round(entry.rating) >= 1 &&
-            Math.round(entry.rating) <= 5
-              ? Math.round(entry.rating)
-              : undefined;
-
-          const finalRecipe: SavedRecipe = {
-            ...data.recipe,
-            photoUrl: finalPhotoUrl,
-            bookStatus: entry.onFavorites ? 'favourite' : paprikaShelf,
-            rating: data.recipe.rating ?? entryRating,
-          };
-
-          if (!isMountedRef.current) return;
-          onSaveRecipeToBook(finalRecipe);
-          savedQueueIds.add(entry.queueId);
-          lastSavedRecipe = finalRecipe;
-          importedCount += 1;
-        } catch (err) {
-          if (controller.signal.aborted) {
-            cancelled = true;
-            break;
-          }
-          if (err instanceof DOMException && err.name === 'AbortError') {
-            failedCount += 1;
-          } else {
-            failedCount += 1;
-          }
-        } finally {
-          if (perRecipeTimeoutId !== null) window.clearTimeout(perRecipeTimeoutId);
-          controller.signal.removeEventListener('abort', relayAbort);
-        }
-      }
-    } finally {
-      if (importAbortRef.current === controller) {
-        importAbortRef.current = null;
-      }
-      if (isMountedRef.current) {
-        setIsImportingPaprika(false);
-        setPaprikaProgress(null);
-      }
+    for (const entry of toImport) {
+      const finalStatus: RecipeBookStatus =
+        jsonShelf === 'saved' ? entry.recipe.bookStatus || 'saved' : jsonShelf;
+      const finalRecipe: SavedRecipe = {
+        ...entry.recipe,
+        bookStatus: finalStatus,
+        updatedAt: new Date().toISOString(),
+      };
+      onSaveRecipeToBook(finalRecipe);
+      lastSavedRecipe = finalRecipe;
     }
 
-    if (!isMountedRef.current) return;
-
-    const parts: string[] = [];
-    if (importedCount > 0) {
-      parts.push(`Imported ${importedCount} Paprika ${importedCount === 1 ? 'recipe' : 'recipes'}`);
-    }
+    const parts: string[] = [
+      `Imported ${toImport.length} ${toImport.length === 1 ? 'recipe' : 'recipes'}`,
+    ];
     if (skippedCount > 0) {
       parts.push(`skipped ${skippedCount} ${skippedCount === 1 ? 'duplicate' : 'duplicates'}`);
     }
-    if (fallbackCount > 0) {
-      parts.push(`${fallbackCount} saved without AI conversion`);
-    }
-    if (failedCount > 0) {
-      parts.push(`${failedCount} failed`);
-    }
-
-    if (cancelled) {
-      setPaprikaQueue((prev) => prev.filter((item) => !savedQueueIds.has(item.queueId)));
-      const cancelMsg =
-        importedCount > 0
-          ? `Import cancelled. Kept ${importedCount} already-saved ${importedCount === 1 ? 'recipe' : 'recipes'}.`
-          : 'Paprika import cancelled.';
-      setBookNotice(cancelMsg);
-      showActionToast({ message: cancelMsg, tone: 'neutral' });
-      return;
-    }
-
-    if (importedCount === 0 && failedCount > 0) {
-      setBookImportError(
-        'Could not convert those Paprika recipes right now. Please try again in a moment.'
-      );
-      return;
-    }
-
-    setPaprikaQueue([]);
-    setPaprikaTruncated(false);
-    setBookActionPanel('none');
     const summaryText = `${parts.join(' · ')}.`;
+
+    setJsonQueue([]);
+    setJsonImportWarnings([]);
+    setOcrImportTab('files');
+    setBookActionPanel('none');
     setBookNotice(summaryText);
     showActionToast({ message: summaryText, tone: 'success' });
 
-    if (importedCount === 1 && lastSavedRecipe) {
+    if (toImport.length === 1 && lastSavedRecipe) {
       setBookFilter(
         lastSavedRecipe.bookStatus === 'favourite'
           ? 'favourite'
@@ -2924,33 +2739,47 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
             : 'all'
       );
       openFocusedRecipe(lastSavedRecipe.id, 'book');
-    } else if (importedCount > 1) {
+    } else {
       setBookFilter('all');
     }
   };
 
-  const handleStageOcrFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const selectedFiles = Array.from(e.target.files || []);
-    e.target.value = '';
+  const handleExportRecipeBackup = () => {
+    if (recipeBook.length === 0) {
+      showActionToast({ message: 'No saved recipes to back up yet.', tone: 'neutral' });
+      return;
+    }
+    try {
+      const { fileName, count } = downloadCinnaNoneBackup(recipeBook, APP_VERSION);
+      const msg = `Backed up ${count} ${count === 1 ? 'recipe' : 'recipes'} to ${fileName}.`;
+      setBookNotice(msg);
+      showActionToast({ message: msg, tone: 'success' });
+    } catch {
+      const errMsg = 'Could not create recipe backup file on this device.';
+      setBookImportError(errMsg);
+      showActionToast({ message: errMsg, tone: 'warning' });
+    }
+  };
+
+  const handleImportFilesList = async (selectedFiles: File[]) => {
     if (
       selectedFiles.length === 0 ||
       isStagingFiles ||
       isImportingOcr ||
-      isUnpackingPaprika ||
-      isImportingPaprika
+      isParsingJsonFiles
     ) {
       return;
     }
 
-    const paprikaFiles = selectedFiles.filter(isPaprikaExportFile);
-    const regularFiles = selectedFiles.filter((f) => !isPaprikaExportFile(f));
+    const jsonFiles = selectedFiles.filter(isCinnaNoneJsonFile);
+    const regularFiles = selectedFiles.filter((f) => !isCinnaNoneJsonFile(f));
 
-    if (paprikaFiles.length > 0) {
+    if (jsonFiles.length > 0) {
       if (regularFiles.length === 0) {
         setStagedImportFiles([]);
         setStagedCustomTitle('');
       }
-      await handleUnpackPaprikaFiles(paprikaFiles);
+      await handleParseJsonFiles(jsonFiles);
       if (regularFiles.length === 0) return;
     }
 
@@ -3023,10 +2852,62 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     setStagedImportFiles((prev) => prev.filter((item) => item.id !== id));
   };
 
-  const handleExtractStagedFiles = async (overrideMode?: 'auto' | 'deep') => {
+  const handleStageOcrFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selectedFiles = Array.from(e.target.files || []);
+    e.target.value = '';
+    await handleImportFilesList(selectedFiles);
+  };
+
+  const handleParsePastedRecipeText = async () => {
+    const trimmed = pastedRecipeText.trim();
+    if (trimmed.length < 10) {
+      setBookImportError('Paste the recipe text or CinnaNone JSON first.');
+      return;
+    }
+    setBookImportError(null);
+    setBookNotice(null);
+
+    if (looksLikeJsonText(trimmed)) {
+      const result = await parseCinnaNoneRecipeFile(trimmed);
+      if (!result.ok) {
+        setBookImportError(result.error || 'Invalid recipe JSON.');
+        return;
+      }
+      setPastedRecipeText('');
+      setPastedRecipeTitle('');
+      setOcrImportTab('files');
+      handleQueueJsonRecipes(result.recipes, result.warnings);
+      return;
+    }
+
+    const recipe = parseRecipeTextLocal(trimmed, {
+      customTitle: pastedRecipeTitle.trim() || undefined,
+      source: 'custom',
+    });
+    if (recipe.ingredients.length === 0 && recipe.steps.length === 0) {
+      setBookImportError('Could not detect any ingredients or method steps in that text.');
+      return;
+    }
+    onSaveRecipeToBook(recipe);
+    setPastedRecipeText('');
+    setPastedRecipeTitle('');
+    setOcrImportTab('files');
+    setBookActionPanel('none');
+    setBookFilter('all');
+    openFocusedRecipe(recipe.id, 'book');
+    setBookNotice(
+      `Imported "${recipe.title}" from pasted text (${recipe.ingredients.length} ingredients, ${recipe.steps.length} steps, no AI used).`
+    );
+    showActionToast({
+      message: `Imported "${recipe.title}"`,
+      tone: 'success',
+    });
+  };
+
+  const handleExtractStagedFiles = async (overrideMode?: 'auto' | 'deep' | 'local') => {
     if (stagedImportFiles.length === 0 || isImportingOcr || isStagingFiles) return;
 
-    const effectiveMode: 'auto' | 'deep' = overrideMode ?? ocrScanMode;
+    const effectiveMode: 'auto' | 'deep' | 'local' = overrideMode ?? ocrScanMode;
     if (overrideMode) {
       setOcrScanMode(overrideMode);
     }
@@ -3051,7 +2932,9 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
 
     const scheduleStepHints = (prefix: string) => {
       clearProgressTimers();
-      if (effectiveMode === 'deep') {
+      if (effectiveMode === 'local') {
+        setOcrProgressText(`${prefix}Preparing on-device OCR...`);
+      } else if (effectiveMode === 'deep') {
         setOcrProgressText(`${prefix}Pass 1: Transcribing text & columns...`);
         progressTimers.push(
           window.setTimeout(() => {
@@ -3101,6 +2984,89 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
     setIsImportingOcr(true);
 
     try {
+      if (effectiveMode === 'local') {
+        setOcrProgressText('Starting on-device OCR (no AI)...');
+        const ocrOutputs = await recognizeFilesWithTesseract(stagedImportFiles, {
+          signal: controller.signal,
+          onProgress: (txt) => {
+            if (isMountedRef.current && !controller.signal.aborted) {
+              setOcrProgressText(txt);
+            }
+          },
+        });
+        if (!isMountedRef.current || controller.signal.aborted) return;
+
+        if (runSeparate) {
+          const savedRecipes: SavedRecipe[] = [];
+          const failedIds = new Set<string>();
+          for (const out of ocrOutputs) {
+            const parsed = parseRecipeTextLocal(out.text, { source: 'ocr' });
+            if (parsed.ingredients.length === 0 && parsed.steps.length === 0) {
+              failedIds.add(out.file.id);
+              continue;
+            }
+            onSaveRecipeToBook(parsed);
+            savedRecipes.push(parsed);
+          }
+          if (savedRecipes.length > 0 && failedIds.size === 0) {
+            setStagedImportFiles([]);
+            setStagedCustomTitle('');
+            setBookActionPanel('none');
+            setBookFilter('all');
+            openFocusedRecipe(savedRecipes[savedRecipes.length - 1].id, 'book');
+            setBookNotice(
+              `Saved ${savedRecipes.length} separate recipes using on-device OCR (no AI).`
+            );
+            showActionToast({
+              message: `Imported ${savedRecipes.length} recipes (no AI)`,
+              tone: 'success',
+            });
+          } else if (savedRecipes.length > 0) {
+            setStagedImportFiles((prev) => prev.filter((f) => failedIds.has(f.id)));
+            setBookFilter('all');
+            setBookNotice(
+              `Saved ${savedRecipes.length} recipe${savedRecipes.length === 1 ? '' : 's'} using on-device OCR.`
+            );
+            setBookImportError(
+              `${failedIds.size} file${failedIds.size === 1 ? '' : 's'} had no readable recipe text. Try Paste Text (Google Lens) or AI scan.`
+            );
+          } else {
+            throw new Error(
+              'On-device OCR could not find readable recipe text. Try Paste Text (Google Lens) for stylized or pastel cards.'
+            );
+          }
+          return;
+        }
+
+        const combinedText = ocrOutputs
+          .map((o) => o.text.trim())
+          .filter(Boolean)
+          .join('\n\n');
+        const recipe = parseRecipeTextLocal(combinedText, {
+          customTitle: stagedCustomTitle.trim() || undefined,
+          source: 'ocr',
+        });
+        if (recipe.ingredients.length === 0 && recipe.steps.length === 0) {
+          throw new Error(
+            'On-device OCR could not read enough recipe text from those pages. Try Paste Text (Google Lens) or crop closer.'
+          );
+        }
+        onSaveRecipeToBook(recipe);
+        setStagedImportFiles([]);
+        setStagedCustomTitle('');
+        setBookActionPanel('none');
+        setBookFilter('all');
+        openFocusedRecipe(recipe.id, 'book');
+        setBookNotice(
+          `Imported "${recipe.title}" using on-device OCR (${recipe.ingredients.length} ingredients, ${recipe.steps.length} steps, no AI). You can tidy any text with Edit.`
+        );
+        showActionToast({
+          message: `Imported "${recipe.title}" (no AI)`,
+          tone: 'success',
+        });
+        return;
+      }
+
       if (runSeparate) {
         const queue = [...stagedImportFiles];
         const savedRecipes: SavedRecipe[] = [];
@@ -5505,7 +5471,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
 
                 {/* Expandable Add / Import options drawer */}
                 {showImportMenu && (
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-2 border-t border-[#F1ECE3]">
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 pt-2 border-t border-[#F1ECE3]">
                     <button
                       type="button"
                       onClick={() => {
@@ -5558,6 +5524,19 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                         Mass Photos
                         {missingPhotoRecipeCount > 0 ? ` (${missingPhotoRecipeCount})` : ''}
                       </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={recipeBook.length === 0}
+                      onClick={() => {
+                        setShowImportMenu(false);
+                        handleExportRecipeBackup();
+                      }}
+                      className="col-span-2 sm:col-span-1 min-h-[38px] px-2 py-1 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap bg-[#FAF7F2] hover:bg-[#EFEAE1] disabled:opacity-50 border-[#DDD6C9] text-[#1E2421]"
+                    >
+                      <Download className="w-3.5 h-3.5 shrink-0 text-[#146C43]" />
+                      <span>Backup</span>
                     </button>
                   </div>
                 )}
@@ -8809,7 +8788,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
         </div>
       )}
 
-      {/* Photo / PDF / File OCR Modal */}
+      {/* Photo / PDF / JSON File Import Modal */}
       {bookActionPanel === 'ocr' && (
         <div
           role="dialog"
@@ -8817,12 +8796,36 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
           aria-labelledby="ocr-import-modal-title"
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#1E2421]/60 backdrop-blur-xs p-0 sm:p-4"
           onClick={(e) => {
-            if (e.target === e.currentTarget && !isImportingPaprika) {
+            if (e.target === e.currentTarget) {
               setBookActionPanel('none');
             }
           }}
         >
-          <div className="w-full sm:max-w-md max-h-[88dvh] bg-white rounded-t-3xl sm:rounded-3xl border border-[#EAE4D9] shadow-2xl flex flex-col overflow-hidden">
+          <div
+            className={`w-full sm:max-w-md max-h-[88dvh] bg-white rounded-t-3xl sm:rounded-3xl border shadow-2xl flex flex-col overflow-hidden transition-colors ${
+              isDragOverImport ? 'border-[#146C43] ring-2 ring-[#146C43]/30' : 'border-[#EAE4D9]'
+            }`}
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!isDragOverImport) setIsDragOverImport(true);
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                setIsDragOverImport(false);
+              }
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDragOverImport(false);
+              const droppedFiles = Array.from(e.dataTransfer.files || []);
+              if (droppedFiles.length > 0) {
+                setOcrImportTab('files');
+                void handleImportFilesList(droppedFiles);
+              }
+            }}
+          >
             <div className="px-4 py-3.5 border-b border-[#EAE4D9] flex items-center justify-between gap-2 bg-[#FAF7F2] shrink-0">
               <h3
                 id="ocr-import-modal-title"
@@ -8833,15 +8836,15 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  if (isImportingPaprika) {
-                    importAbortRef.current?.abort();
-                    return;
-                  }
                   setBookActionPanel('none');
                   setStagedImportFiles([]);
                   setStagedCustomTitle('');
-                  setPaprikaQueue([]);
-                  setPaprikaTruncated(false);
+                  setPastedRecipeText('');
+                  setPastedRecipeTitle('');
+                  setOcrImportTab('files');
+                  setJsonQueue([]);
+                  setJsonImportWarnings([]);
+                  setIsDragOverImport(false);
                 }}
                 aria-label="Close recipe upload"
                 className="min-w-[40px] min-h-[40px] rounded-xl text-[#646E68] hover:text-[#1E2421] hover:bg-[#EFEAE1] flex items-center justify-center"
@@ -8851,19 +8854,107 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
             </div>
 
             <div className="p-4 space-y-3 overflow-y-auto flex-1">
-              <p className="text-xs text-[#646E68]">
-                Stage up to {MAX_RECIPE_IMPORT_PAGES} photos, screenshots, PDFs, text files, or
-                Paprika exports — multi-page recipes auto-batch smoothly into one.
-              </p>
+              {jsonQueue.length === 0 && (
+                <div
+                  role="tablist"
+                  aria-label="Recipe import source"
+                  className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#FAF7F2] border border-[#EAE4D9]"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={ocrImportTab === 'files'}
+                    disabled={isImportingOcr}
+                    onClick={() => {
+                      setOcrImportTab('files');
+                      setBookImportError(null);
+                    }}
+                    className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
+                      ocrImportTab === 'files'
+                        ? 'bg-white text-[#146C43] border border-[#146C43]/25 shadow-xs'
+                        : 'text-[#646E68] hover:text-[#1E2421]'
+                    }`}
+                  >
+                    Photos / Files
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={ocrImportTab === 'paste'}
+                    disabled={isImportingOcr}
+                    onClick={() => {
+                      setOcrImportTab('paste');
+                      setBookImportError(null);
+                    }}
+                    className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
+                      ocrImportTab === 'paste'
+                        ? 'bg-white text-[#146C43] border border-[#146C43]/25 shadow-xs'
+                        : 'text-[#646E68] hover:text-[#1E2421]'
+                    }`}
+                  >
+                    Paste Text / JSON
+                  </button>
+                </div>
+              )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {ocrImportTab === 'paste' && jsonQueue.length === 0 ? (
+                <div className="space-y-2.5">
+                  <p className="text-xs text-[#646E68]">
+                    Paste recipe text from Google Lens, notes, or a website — or paste a{' '}
+                    <span className="font-semibold text-[#1E2421]">.cinnanone.json</span> recipe
+                    bundle — offline with zero AI credits.
+                  </p>
+                  <input
+                    type="text"
+                    value={pastedRecipeTitle}
+                    onChange={(e) => setPastedRecipeTitle(e.target.value)}
+                    placeholder="Optional recipe title (ignored for JSON)"
+                    aria-label="Optional pasted recipe title"
+                    className="w-full min-h-[40px] bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] rounded-xl px-3 text-xs text-[#1E2421] outline-none"
+                  />
+                  <textarea
+                    value={pastedRecipeText}
+                    onChange={(e) => setPastedRecipeText(e.target.value)}
+                    placeholder={'Title\nServes 4\n\nIngredients:\n- 200g plain flour\n- 2 eggs\n\nMethod:\n1. Mix together and bake at 180°C for 25 mins.'}
+                    aria-label="Paste recipe text or JSON"
+                    rows={9}
+                    className="w-full bg-[#FAF7F2] border border-[#DDD6C9] focus:border-[#146C43] rounded-xl p-3 text-xs text-[#1E2421] leading-relaxed outline-none resize-y"
+                  />
+                  <button
+                    type="button"
+                    disabled={pastedRecipeText.trim().length < 10}
+                    onClick={() => void handleParsePastedRecipeText()}
+                    className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-[#146C43] hover:bg-[#198251] disabled:opacity-55 text-white text-xs font-extrabold inline-flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <FileText className="w-4 h-4 shrink-0" />
+                    <span>
+                      {looksLikeJsonText(pastedRecipeText)
+                        ? 'Preview JSON Recipes (No AI)'
+                        : 'Parse & Save Recipe (No AI)'}
+                    </span>
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <p className="text-xs text-[#646E68]">
+                    Select or drop up to {MAX_RECIPE_IMPORT_PAGES} photos, PDFs, text files, or
+                    CinnaNone backup bundles (<span className="font-semibold text-[#1E2421]">.cinnanone.json</span> /{' '}
+                    <span className="font-semibold text-[#1E2421]">.json</span>).
+                  </p>
+
+                  {isDragOverImport && (
+                    <div className="rounded-xl border border-dashed border-[#146C43] bg-[#146C43]/8 px-3 py-2 text-center text-xs font-bold text-[#146C43]">
+                      Drop files to import
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <button
                   type="button"
                   disabled={
                     isImportingOcr ||
                     isStagingFiles ||
-                    isUnpackingPaprika ||
-                    isImportingPaprika ||
+                    isParsingJsonFiles ||
                     stagedImportFiles.length >= MAX_RECIPE_IMPORT_PAGES
                   }
                   onClick={() => {
@@ -8884,13 +8975,12 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                   </span>
                 </button>
 
-                {/* Unrestricted file picker ensures Android/iOS never grey out .paprikarecipe / .paprikarecipes */}
+                {/* Unrestricted file picker ensures Android/iOS never grey out .cinnanone.json / .json */}
                 <label
                   className={`min-h-[44px] px-3 py-2 rounded-xl bg-[#FAF7F2] hover:bg-[#EFEAE1] border border-[#DDD6C9] text-[#1E2421] text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
                     isImportingOcr ||
                     isStagingFiles ||
-                    isUnpackingPaprika ||
-                    isImportingPaprika ||
+                    isParsingJsonFiles ||
                     stagedImportFiles.length >= MAX_RECIPE_IMPORT_PAGES
                       ? 'opacity-55 pointer-events-none'
                       : ''
@@ -8902,14 +8992,13 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                     disabled={
                       isImportingOcr ||
                       isStagingFiles ||
-                      isUnpackingPaprika ||
-                      isImportingPaprika ||
+                      isParsingJsonFiles ||
                       stagedImportFiles.length >= MAX_RECIPE_IMPORT_PAGES
                     }
                     onChange={handleStageOcrFiles}
                     className="sr-only"
                   />
-                  {isStagingFiles || isUnpackingPaprika ? (
+                  {isStagingFiles || isParsingJsonFiles ? (
                     <Loader2 className="w-4 h-4 animate-spin shrink-0 text-[#146C43]" />
                   ) : (
                     <>
@@ -8918,8 +9007,8 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                     </>
                   )}
                   <span className="truncate">
-                    {isUnpackingPaprika
-                      ? 'Reading file...'
+                    {isParsingJsonFiles
+                      ? 'Reading JSON...'
                       : stagedImportFiles.length > 0
                         ? 'Add Files'
                         : 'Choose Files'}
@@ -8927,11 +9016,11 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                 </label>
               </div>
 
-              {paprikaQueue.length > 0 && (() => {
-                const readyCount = paprikaQueue.filter((item) => !item.isDuplicate).length;
-                const duplicateCount = paprikaQueue.length - readyCount;
-                const embeddedPhotoCount = paprikaQueue.filter(
-                  (item) => !item.isDuplicate && item.hasEmbeddedPhoto
+              {jsonQueue.length > 0 && (() => {
+                const readyCount = jsonQueue.filter((item) => !item.isDuplicate).length;
+                const duplicateCount = jsonQueue.length - readyCount;
+                const photoCount = jsonQueue.filter(
+                  (item) => !item.isDuplicate && item.hasPhoto
                 ).length;
 
                 return (
@@ -8939,38 +9028,40 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                     <div className="flex items-center justify-between gap-2">
                       <div className="min-w-0">
                         <div className="text-[11px] font-extrabold text-[#1E2421] tabular-nums">
-                          Paprika Ready ({readyCount} new
+                          Ready to Import ({readyCount} new
                           {duplicateCount > 0 ? ` · ${duplicateCount} skipped` : ''})
                         </div>
-                        {embeddedPhotoCount > 0 && (
+                        {photoCount > 0 && (
                           <div className="text-[10px] font-semibold text-[#646E68] tabular-nums">
-                            Includes {embeddedPhotoCount} dish{' '}
-                            {embeddedPhotoCount === 1 ? 'photo' : 'photos'} (auto-compressed)
+                            Includes {photoCount} dish {photoCount === 1 ? 'photo' : 'photos'}
                           </div>
                         )}
                       </div>
                       <button
                         type="button"
-                        disabled={isImportingPaprika}
                         onClick={() => {
-                          setPaprikaQueue([]);
-                          setPaprikaTruncated(false);
+                          setJsonQueue([]);
+                          setJsonImportWarnings([]);
                         }}
-                        className="text-[11px] font-bold text-[#9E3E14] hover:underline shrink-0 disabled:opacity-40"
+                        className="text-[11px] font-bold text-[#9E3E14] hover:underline shrink-0"
                       >
                         Clear
                       </button>
                     </div>
 
-                    {paprikaTruncated && (
-                      <div className="rounded-xl bg-[#FFF4EE] border border-[#C85A28]/25 px-2.5 py-1.5 text-[11px] font-semibold text-[#9E3E14]">
-                        Archive had more than {paprikaMaxPerImport} recipes — loaded the first{' '}
-                        {paprikaMaxPerImport} for this batch.
+                    {jsonImportWarnings.length > 0 && (
+                      <div className="rounded-xl bg-[#FFF4EE] border border-[#C85A28]/25 px-2.5 py-1.5 text-[11px] font-semibold text-[#9E3E14] space-y-0.5">
+                        {jsonImportWarnings.slice(0, 3).map((warn, idx) => (
+                          <p key={idx}>{warn}</p>
+                        ))}
+                        {jsonImportWarnings.length > 3 && (
+                          <p>+{jsonImportWarnings.length - 3} more skipped entries.</p>
+                        )}
                       </div>
                     )}
 
-                    <div className="max-h-44 overflow-y-auto space-y-1 pr-0.5">
-                      {paprikaQueue.map((item) => (
+                    <div className="max-h-48 overflow-y-auto space-y-1 pr-0.5">
+                      {jsonQueue.map((item) => (
                         <div
                           key={item.queueId}
                           className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] ${
@@ -8979,24 +9070,33 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                               : 'bg-[#FAF7F2] border-[#EAE4D9] text-[#1E2421]'
                           }`}
                         >
-                          <span
-                            className={`font-bold truncate ${
-                              item.isDuplicate ? 'line-through opacity-75' : ''
-                            }`}
-                          >
-                            {item.name}
-                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div
+                              className={`font-bold truncate ${
+                                item.isDuplicate ? 'line-through opacity-75' : ''
+                              }`}
+                            >
+                              {item.recipe.title}
+                            </div>
+                            <div className="text-[10px] text-[#646E68] truncate tabular-nums">
+                              {item.recipe.category || 'Other'} · {item.recipe.ingredients.length}{' '}
+                              ingredients · {item.recipe.steps.length} steps
+                            </div>
+                          </div>
                           <span className="inline-flex items-center gap-1.5 shrink-0 text-[10px] font-bold">
-                            {!item.isDuplicate && item.rating >= 1 && item.rating <= 5 && (
-                              <span
-                                aria-label={`Rated ${Math.round(item.rating)} of 5`}
-                                className="inline-flex items-center gap-0.5 text-[#B45309] tabular-nums"
-                              >
-                                <Star className="w-2.5 h-2.5 fill-[#D97706] text-[#D97706]" />
-                                {Math.round(item.rating)}
-                              </span>
-                            )}
-                            {item.hasEmbeddedPhoto && !item.isDuplicate && (
+                            {!item.isDuplicate &&
+                              typeof item.recipe.rating === 'number' &&
+                              item.recipe.rating >= 1 &&
+                              item.recipe.rating <= 5 && (
+                                <span
+                                  aria-label={`Rated ${Math.round(item.recipe.rating)} of 5`}
+                                  className="inline-flex items-center gap-0.5 text-[#B45309] tabular-nums"
+                                >
+                                  <Star className="w-2.5 h-2.5 fill-[#D97706] text-[#D97706]" />
+                                  {Math.round(item.recipe.rating)}
+                                </span>
+                              )}
+                            {item.hasPhoto && !item.isDuplicate && (
                               <Camera
                                 className="w-3 h-3 text-[#146C43]"
                                 aria-label="Includes photo"
@@ -9017,12 +9117,12 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                         <span className="text-[11px] font-bold text-[#646E68]">Optional flag</span>
                         <div
                           role="group"
-                          aria-label="Paprika default flag"
+                          aria-label="Imported recipe default flag"
                           className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[#FAF7F2] border border-[#EAE4D9]"
                         >
                           {(
                             [
-                              { id: 'saved', label: 'None' },
+                              { id: 'saved', label: 'Keep' },
                               { id: 'try_later', label: 'Try Later' },
                               { id: 'favourite', label: 'Favourite' },
                             ] as const
@@ -9030,10 +9130,9 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                             <button
                               key={opt.id}
                               type="button"
-                              disabled={isImportingPaprika}
-                              onClick={() => setPaprikaShelf(opt.id)}
+                              onClick={() => setJsonShelf(opt.id)}
                               className={`min-h-[30px] px-2 rounded-md text-[11px] font-bold transition-colors whitespace-nowrap ${
-                                paprikaShelf === opt.id
+                                jsonShelf === opt.id
                                   ? 'bg-white text-[#146C43] border border-[#146C43]/25'
                                   : 'text-[#646E68]'
                               }`}
@@ -9046,67 +9145,27 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                     )}
 
                     <p className="text-[11px] text-[#646E68] leading-snug">
-                      Each new recipe gets full AI UK metric conversion, °C fan temps, and
-                      dietary swap suggestions (with local fallback if AI is busy). Duplicates are
-                      skipped automatically.
+                      Imported offline with fresh IDs and zero AI credits. Duplicates already in
+                      your Recipe Book are skipped automatically.
                     </p>
 
                     <button
                       type="button"
-                      disabled={isImportingPaprika || isUnpackingPaprika}
-                      onClick={handleImportPaprikaQueue}
+                      disabled={isParsingJsonFiles}
+                      onClick={handleImportJsonQueue}
                       className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-[#146C43] hover:bg-[#198251] disabled:opacity-55 text-white text-xs font-extrabold inline-flex items-center justify-center gap-2 transition-colors"
                     >
-                      {isImportingPaprika ? (
-                        <>
-                          <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                          <span className="truncate tabular-nums">
-                            {paprikaProgress
-                              ? `Converting ${paprikaProgress.current} of ${paprikaProgress.total}...`
-                              : 'Importing Paprika...'}
-                          </span>
-                        </>
-                      ) : readyCount === 0 ? (
+                      {readyCount === 0 ? (
                         <span>Done (Skip {duplicateCount} Duplicates)</span>
                       ) : (
                         <>
-                          <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                          <FileText className="w-4 h-4 shrink-0" />
                           <span>
-                            Import {readyCount} with AI UK Conversion
+                            Save {readyCount} {readyCount === 1 ? 'Recipe' : 'Recipes'} (No AI)
                           </span>
                         </>
                       )}
                     </button>
-
-                    {isImportingPaprika && paprikaProgress && (
-                      <div className="space-y-1.5">
-                        <div className="h-1.5 w-full rounded-full bg-[#EFEAE1] overflow-hidden">
-                          <div
-                            className="h-full bg-[#146C43] transition-all duration-300"
-                            style={{
-                              width: `${Math.max(
-                                6,
-                                Math.round(
-                                  ((paprikaProgress.current - 0.35) / paprikaProgress.total) * 100
-                                )
-                              )}%`,
-                            }}
-                          />
-                        </div>
-                        <div className="flex items-center justify-between gap-2 px-0.5">
-                          <span className="text-[11px] text-[#646E68] truncate">
-                            {paprikaProgress.title}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => importAbortRef.current?.abort()}
-                            className="text-[11px] font-bold text-[#9E3E14] hover:underline shrink-0"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
-                    )}
                   </div>
                 );
               })()}
@@ -9242,30 +9301,45 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                     />
                   )}
 
-                  <label
-                    className={`flex items-start gap-2.5 rounded-xl border px-3 py-2 cursor-pointer transition-colors ${
-                      ocrScanMode === 'deep'
-                        ? 'bg-[#E7F2EC]/70 border-[#146C43]/35'
-                        : 'bg-[#FAF7F2] border-[#EAE4D9] hover:border-[#DDD6C9]'
-                    } ${isImportingOcr ? 'opacity-60 pointer-events-none' : ''}`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={ocrScanMode === 'deep'}
-                      onChange={(e) => setOcrScanMode(e.target.checked ? 'deep' : 'auto')}
-                      disabled={isImportingOcr}
-                      className="mt-0.5 h-4 w-4 rounded accent-[#146C43] shrink-0"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[11px] font-extrabold text-[#1E2421] inline-flex items-center gap-1">
-                        <Sparkles className="w-3 h-3 text-[#146C43] shrink-0" />
-                        <span>AI Deep Scan</span>
-                      </div>
-                      <p className="text-[11px] text-[#646E68] leading-snug">
-                        Two-step reader for pastel cards, decorative fonts, handwriting, or 2-column screenshots.
-                      </p>
+                  <div className="space-y-1.5">
+                    <div
+                      role="group"
+                      aria-label="Recipe scan mode"
+                      className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#FAF7F2] border border-[#EAE4D9]"
+                    >
+                      {(
+                        [
+                          { id: 'local', label: 'No AI', icon: 'local' },
+                          { id: 'auto', label: 'Standard AI', icon: 'ai' },
+                          { id: 'deep', label: 'Deep AI', icon: 'ai' },
+                        ] as const
+                      ).map((mode) => (
+                        <button
+                          key={mode.id}
+                          type="button"
+                          disabled={isImportingOcr}
+                          onClick={() => setOcrScanMode(mode.id)}
+                          className={`min-h-[34px] px-2 rounded-lg text-[11px] font-bold transition-colors inline-flex items-center justify-center gap-1 whitespace-nowrap ${
+                            ocrScanMode === mode.id
+                              ? 'bg-white text-[#146C43] border border-[#146C43]/25 shadow-xs'
+                              : 'text-[#646E68] hover:text-[#1E2421]'
+                          }`}
+                        >
+                          {mode.icon === 'ai' && (
+                            <Sparkles className="w-3 h-3 shrink-0" />
+                          )}
+                          <span>{mode.label}</span>
+                        </button>
+                      ))}
                     </div>
-                  </label>
+                    <p className="text-[11px] text-[#646E68] leading-snug px-0.5">
+                      {ocrScanMode === 'local'
+                        ? 'Runs free on-device OCR in your browser (no AI credits). Best for clear printed text; slower on pastel or handwritten cards.'
+                        : ocrScanMode === 'deep'
+                          ? 'Two-step AI reader for pastel cards, decorative fonts, handwriting, or 2-column screenshots.'
+                          : 'Fast single-pass AI reader with UK unit conversion and dietary swap suggestions.'}
+                    </p>
+                  </div>
 
                   <button
                     type="button"
@@ -9289,9 +9363,11 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                           ? ocrBatchMode === 'separate'
                             ? `Extract & Save ${stagedImportFiles.length} Separate Recipes`
                             : `Extract & Combine (${stagedImportFiles.length} Files)`
-                          : ocrScanMode === 'deep'
-                            ? 'Deep Scan & Save Recipe'
-                            : 'Extract & Save Recipe'}
+                          : ocrScanMode === 'local'
+                            ? 'Scan On-Device & Save (No AI)'
+                            : ocrScanMode === 'deep'
+                              ? 'Deep Scan & Save Recipe'
+                              : 'Extract & Save Recipe'}
                       </span>
                     )}
                   </button>
@@ -9331,6 +9407,8 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                   )}
                 </div>
               )}
+                </>
+              )}
 
               {bookImportError && (
                 <div
@@ -9338,7 +9416,7 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                   className="rounded-xl bg-[#C85A28]/12 border border-[#C85A28]/30 px-3 py-2.5 text-xs text-[#9E3E14] font-semibold space-y-2"
                 >
                   <p>{bookImportError}</p>
-                  {stagedImportFiles.length > 0 && !isImportingOcr && (
+                  {ocrImportTab === 'files' && stagedImportFiles.length > 0 && !isImportingOcr && (
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
@@ -9348,7 +9426,17 @@ export const RecipesView: React.FC<RecipesViewProps> = ({
                         <RotateCcw className="w-3 h-3" />
                         <span>Try Again</span>
                       </button>
-                      {lastOcrAttemptMode !== 'deep' && (
+                      {lastOcrAttemptMode !== 'local' && (
+                        <button
+                          type="button"
+                          onClick={() => handleExtractStagedFiles('local')}
+                          className="min-h-[34px] px-3 rounded-lg bg-[#146C43] hover:bg-[#198251] text-white text-[11px] font-extrabold inline-flex items-center gap-1"
+                        >
+                          <FileText className="w-3 h-3" />
+                          <span>Use On-Device (No AI)</span>
+                        </button>
+                      )}
+                      {lastOcrAttemptMode !== 'deep' && !/credits are depleted|402/i.test(bookImportError) && (
                         <button
                           type="button"
                           onClick={() => handleExtractStagedFiles('deep')}
